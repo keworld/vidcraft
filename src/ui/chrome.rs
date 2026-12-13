@@ -238,7 +238,11 @@ fn is_radio(id: &str) -> bool {
 }
 
 /// A row that opens a submenu on hover/click.
-fn submenu_row(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::Ui)) {
+fn submenu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     let response = row(ui, label, None, None, false);
     icons::draw_icon(
         ui,
@@ -249,11 +253,18 @@ fn submenu_row(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::
         ),
         ui.visuals().widgets.noninteractive.fg_stroke.color,
     );
+    // The submenu open state lives in the menu root's MenuState and is reset
+    // unless the root is marked as shown every frame. Menu-bar popups do this
+    // themselves; a context menu drawn in a plain Area does not, which made
+    // its submenus close immediately.
+    let menu_root = egui::containers::menu::find_menu_root(ui);
+    egui::containers::menu::MenuState::mark_shown(ui.ctx(), menu_root.id);
     SubMenu::new().show(ui, &response, |ui| {
         ui.set_min_width(ROW_WIDTH);
         ui.spacing_mut().item_spacing.y = 1.0;
         contents(ui);
     });
+    response
 }
 
 /// One flat menu row: hover highlight, indicator column, label and the
@@ -314,8 +325,12 @@ pub fn context_row(
 }
 
 /// A submenu row for context menus.
-pub fn context_submenu(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::Ui)) {
-    submenu_row(ui, label, contents);
+pub fn context_submenu(
+    ui: &mut egui::Ui,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    submenu_row(ui, label, contents)
 }
 
 /// A radio row for the Appearance menu (theme/mode choices).
@@ -349,5 +364,58 @@ mod tests {
     fn repeat_group_is_radio() {
         assert!(is_radio("playback.repeatOff"));
         assert!(!is_radio("playback.shuffle"));
+    }
+
+    /// Run one frame of a context-menu-like Area with one submenu row.
+    fn run_submenu_frame(
+        ctx: &egui::Context,
+        pointer: egui::Pos2,
+        row: &mut egui::Rect,
+        popup: &mut egui::Rect,
+        shown: &mut i32,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::PointerMoved(pointer)],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::Area::new(egui::Id::new("context-menu-test"))
+                .fixed_pos(egui::pos2(100.0, 100.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::menu(ui.style()).show(ui, |ui| {
+                        *row = context_submenu(ui, "Placement", |ui| {
+                            *shown += 1;
+                            *popup = ui.max_rect();
+                        })
+                        .rect;
+                    });
+                });
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn context_submenu_stays_open_when_the_pointer_moves_into_it() {
+        let ctx = egui::Context::default();
+        let mut row = egui::Rect::NOTHING;
+        let mut popup = egui::Rect::NOTHING;
+        let mut shown = 0;
+        run_submenu_frame(&ctx, egui::pos2(10.0, 10.0), &mut row, &mut popup, &mut shown);
+        assert!(row.width() > 0.0);
+        run_submenu_frame(&ctx, row.center(), &mut row, &mut popup, &mut shown);
+        assert!(popup.width() > 0.0);
+        let before = shown;
+        // Move into the popup and stay there for two frames: the submenu must
+        // keep being shown (it used to reset after one frame).
+        run_submenu_frame(&ctx, popup.center(), &mut row, &mut popup, &mut shown);
+        run_submenu_frame(&ctx, popup.center(), &mut row, &mut popup, &mut shown);
+        assert!(
+            shown >= before + 2,
+            "submenu closed immediately: shown={shown} before={before}"
+        );
     }
 }

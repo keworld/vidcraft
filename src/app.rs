@@ -335,7 +335,19 @@ impl VidCraftApp {
         });
     }
 
-    fn open_dialog(&mut self, purpose: DialogPurpose) {
+    /// Leave fullscreen before showing a dialog: fullscreen may only show the
+    /// video, the control panel and the right-click menu. Stored preferences
+    /// are untouched and apply again when fullscreen is re-entered.
+    fn leave_fullscreen_for_dialog(&mut self, ctx: &egui::Context) {
+        if self.checkables.fullscreen {
+            self.checkables.fullscreen = false;
+            self.applied_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    fn open_dialog(&mut self, purpose: DialogPurpose, ctx: &egui::Context) {
+        self.leave_fullscreen_for_dialog(ctx);
         self.dialog_purpose = Some(purpose);
         match purpose {
             DialogPurpose::OpenMedia | DialogPurpose::LoadPlaylist => self.file_dialog.pick_file(),
@@ -476,9 +488,9 @@ impl VidCraftApp {
                 "audio.volumeUp" => self.step_volume(1),
                 "audio.volumeDown" => self.step_volume(-1),
                 "playlist.show" => self.checkables.playlist = !self.checkables.playlist,
-                "file.openFile" => self.open_dialog(DialogPurpose::OpenMedia),
-                "file.openFolder" => self.open_dialog(DialogPurpose::OpenFolder),
-                "file.savePlaylist" => self.open_dialog(DialogPurpose::SavePlaylist),
+                "file.openFile" => self.open_dialog(DialogPurpose::OpenMedia, ctx),
+                "file.openFolder" => self.open_dialog(DialogPurpose::OpenFolder, ctx),
+                "file.savePlaylist" => self.open_dialog(DialogPurpose::SavePlaylist, ctx),
                 "file.exit" | "file.close" => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -516,8 +528,11 @@ impl VidCraftApp {
                     let _ = self.player.set_ab_loop(0.0, 0.0, true);
                     self.notify_info("A-B loop cleared");
                 }
-                "file.openUrl" => dialogs::open_url(&mut self.dialogs),
-                "playlist.add" => self.open_dialog(DialogPurpose::AddFiles),
+                "file.openUrl" => {
+                    self.leave_fullscreen_for_dialog(ctx);
+                    dialogs::open_url(&mut self.dialogs);
+                }
+                "playlist.add" => self.open_dialog(DialogPurpose::AddFiles, ctx),
                 "playlist.remove" => {
                     if let Some(index) = self.playlist_panel.selected.take() {
                         let _ = self.playlist.remove_rows(index, 1);
@@ -533,13 +548,21 @@ impl VidCraftApp {
                     );
                 }
                 "tools.customizeToolbar" => {
+                    self.leave_fullscreen_for_dialog(ctx);
                     dialogs::open_toolbar_customization(&mut self.dialogs);
                 }
                 "tools.preferences" => {
+                    self.leave_fullscreen_for_dialog(ctx);
                     dialogs::open_preferences(&mut self.dialogs, &self.settings);
                 }
-                "help.shortcuts" => dialogs::open_shortcuts(&mut self.dialogs),
-                "help.about" => dialogs::open_about(&mut self.dialogs),
+                "help.shortcuts" => {
+                    self.leave_fullscreen_for_dialog(ctx);
+                    dialogs::open_shortcuts(&mut self.dialogs);
+                }
+                "help.about" => {
+                    self.leave_fullscreen_for_dialog(ctx);
+                    dialogs::open_about(&mut self.dialogs);
+                }
                 "recent.clear" => {
                     if self.recent_files.clear() {
                         self.persist_recent();
@@ -879,18 +902,22 @@ impl eframe::App for VidCraftApp {
         }
 
         // Self-drawn window chrome (borderless window, custom title bar).
-        crate::ui::title_bar::title_bar(
-            ui,
-            frame,
-            "VidCraft",
-            &mut self.checkables,
-            &mut self.title_bar_state,
-            &mut self.settings,
-            crate::ui::title_bar::TitleBarStyle {
-                tokens: &self.tokens,
-                show_menus: self.ui_state.effective_visible(ui_state::MENU_BAR_VISIBLE),
-            },
-        );
+        // Fullscreen shows only the video, the control panel and the
+        // right-click menu, so the title bar is skipped entirely.
+        if !self.checkables.fullscreen {
+            crate::ui::title_bar::title_bar(
+                ui,
+                frame,
+                "VidCraft",
+                &mut self.checkables,
+                &mut self.title_bar_state,
+                &mut self.settings,
+                crate::ui::title_bar::TitleBarStyle {
+                    tokens: &self.tokens,
+                    show_menus: self.ui_state.effective_visible(ui_state::MENU_BAR_VISIBLE),
+                },
+            );
+        }
 
         if self.ui_state.effective_visible(ui_state::TOOLBARS_VISIBLE) {
             egui::Panel::top("toolbar").show(ui, |ui| {
@@ -988,13 +1015,13 @@ impl eframe::App for VidCraftApp {
                         match request {
                             PlaylistRequest::Play(index) => self.play_playlist_index(index),
                             PlaylistRequest::AddFiles => {
-                                self.open_dialog(DialogPurpose::AddFiles);
+                                self.open_dialog(DialogPurpose::AddFiles, ui.ctx());
                             }
                             PlaylistRequest::Save => {
-                                self.open_dialog(DialogPurpose::SavePlaylist);
+                                self.open_dialog(DialogPurpose::SavePlaylist, ui.ctx());
                             }
                             PlaylistRequest::Load => {
-                                self.open_dialog(DialogPurpose::LoadPlaylist);
+                                self.open_dialog(DialogPurpose::LoadPlaylist, ui.ctx());
                             }
                             PlaylistRequest::Persist => {
                                 self.checkables.repeat = self.playlist_order.repeat_mode();
@@ -1129,7 +1156,9 @@ impl eframe::App for VidCraftApp {
             }
         }
 
-        crate::ui::title_bar::resize_handles(ui);
+        if !self.checkables.fullscreen {
+            crate::ui::title_bar::resize_handles(ui);
+        }
 
         // Right-click menus on the video surface and the control panel.
         let just_opened = context_menu::detect(
@@ -1149,15 +1178,20 @@ impl eframe::App for VidCraftApp {
             self.checkables.push_command(command);
         }
 
-        // Preferences and Keyboard Shortcuts windows.
-        let outcome = dialogs::show(ui.ctx(), &mut self.dialogs, &mut self.settings);
-        if outcome.preferences_applied {
-            let speed = self.settings.get_f64("playback/defaultSpeed").unwrap_or(1.0);
-            let _ = self.player.set_speed(speed);
-            self.notify_info("Preferences applied");
-        }
-        if let Some(url) = outcome.open_url {
-            self.open_paths(vec![PathBuf::from(url)], true);
+        // Preferences and Keyboard Shortcuts windows. Fullscreen shows only
+        // the video, control panel and right-click menu; dialogs requested in
+        // fullscreen leave it first (see leave_fullscreen_for_dialog), and any
+        // dialog already open is hidden until fullscreen ends.
+        if !self.checkables.fullscreen {
+            let outcome = dialogs::show(ui.ctx(), &mut self.dialogs, &mut self.settings);
+            if outcome.preferences_applied {
+                let speed = self.settings.get_f64("playback/defaultSpeed").unwrap_or(1.0);
+                let _ = self.player.set_speed(speed);
+                self.notify_info("Preferences applied");
+            }
+            if let Some(url) = outcome.open_url {
+                self.open_paths(vec![PathBuf::from(url)], true);
+            }
         }
 
         // Remember the window geometry for the next launch (saved on exit).
@@ -1170,7 +1204,9 @@ impl eframe::App for VidCraftApp {
 
         // Deferred work: dialogs, background jobs, queued commands and the
         // playlist sequencer run once per frame after every UI surface.
-        self.pump_file_dialog(ui.ctx());
+        if !self.checkables.fullscreen {
+            self.pump_file_dialog(ui.ctx());
+        }
         self.pump_jobs();
         self.run_commands(ui.ctx());
         self.sync_checkable_effects(ui.ctx());
