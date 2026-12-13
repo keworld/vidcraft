@@ -309,4 +309,45 @@ mod tests {
         assert_eq!(action_icon("audio.mute", false, false), "volume-2");
         assert_eq!(action_icon("audio.mute", false, true), "volume-x");
     }
+
+    /// Performance probe (Phase 10): 1000 icon draws per frame.
+    /// Run: cargo test --release icon_draw_benchmark -- --ignored --nocapture
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn icon_draw_benchmark() {
+        use std::time::Instant;
+        let ctx = egui::Context::default();
+        let mut times = Vec::new();
+        for frame in 0..12 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let mut output = ctx.run_ui(input, |ui| {
+                for index in 0..1000 {
+                    let x = (index % 40) as f32 * 18.0;
+                    let y = (index / 40) as f32 * 18.0;
+                    draw_icon(
+                        ui,
+                        "play",
+                        Rect::from_min_size(Pos2::new(x, y), Vec2::splat(16.0)),
+                        Color32::WHITE,
+                    );
+                }
+            });
+            output.textures_delta.clear();
+            if frame >= 2 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        let mut sorted = times;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "1000 icon draws: p50={:.2} ms p95={:.2} ms max={:.2} ms",
+            crate::perf::percentile(&sorted, 0.5),
+            crate::perf::percentile(&sorted, 0.95),
+            sorted.last().copied().unwrap_or(0.0)
+        );
+    }
 }

@@ -88,6 +88,7 @@ pub struct VidCraftApp {
     pause_at_startup: bool,
     context_menu: Option<ContextMenuState>,
     control_panel_state: ControlPanelState,
+    perf: Option<crate::perf::PerfRecorder>,
 }
 
 /// Zoom factor per step (source `DisplayController::kZoomStep`).
@@ -186,6 +187,7 @@ impl VidCraftApp {
             pause_at_startup: false,
             context_menu: None,
             control_panel_state: ControlPanelState::default(),
+            perf: crate::perf::PerfRecorder::from_env(),
         }
     }
 
@@ -864,11 +866,16 @@ impl VidCraftApp {
 impl eframe::App for VidCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let now = Instant::now();
+        if let Some(perf) = &mut self.perf {
+            perf.begin_frame(ui.ctx().cumulative_pass_nr());
+        }
         // mpv events update position/duration/pause/end state; drain them
         // before anything reads the player.
+        let events_start = Instant::now();
         if self.player.process_events() {
             ui.ctx().request_repaint();
         }
+        let mut events_time = events_start.elapsed();
         if self.player.state() == PlaybackState::Playing {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -901,6 +908,7 @@ impl eframe::App for VidCraftApp {
             self.applied_theme = Some((theme_id, is_dark));
         }
 
+        let panels_start = Instant::now();
         // Self-drawn window chrome (borderless window, custom title bar).
         // Fullscreen shows only the video, the control panel and the
         // right-click menu, so the title bar is skipped entirely.
@@ -1033,6 +1041,8 @@ impl eframe::App for VidCraftApp {
                 });
         }
 
+        let mut panels_time = panels_start.elapsed();
+
         // No frame padding: the video surface sits flush against the edges.
         let mut video_input = None;
         let central = egui::CentralPanel::default()
@@ -1041,6 +1051,7 @@ impl eframe::App for VidCraftApp {
                 crate::ui::video_surface::paint_video(
                     ui,
                     self.renderer.as_ref().map(|r| r.handle()),
+                    self.perf.as_ref().map(|perf| perf.video_timer()),
                 );
                 // Capture input now; the gesture filter needs the final
                 // control-panel rect, known only after every panel is drawn.
@@ -1063,6 +1074,7 @@ impl eframe::App for VidCraftApp {
         // bottom of the video area (above the status bar when visible). Middle
         // order keeps it below menus and dialog windows, which are drawn later.
         if !minimal && mode == PlacementMode::Overlay && !decision.hidden {
+            let overlay_start = Instant::now();
             let video_rect = central.response.rect;
             let window_rect = ui.ctx().content_rect();
             let offset = egui::vec2(video_rect.min.x, -(window_rect.max.y - video_rect.max.y));
@@ -1086,6 +1098,7 @@ impl eframe::App for VidCraftApp {
                 });
             control_rect = area.response.rect;
             self.control_panel_state.set_panel_rect(control_rect);
+            panels_time += overlay_start.elapsed();
         }
 
         // Feed pointer events from egui into the gesture recognizer, after all
@@ -1207,16 +1220,25 @@ impl eframe::App for VidCraftApp {
         if !self.checkables.fullscreen {
             self.pump_file_dialog(ui.ctx());
         }
+        let jobs_start = Instant::now();
         self.pump_jobs();
+        events_time += jobs_start.elapsed();
         self.run_commands(ui.ctx());
         self.sync_checkable_effects(ui.ctx());
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());
         self.handle_startup_path();
         self.persist_ui_state(now);
+        let playlist_rows = self.playlist.len();
+        if let Some(perf) = &mut self.perf {
+            perf.end_frame(events_time, panels_time, playlist_rows);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        if let Some(perf) = &mut self.perf {
+            perf.finish();
+        }
         // Flush UI state and the window geometry once, at shutdown.
         if !self.window_maximized && !self.checkables.fullscreen {
             if let Some(rect) = self.last_window_rect {

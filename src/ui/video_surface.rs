@@ -164,8 +164,13 @@ pub fn event_hits_video(
 }
 
 /// Paint the mpv video as an underlay inside the given Ui. egui paints its
-/// chrome afterwards, on top.
-pub fn paint_video(ui: &mut egui::Ui, renderer: Option<RenderHandle>) {
+/// chrome afterwards, on top. `video_timer`, when present, records the paint
+/// callback duration for the performance harness.
+pub fn paint_video(
+    ui: &mut egui::Ui,
+    renderer: Option<RenderHandle>,
+    video_timer: Option<Arc<crate::perf::VideoTimer>>,
+) {
     let Some(handle) = renderer else {
         // Do NOT use centered_and_justified here: it consumes the whole Ui
         // height and pushes the transport/control panels below the window.
@@ -174,6 +179,7 @@ pub fn paint_video(ui: &mut egui::Ui, renderer: Option<RenderHandle>) {
     };
     let rect = ui.max_rect();
     let callback = egui_glow::CallbackFn::new(move |info, painter| {
+        let started = video_timer.as_ref().map(|_| Instant::now());
         let scale = info.pixels_per_point;
         let x = (info.viewport.min.x * scale).round() as i32;
         let top = (info.viewport.min.y * scale).round() as i32;
@@ -182,6 +188,9 @@ pub fn paint_video(ui: &mut egui::Ui, renderer: Option<RenderHandle>) {
         // GL's origin is bottom-left.
         let y = info.screen_size_px[1] as i32 - (top + h);
         let _ = handle.render(painter.gl(), x, y, w, h);
+        if let (Some(timer), Some(started)) = (&video_timer, started) {
+            timer.store(started.elapsed());
+        }
     });
     ui.painter().add(egui::PaintCallback {
         rect,

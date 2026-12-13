@@ -353,4 +353,46 @@ mod tests {
         assert!(!matches_filter(&playlist, 1, "holiday"));
         assert!(matches_filter(&playlist, 1, ""));
     }
+
+    /// Performance probe (Phase 10): lays out a 10 000-item playlist.
+    /// Run: cargo test --release playlist_layout_benchmark -- --ignored --nocapture
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn playlist_layout_benchmark_10k() {
+        use std::time::Instant;
+        let mut playlist = Playlist::new();
+        for index in 0..10_000 {
+            let _ = playlist.append_item(&format!("/tmp/clip{index}.mp4"), "", None);
+        }
+        let mut order = PlaybackOrder::new(1);
+        let mut state = PlaylistPanelState::default();
+        let ctx = egui::Context::default();
+        let mut times = Vec::new();
+        for frame in 0..12 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(400.0);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+            });
+            output.textures_delta.clear();
+            if frame >= 2 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        let mut sorted = times;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "playlist 10k rows: p50={:.2} ms p95={:.2} ms max={:.2} ms",
+            crate::perf::percentile(&sorted, 0.5),
+            crate::perf::percentile(&sorted, 0.95),
+            sorted.last().copied().unwrap_or(0.0)
+        );
+    }
 }

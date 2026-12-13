@@ -18,6 +18,7 @@ mod library;
 mod playlist;
 mod app;
 mod notify;
+mod perf;
 mod player;
 mod shortcuts;
 mod theme;
