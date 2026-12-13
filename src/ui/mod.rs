@@ -5,7 +5,6 @@ pub mod appearance;
 pub mod chrome;
 pub mod context_menu;
 pub mod dialogs;
-pub mod subtitle_notice;
 pub mod title_bar;
 pub mod icon_data;
 pub mod icons;

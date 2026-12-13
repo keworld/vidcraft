@@ -1204,13 +1204,10 @@ impl eframe::App for VidCraftApp {
         }
         self.handle_subtitle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
-        // request_repaint from their threads). The only timed repaint left is
-        // for expiring notifications; autohide schedules its own deadline.
+        // request_repaint from their threads); autohide schedules its own
+        // deadline. Notifications are kept in the model but never displayed.
         self.sync_ui_state();
         self.notifications.expire(now);
-        if !self.notifications.active().is_empty() {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
-        }
         self.notifications
             .set_hidden(self.checkables.minimal_mode || self.checkables.fullscreen);
 
@@ -1437,15 +1434,6 @@ impl eframe::App for VidCraftApp {
             self.subtitle_margin_offset = margin_offset;
             let _ = self.player.set_subtitle_margin_offset(margin_offset);
         }
-
-        // Subtitle-styled app notices replace the removed status bar.
-        crate::ui::subtitle_notice::draw(
-            ui,
-            &self.notifications,
-            &self.subtitle_prefs,
-            central.response.rect,
-            control_rect,
-        );
 
         // Feed pointer events from egui into the gesture recognizer, after all
         // panels exist: clicks on the control panel must never toggle playback.
