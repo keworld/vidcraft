@@ -876,13 +876,14 @@ impl eframe::App for VidCraftApp {
             ui.ctx().request_repaint();
         }
         let mut events_time = events_start.elapsed();
-        if self.player.state() == PlaybackState::Playing {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
-        }
-        // Registry first: the chrome visibility below reads the effective
-        // state (preference && !minimal && !fullscreen) for this frame.
+        // Repaints are driven by mpv events and render updates (they call
+        // request_repaint from their threads). The only timed repaint left is
+        // for expiring notifications; autohide schedules its own deadline.
         self.sync_ui_state();
         self.notifications.expire(now);
+        if !self.notifications.active().is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         self.notifications
             .set_hidden(self.checkables.minimal_mode || self.checkables.fullscreen);
 

@@ -37,6 +37,8 @@ extern "C" fn update_callback(data: *mut c_void) {
     }
     let flag = unsafe { &*(data as *const AtomicBool) };
     flag.store(true, Ordering::SeqCst);
+    // A new video frame is ready: wake the UI instead of waiting for a timer.
+    crate::player::event_loop::request_repaint();
 }
 
 /// Build the parameter array for `mpv_render_context_create`.

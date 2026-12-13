@@ -27,6 +27,11 @@ pub fn set_repaint_context(context: egui::Context) {
 
 extern "C" fn wakeup_callback(_data: *mut c_void) {
     WAKEUP_PENDING.store(true, Ordering::SeqCst);
+    request_repaint();
+}
+
+/// Wake the egui UI from an mpv thread (event or render update).
+pub fn request_repaint() {
     let context = REPAINT_CONTEXT
         .lock()
         .map(|slot| slot.clone())
