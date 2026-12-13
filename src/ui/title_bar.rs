@@ -5,16 +5,18 @@
 use egui::viewport::{ResizeDirection, ViewportCommand};
 use egui::{Align2, Color32, FontId, Rect, Sense, Vec2};
 
+use crate::actions::CheckableState;
+
 /// Draw the custom title bar at the very top of the window.
-pub fn title_bar(ui: &mut egui::Ui, title: &str) {
+pub fn title_bar(ui: &mut egui::Ui, title: &str, state: &mut CheckableState) {
     let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
     let ctx = ui.ctx().clone();
     egui::Panel::top("title-bar").show(ui, |ui| {
         ui.horizontal(|ui| {
             let buttons_width = 78.0;
-            let drag_width = (ui.available_width() - buttons_width).max(1.0);
+            let title_width = 100.0;
             let (drag_rect, drag_response) =
-                ui.allocate_exact_size(Vec2::new(drag_width, 24.0), Sense::click_and_drag());
+                ui.allocate_exact_size(Vec2::new(title_width, 24.0), Sense::click_and_drag());
             ui.painter().text(
                 drag_rect.min + Vec2::new(8.0, drag_rect.height() / 2.0),
                 Align2::LEFT_CENTER,
@@ -28,6 +30,11 @@ pub fn title_bar(ui: &mut egui::Ui, title: &str) {
             if drag_response.double_clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
+            // Menu bar lives inside the title bar (PhotoCraft-style).
+            crate::ui::chrome::menu_bar_inline(state, ui);
+            // Push window buttons to the right edge.
+            let spacer = (ui.available_width() - buttons_width).max(0.0);
+            ui.add_space(spacer);
             if ui.small_button("−").on_hover_text("Minimize").clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }

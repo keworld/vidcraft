@@ -118,20 +118,21 @@ impl eframe::App for VidCraftApp {
         }
 
         // Self-drawn window chrome (borderless window, custom title bar).
-        crate::ui::title_bar::title_bar(ui, "VidCraft");
+        crate::ui::title_bar::title_bar(ui, "VidCraft", &mut self.checkables);
 
-        if self.checkables.menu_bar {
-            egui::Panel::top("menu").show(ui, |ui| {
-                crate::ui::chrome::menu_bar(&mut self.checkables, ui);
-            });
-        }
         if self.checkables.toolbars {
             egui::Panel::top("toolbar").show(ui, |ui| {
                 crate::ui::toolbar::toolbars_ui(&mut self.checkables, ui);
             });
         }
-        // Control panel sits on the bottom edge of the window. Inside it
-        // the seek bar is drawn above the transport buttons.
+        if self.checkables.status_bar {
+            egui::Panel::bottom("status").show(ui, |ui| {
+                crate::ui::status_bar::status_bar(&self.notifications, ui);
+            });
+        }
+
+        // Control panel sits above the status bar at the bottom edge.
+        // Inside it the seek bar is drawn above the transport buttons.
         egui::Panel::bottom("control-panel").show(ui, |ui| {
             crate::ui::control_panel::control_panel_ui(ui, 0.85, false, |ui| {
                 let _seek_step = self.settings.get_f64("playback/seekStep");
@@ -150,12 +151,6 @@ impl eframe::App for VidCraftApp {
                 crate::ui::transport_panel::transport_panel(&mut self.checkables, ui);
             });
         });
-        if self.checkables.status_bar {
-            egui::Panel::bottom("status").show(ui, |ui| {
-                crate::ui::status_bar::status_bar(&self.notifications, ui);
-            });
-        }
-
         egui::CentralPanel::default().show(ui, |ui| {
             crate::ui::video_surface::paint_video(
                 ui,

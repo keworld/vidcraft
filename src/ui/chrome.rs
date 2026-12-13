@@ -26,35 +26,36 @@ fn top_level_menus() -> Vec<&'static str> {
     menus
 }
 
-/// Build the menu bar from ActionMetadata (File/Play/Video/Audio/Playlist/
-/// View/Tools/Help, with submenus such as Video/Zoom).
-pub fn menu_bar(state: &mut CheckableState, ui: &mut egui::Ui) {
-    // Panel::top gives a vertical Ui in egui 0.36; use an explicit
-    // horizontal layout so the menu entries form a single horizontal bar.
-    ui.horizontal(|ui| {
-        for menu in top_level_menus() {
-            ui.menu_button(menu, |ui| {
-                let actions: Vec<&'static Action> = actions::menu_actions(menu);
-                let mut emitted_submenus: Vec<&str> = Vec::new();
-                for action in actions {
-                    if let Some((_, submenu)) = action.menu_path.split_once('/') {
-                        if emitted_submenus.contains(&submenu) {
-                            continue;
-                        }
-                        emitted_submenus.push(submenu);
-                        ui.menu_button(submenu, |ui| {
-                            for sub_action in actions::menu_actions(menu)
-                                .into_iter()
-                                .filter(|a| a.menu_path.split_once('/') == Some((menu, submenu)))
-                            {
-                                action_item(sub_action, state, ui);
-                            }
-                        });
-                    } else {
-                        action_item(action, state, ui);
+/// Add the menu entries directly into the current (horizontal) Ui, so they
+/// can live inside the self-drawn title bar.
+pub fn menu_bar_inline(state: &mut CheckableState, ui: &mut egui::Ui) {
+    for menu in top_level_menus() {
+        ui.menu_button(menu, |ui| {
+            let actions: Vec<&'static Action> = actions::menu_actions(menu);
+            let mut emitted_submenus: Vec<&str> = Vec::new();
+            for action in actions {
+                if let Some((_, submenu)) = action.menu_path.split_once('/') {
+                    if emitted_submenus.contains(&submenu) {
+                        continue;
                     }
+                    emitted_submenus.push(submenu);
+                    ui.menu_button(submenu, |ui| {
+                        for sub_action in actions::menu_actions(menu)
+                            .into_iter()
+                            .filter(|a| a.menu_path.split_once('/') == Some((menu, submenu)))
+                        {
+                            action_item(sub_action, state, ui);
+                        }
+                    });
+                } else {
+                    action_item(action, state, ui);
                 }
-            });
-        }
-    });
+            }
+        });
+    }
+}
+
+/// Standalone horizontal menu bar (kept for non-titlebar contexts).
+pub fn menu_bar(state: &mut CheckableState, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| menu_bar_inline(state, ui));
 }
