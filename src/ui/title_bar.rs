@@ -56,6 +56,12 @@ fn caption_button(
     response.on_hover_text(tooltip)
 }
 
+/// Look and menu visibility of the title bar.
+pub struct TitleBarStyle<'a> {
+    pub tokens: &'a Tokens,
+    pub show_menus: bool,
+}
+
 /// Draw the custom title bar at the very top of the window.
 pub fn title_bar(
     ui: &mut egui::Ui,
@@ -64,8 +70,9 @@ pub fn title_bar(
     state: &mut CheckableState,
     bar_state: &mut TitleBarState,
     settings: &mut Settings,
-    tokens: &Tokens,
+    style: TitleBarStyle<'_>,
 ) {
+    let TitleBarStyle { tokens, show_menus } = style;
     let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
     let ctx = ui.ctx().clone();
     egui::Panel::top("title-bar").show(ui, |ui| {
@@ -104,7 +111,11 @@ pub fn title_bar(
                         Rect::from_center_size(brand_rect.center(), Vec2::splat(18.0)),
                     );
                     // Menu bar lives inside the title bar (PhotoCraft-style).
-                    crate::ui::chrome::menu_bar_inline(state, ui, settings)
+                    if show_menus {
+                        crate::ui::chrome::menu_bar_inline(state, ui, settings)
+                    } else {
+                        Vec::new()
+                    }
                 },
             )
             .inner;

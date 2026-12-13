@@ -42,6 +42,12 @@ pub fn build_load_args(path: &str, audio_url: &str) -> Vec<String> {
     ]
 }
 
+/// Whether a play/pause toggle pauses: yes while playing (`pause` flag 0),
+/// no while paused. Single source of truth for the toggle direction.
+fn should_pause(paused: i32) -> bool {
+    paused == 0
+}
+
 /// Player: facade over the libmpv handle.
 pub struct Player {
     handle: *mut c_void,
@@ -119,6 +125,11 @@ impl Player {
                     format!("setting mpv option '{name}' failed"),
                 ));
             }
+        }
+        // Opt-in mpv diagnostics (PV_MPV_LOG), no cost when off.
+        if std::env::var_os("PV_MPV_LOG").is_some() {
+            let _ = mpv::set_option_string(handle, "log-file", "/tmp/pv-mpv.log");
+            let _ = mpv::set_option_string(handle, "msg-level", "all=v");
         }
         let rc = mpv::initialize(handle);
         if rc < 0 {
@@ -256,14 +267,20 @@ impl Player {
         if !self.initialized {
             return Err(StatusT::error(StatusCode::Init, "backend not initialized"));
         }
+        // Use the model state (synchronous) rather than the mpv pause flag so
+        // Play works immediately after Stop, before the end-file event lands
+        // (PlayerController::togglePlayPause).
+        if matches!(self.state, PlaybackStateT::Stopped | PlaybackStateT::Idle) {
+            return self.play();
+        }
         let mut paused = 0;
         if mpv::get_property_flag(self.handle, "pause", &mut paused) < 0 {
             return Err(StatusT::error(StatusCode::Internal, "getting mpv property 'pause' failed"));
         }
-        if paused == 0 {
-            self.play()
-        } else {
+        if should_pause(paused) {
             self.pause()
+        } else {
+            self.play()
         }
     }
 
@@ -472,6 +489,22 @@ impl Player {
         self.last_end_reason.take()
     }
 
+    /// Drain pending mpv events on the UI thread (port of drainEvents).
+    /// Returns whether any event was processed, so the caller can repaint.
+    pub fn process_events(&mut self) -> bool {
+        if self.handle.is_null() || !self.initialized {
+            return false;
+        }
+        event_loop::take_wakeup_pending();
+        let mut events = Vec::new();
+        event_loop::drain(self.handle, |event| events.push(event));
+        let processed = !events.is_empty();
+        for event in events {
+            self.handle_event(event);
+        }
+        processed
+    }
+
     // ----- event handling ------------------------------------------------------
 
     fn handle_event(&mut self, ev: mpv_event) {
@@ -620,6 +653,13 @@ mod tests {
                 "audio-file=http://x/a.m4a",
             ]
         );
+    }
+
+    #[test]
+    fn play_pause_toggle_targets_the_opposite_state() {
+        // Regression: playing must pause and paused must play.
+        assert!(should_pause(0));
+        assert!(!should_pause(1));
     }
 
     #[test]

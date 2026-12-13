@@ -21,6 +21,7 @@ mod notify;
 mod player;
 mod shortcuts;
 mod theme;
+mod ui_state;
 mod ui;
 mod settings;
 
@@ -74,13 +75,12 @@ fn main() {
 
     // Env flags (opt-in, off by default). Contract from the Qt source
     // (src/core/EnvFlags.h).
-    let reset_ui = cli.reset_ui || env_flag_is_set("PV_RESET_UI");
+    let reset_ui = cli.reset_ui || env_flag_is_one("PV_RESET_UI");
     let fullscreen_at_startup = env_flag_is_one("PV_FULLSCREEN");
-    // PV_PAUSE, PV_MPV_LOG and PV_DEBUG_ICONS are consumed in later phases
-    // (player backend / icons); they are read here to keep the contract explicit.
-    let _pause_at_startup = env_flag_is_one("PV_PAUSE");
+    let pause_at_startup = env_flag_is_one("PV_PAUSE");
+    // PV_MPV_LOG is consumed by the player's initialization.
     let _mpv_debug_log = env_flag_is_set("PV_MPV_LOG");
-    let _debug_icons = env_flag_is_set("PV_DEBUG_ICONS");
+    let debug_icons = env_flag_is_set("PV_DEBUG_ICONS");
 
     // Fatal libmpv init check: stderr message + non-zero exit.
     let mut backend = player::Player::new();
@@ -91,13 +91,21 @@ fn main() {
 
     let mut settings = settings::load();
     if reset_ui {
-        settings.reset();
+        // --reset-ui / PV_RESET_UI resets only the UI-state registry, never
+        // the whole configuration.
+        let mut state = ui_state::UiState::load(&settings);
+        state.reset_ui();
+        state.save(&mut settings);
+        let _ = settings.save();
+    }
+    if debug_icons {
+        ui::icons::debug_print();
     }
     // Shortcut conflicts are reported at startup (port of main.cpp qWarning).
     for conflict in shortcuts::conflicts(&shortcuts::bindings_with_overrides(&settings)) {
         eprintln!("vidcraft: shortcut conflict: {conflict}");
     }
-    app::run(settings, cli.path, fullscreen_at_startup, backend);
+    app::run(settings, cli.path, fullscreen_at_startup, pause_at_startup, backend);
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ pub struct TransportChanges {
 
 fn is_active(id: &str, state: &CheckableState) -> bool {
     match id {
-        "playback.repeatAll" => state.repeat == RepeatMode::All,
+        "playback.repeatAll" => state.repeat != RepeatMode::Off,
         "playback.shuffle" => state.shuffle,
         "audio.mute" => state.mute,
         _ => false,
@@ -103,7 +103,13 @@ pub fn transport_panel(
             let Some(action) = actions::metadata(id) else {
                 continue;
             };
-            let icon = icons::action_icon(id, playing, state.mute);
+            // The repeat button shows the whole repeat mode: plain icon for
+            // playlist repeat, "1" in the middle for repeat current.
+            let icon = if *id == "playback.repeatAll" && state.repeat == RepeatMode::One {
+                "repeat-1"
+            } else {
+                icons::action_icon(id, playing, state.mute)
+            };
             let response = icons::icon_button(ui, icon, 30.0, &tooltip(action), is_active(id, state));
             if response.clicked() {
                 if *id == "playback.repeatAll" {
@@ -172,7 +178,17 @@ mod tests {
         assert!(!is_active("playback.repeatAll", &state));
         state.repeat = RepeatMode::All;
         assert!(is_active("playback.repeatAll", &state));
+        // Repeat current also highlights the repeat button.
+        state.repeat = RepeatMode::One;
+        assert!(is_active("playback.repeatAll", &state));
         assert!(!is_active("playback.playPause", &state));
+    }
+
+    #[test]
+    fn repeat_cycles_off_playlist_current() {
+        assert_eq!(crate::ui::playlist_panel::next_repeat(RepeatMode::Off), RepeatMode::All);
+        assert_eq!(crate::ui::playlist_panel::next_repeat(RepeatMode::All), RepeatMode::One);
+        assert_eq!(crate::ui::playlist_panel::next_repeat(RepeatMode::One), RepeatMode::Off);
     }
 
     #[test]

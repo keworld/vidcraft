@@ -140,6 +140,27 @@ impl Default for ClickGestureRecognizer {
     }
 }
 
+/// Whether a raw egui event should feed the video gesture recognizer. The
+/// source recognizer lives on the video widget, not the whole window, so
+/// presses and wheel events only count inside the video rect *and* when the
+/// video is the topmost layer there (a dialog or menu over the video owns the
+/// pointer). Releases and moves pass through so a drag that leaves the widget
+/// still tracks.
+pub fn event_hits_video(
+    rect: egui::Rect,
+    event: &egui::Event,
+    pointer: Option<Pos2>,
+    top_layer_at: &dyn Fn(Pos2) -> bool,
+) -> bool {
+    let over_video = |pos: Pos2| rect.contains(pos) && top_layer_at(pos);
+    match event {
+        egui::Event::PointerButton { pos, pressed, .. } => !*pressed || over_video(*pos),
+        egui::Event::PointerMoved(_) => true,
+        egui::Event::MouseWheel { .. } => pointer.is_some_and(over_video),
+        _ => false,
+    }
+}
+
 /// Paint the mpv video as an underlay inside the given Ui. egui paints its
 /// chrome afterwards, on top.
 pub fn paint_video(ui: &mut egui::Ui, renderer: Option<RenderHandle>) {
@@ -172,6 +193,41 @@ mod tests {
 
     fn recognizer() -> (ClickGestureRecognizer, Instant) {
         (ClickGestureRecognizer::new(), Instant::now())
+    }
+
+    #[test]
+    fn only_events_over_the_video_reach_the_recognizer() {
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 80.0));
+        let inside = Pos2::new(50.0, 40.0);
+        let outside = Pos2::new(150.0, 40.0);
+        let press = |pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = |pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let free = |_: Pos2| true;
+        assert!(event_hits_video(rect, &press(inside), None, &free));
+        assert!(!event_hits_video(rect, &press(outside), None, &free));
+        // A release outside still ends the gesture that began inside.
+        assert!(event_hits_video(rect, &release(outside), None, &free));
+        // A dialog over the video owns the pointer: no press reaches it.
+        let covered = |pos: Pos2| !rect.contains(pos);
+        assert!(!event_hits_video(rect, &press(inside), None, &covered));
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(event_hits_video(rect, &wheel, Some(inside), &free));
+        assert!(!event_hits_video(rect, &wheel, Some(outside), &free));
     }
 
     #[test]

@@ -63,6 +63,7 @@ pub const ACTIONS: &[Action] = &[
     Action { id: "view.statusBar", label: "Status Bar", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 2, toolbar: None },
     Action { id: "view.playlist", label: "Playlist", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 3, toolbar: None },
     Action { id: "view.minimalMode", label: "Minimal Mode", shortcut: Some("Ctrl+Shift+M"), checkable: true, menu_path: "View", group: 0, order: 4, toolbar: None },
+    Action { id: "view.alwaysOnTop", label: "Always on Top", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 5, toolbar: None },
     // Audio
     Action { id: "audio.volumeUp", label: "Volume Up", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 0, toolbar: None },
     Action { id: "audio.volumeDown", label: "Volume Down", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 1, toolbar: None },
@@ -97,6 +98,14 @@ pub fn menu_actions(menu_path: &str) -> Vec<&'static Action> {
     out
 }
 
+/// Names of the toolbars assigned in the metadata table.
+pub fn toolbar_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = ACTIONS.iter().filter_map(|action| action.toolbar).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Actions assigned to a toolbar, ordered by (group, order).
 pub fn toolbar_actions(toolbar: &str) -> Vec<&'static Action> {
     let mut out: Vec<&'static Action> = ACTIONS
@@ -123,6 +132,7 @@ pub struct CheckableState {
     pub status_bar: bool,
     pub playlist: bool,
     pub minimal_mode: bool,
+    pub always_on_top: bool,
     pub mute: bool,
     /// Commands triggered since the last drain (non-checkable actions).
     commands: Vec<String>,
@@ -140,6 +150,7 @@ impl CheckableState {
             status_bar: true,
             playlist: false,
             minimal_mode: false,
+            always_on_top: false,
             mute: false,
             commands: Vec::new(),
         }
@@ -169,6 +180,7 @@ impl CheckableState {
             "view.statusBar" => Some(self.status_bar),
             "view.playlist" => Some(self.playlist),
             "view.minimalMode" => Some(self.minimal_mode),
+            "view.alwaysOnTop" => Some(self.always_on_top),
             "audio.mute" => Some(self.mute),
             _ => None,
         }
@@ -187,6 +199,7 @@ impl CheckableState {
             "view.statusBar" => self.status_bar = value,
             "view.playlist" => self.playlist = value,
             "view.minimalMode" => self.minimal_mode = value,
+            "view.alwaysOnTop" => self.always_on_top = value,
             "audio.mute" => self.mute = value,
             _ => {}
         }

@@ -205,7 +205,8 @@ pub fn action_icon(id: &str, playing: bool, muted: bool) -> &'static str {
         "playback.stop" => "square",
         "playback.seekMinus10" => "rotate-ccw",
         "playback.seekPlus10" => "rotate-cw",
-        "playback.repeatOff" | "playback.repeatOne" | "playback.repeatAll" => "repeat",
+        "playback.repeatOne" => "repeat-1",
+        "playback.repeatOff" | "playback.repeatAll" => "repeat",
         "playback.shuffle" => "shuffle",
         "audio.mute" => {
             if muted {
@@ -264,6 +265,15 @@ pub fn draw_app_icon(ui: &mut egui::Ui, rect: Rect) {
     ));
 }
 
+/// Print the embedded icon names (PV_DEBUG_ICONS), mirroring the source's
+/// icon-theme diagnostics.
+pub fn debug_print() {
+    eprintln!("Icon set: {} embedded Lucide icons", ICONS.len());
+    for (name, _) in ICONS {
+        eprintln!("Icon {name}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +294,12 @@ mod tests {
             let name = action_icon(action.id, true, true);
             assert!(geometry(name).is_some(), "{}: {name}", action.id);
         }
+    }
+
+    #[test]
+    fn repeat_one_has_its_own_icon() {
+        assert_eq!(action_icon("playback.repeatOne", false, false), "repeat-1");
+        assert_eq!(action_icon("playback.repeatAll", false, false), "repeat");
     }
 
     #[test]

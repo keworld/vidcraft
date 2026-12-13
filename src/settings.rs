@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Schema version (port of pv::app_settings::kSchemaVersion).
 pub const SCHEMA_VERSION: i64 = 1;
@@ -40,6 +40,20 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("interface/appearanceMode", "dark".to_string()),
         ("interface/darkTheme", "craft.artcraft".to_string()),
         ("interface/lightTheme", "craft.pro".to_string()),
+        // Window / control panel (port of AppSettings.h keys).
+        ("window/state", String::new()),
+        ("window/normalGeometry", String::new()),
+        ("controls/placement", "auto".to_string()),
+        ("controls/overlayOpacity", "0.85".to_string()),
+        ("controls/hideTimeoutMs", "5000".to_string()),
+        ("controls/autohide", "true".to_string()),
+        ("controls/overlayPos", "-1,-1".to_string()),
+        ("controls/advancedVisible", "false".to_string()),
+        ("controls/showRemaining", "true".to_string()),
+        (
+            "youtube/preferFormat",
+            "bestvideo[height<=1080][fps<=60][vcodec^=avc1]+bestaudio/best[height<=1080][fps<=60][vcodec^=avc1]/best[height<=1080][fps<=60]".to_string(),
+        ),
     ]
 }
 
@@ -77,6 +91,11 @@ impl Settings {
     /// Look up a raw string value.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(|value| value.as_str())
+    }
+
+    /// Remove a key (e.g. resetting a shortcut override to its default).
+    pub fn remove(&mut self, key: &str) -> Option<String> {
+        self.values.remove(key)
     }
 
     /// Parse a value as i64.
@@ -149,6 +168,7 @@ impl Settings {
 /// version is stale and reset to defaults.
 pub fn load() -> Settings {
     let path = config_path();
+    migrate_config_if_needed(&path, &legacy_config_path());
     let mut settings = if path.exists() {
         match fs::read_to_string(&path) {
             Ok(content) => Settings::from_lines(content.lines().map(|line| line.to_string())),
@@ -164,18 +184,43 @@ pub fn load() -> Settings {
     settings
 }
 
-/// Config path: `$XDG_CONFIG_HOME/vidcraft/config`, else
-/// `~/.config/vidcraft/config`.
+/// Config path: `$XDG_CONFIG_HOME/VidCraft/config`, else
+/// `~/.config/VidCraft/config`.
 pub fn config_path() -> PathBuf {
+    config_path_in("VidCraft")
+}
+
+/// The pre-rename config path (`vidcraft`), migrated once on load.
+fn legacy_config_path() -> PathBuf {
+    config_path_in("vidcraft")
+}
+
+fn config_path_in(app: &str) -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         if !dir.is_empty() {
-            return PathBuf::from(dir).join("vidcraft").join("config");
+            return PathBuf::from(dir).join(app).join("config");
         }
     }
     if let Some(home) = home_dir() {
-        return home.join(".config").join("vidcraft").join("config");
+        return home.join(".config").join(app).join("config");
     }
-    PathBuf::from("vidcraft").join("config")
+    PathBuf::from(app).join("config")
+}
+
+/// Move the old `vidcraft` config to the new `VidCraft` location once, so an
+/// existing user keeps their settings after the rename.
+fn migrate_config_if_needed(new_path: &Path, legacy_path: &Path) {
+    if new_path.exists() || !legacy_path.exists() {
+        return;
+    }
+    if let Some(parent) = new_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::rename(legacy_path, new_path).is_err() {
+        if let Ok(content) = fs::read_to_string(legacy_path) {
+            let _ = fs::write(new_path, content);
+        }
+    }
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -231,6 +276,24 @@ mod tests {
         settings.reset();
         assert_eq!(settings.get_int("volume"), Some(100));
         assert_eq!(settings.get_bool("mute"), Some(false));
+    }
+
+    #[test]
+    fn legacy_config_is_migrated_once() {
+        let dir = std::env::temp_dir().join(format!("vidcraft-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let legacy = dir.join("vidcraft/config");
+        let new = dir.join("VidCraft/config");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "volume=42\n").unwrap();
+        migrate_config_if_needed(&new, &legacy);
+        assert!(!legacy.exists());
+        assert_eq!(fs::read_to_string(&new).unwrap(), "volume=42\n");
+        // A second run never overwrites the new file.
+        fs::write(&legacy, "volume=1\n").unwrap();
+        migrate_config_if_needed(&new, &legacy);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "volume=42\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use std::ffi::{c_void, CStr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::actions::CheckableState;
 use crate::jobs::{JobRequest, JobResult, Jobs};
@@ -19,9 +19,12 @@ use crate::player::types::{EndReason, PlaybackState};
 use crate::player::Player;
 use crate::settings::Settings;
 use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
+use crate::ui::context_menu::{self, ContextMenuState};
+use crate::ui::dialogs::{self, DialogsState};
 use crate::ui::playlist_panel::{self, PlaylistPanelState, PlaylistRequest};
 use crate::ui::title_bar::TitleBarState;
 use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
+use crate::ui_state::{self, UiState, UiValue};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
@@ -48,7 +51,7 @@ pub struct VidCraftApp {
     proc_address: Option<ProcAddress>,
     gesture: ClickGestureRecognizer,
     last_seek_emit: Option<Instant>,
-    ab_loop: Option<(f64, f64)>,
+    ab_loop: Option<crate::ui::seek_bar::AbLoop>,
     zoom: f64,
     title_bar_state: TitleBarState,
     applied_theme: Option<(ThemeId, bool)>,
@@ -63,7 +66,20 @@ pub struct VidCraftApp {
     applied_fullscreen: bool,
     applied_panscan: bool,
     applied_mute: bool,
+    applied_always_on_top: bool,
+    ui_state: UiState,
+    dialogs: DialogsState,
+    last_ui_persist: Instant,
+    last_window_rect: Option<egui::Rect>,
+    window_maximized: bool,
+    pause_at_startup: bool,
+    context_menu: Option<ContextMenuState>,
 }
+
+/// Zoom factor per step (source `DisplayController::kZoomStep`).
+const ZOOM_STEP: f64 = 1.25;
+/// Bounds of the zoom factor (1.0 = fit).
+const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
 
 fn shuffle_seed() -> u32 {
     std::time::SystemTime::now()
@@ -74,24 +90,31 @@ fn shuffle_seed() -> u32 {
 
 impl VidCraftApp {
     pub fn new(settings: Settings, mut player: Player) -> Self {
-        // Restore the saved audio state on startup.
-        let volume = settings.get_int("volume").unwrap_or(100) as i32;
-        let mute = settings.get_bool("mute").unwrap_or(false);
-        let _ = player.set_volume(volume);
-        let _ = player.set_mute(mute);
+        // Restore the persisted UI state into the live widgets/player.
+        let ui_state = UiState::load(&settings);
+        let _ = player.set_volume(ui_state.int(ui_state::VOLUME) as i32);
+        let _ = player.set_mute(ui_state.bool(ui_state::MUTE));
+        let _ = player.set_speed(ui_state.double(ui_state::SPEED));
         let mut checkables = CheckableState::new();
-        checkables.mute = mute;
+        checkables.mute = ui_state.bool(ui_state::MUTE);
+        checkables.toolbars = ui_state.bool(ui_state::TOOLBARS_VISIBLE);
+        checkables.playlist = ui_state.bool(ui_state::PLAYLIST_VISIBLE);
+        checkables.status_bar = ui_state.bool(ui_state::STATUS_BAR_VISIBLE);
+        checkables.menu_bar = ui_state.bool(ui_state::MENU_BAR_VISIBLE);
+        checkables.minimal_mode = ui_state.bool(ui_state::MINIMAL_MODE);
+        checkables.fullscreen = ui_state.bool(ui_state::FULLSCREEN);
+        checkables.panscan = ui_state.bool(ui_state::PANSCAN);
+        checkables.always_on_top = ui_state.bool(ui_state::ALWAYS_ON_TOP);
 
         let mut playlist_order = PlaybackOrder::new(shuffle_seed());
-        let repeat = RepeatMode::from_i32(
-            settings.get_int("playlist/repeatMode").unwrap_or(0) as i32,
-        )
-        .unwrap_or(RepeatMode::Off);
+        let repeat =
+            RepeatMode::from_i32(ui_state.int(ui_state::REPEAT_MODE) as i32)
+                .unwrap_or(RepeatMode::Off);
         playlist_order.set_repeat_mode(repeat);
-        let shuffle = settings.get_bool("playlist/shuffle").unwrap_or(false);
+        let shuffle = ui_state.bool(ui_state::SHUFFLE);
         playlist_order.set_shuffle(shuffle);
         playlist_order
-            .set_stop_after_current(settings.get_bool("playlist/stopAfterCurrent").unwrap_or(false));
+            .set_stop_after_current(ui_state.bool(ui_state::STOP_AFTER_CURRENT));
         checkables.repeat = repeat;
         checkables.shuffle = shuffle;
 
@@ -109,8 +132,11 @@ impl VidCraftApp {
             .default_save_extension("Playlist");
 
         let applied_mute = checkables.mute;
-        let applied_fullscreen = checkables.fullscreen;
+        // The window starts unfullscreen unless run() restores it, so let the
+        // first frame apply a persisted fullscreen preference.
+        let applied_fullscreen = false;
         let applied_panscan = checkables.panscan;
+        let applied_always_on_top = checkables.always_on_top;
         Self {
             renderer: None,
             player,
@@ -137,7 +163,21 @@ impl VidCraftApp {
             applied_fullscreen,
             applied_panscan,
             applied_mute,
+            applied_always_on_top,
+            ui_state,
+            dialogs: DialogsState::default(),
+            last_ui_persist: Instant::now(),
+            last_window_rect: None,
+            window_maximized: false,
+            pause_at_startup: false,
+            context_menu: None,
         }
+    }
+
+    /// Startup flags from the environment/CLI (`PV_PAUSE`).
+    pub fn with_startup_flags(mut self, pause_at_startup: bool) -> Self {
+        self.pause_at_startup = pause_at_startup;
+        self
     }
 
     pub fn with_path(mut self, path: Option<String>) -> Self {
@@ -427,10 +467,74 @@ impl VidCraftApp {
                 "file.exit" | "file.close" => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                "playback.speedUp" => self.set_speed(self.player.speed() + 0.25),
+                "playback.speedDown" => self.set_speed(self.player.speed() - 0.25),
+                "playback.speedReset" => self.set_speed(1.0),
+                "video.zoomFit" => self.reset_zoom(),
+                "video.zoomIn" => self.set_zoom(self.zoom * ZOOM_STEP),
+                "video.zoomOut" => self.set_zoom(self.zoom / ZOOM_STEP),
+                "video.aspectAuto" => {
+                    let _ = self.player.set_video_aspect("auto");
+                }
+                "video.aspect16x9" => {
+                    let _ = self.player.set_video_aspect("16:9");
+                }
+                "video.aspect4x3" => {
+                    let _ = self.player.set_video_aspect("4:3");
+                }
+                "video.rotate0" => {
+                    let _ = self.player.set_video_rotate(0);
+                }
+                "video.rotate90" => {
+                    let _ = self.player.set_video_rotate(90);
+                }
+                "playback.abSetA" => {
+                    let a = self.player.position();
+                    self.set_ab_a(a);
+                }
+                "playback.abSetB" => {
+                    let b = self.player.position();
+                    self.set_ab_b(b);
+                }
+                "playback.abClear" => {
+                    self.ab_loop = None;
+                    let _ = self.player.set_ab_loop(0.0, 0.0, true);
+                    self.notify_info("A-B loop cleared");
+                }
+                "file.openUrl" => dialogs::open_url(&mut self.dialogs),
+                "playlist.add" => self.open_dialog(DialogPurpose::AddFiles),
+                "playlist.remove" => {
+                    if let Some(index) = self.playlist_panel.selected.take() {
+                        let _ = self.playlist.remove_rows(index, 1);
+                    } else if let Some(index) = self.playlist.current_index() {
+                        let _ = self.playlist.remove_rows(index, 1);
+                    }
+                }
+                "playlist.clear" => self.playlist.clear(),
+                "playlist.sort" => {
+                    let _ = self.playlist.sort_items(
+                        self.playlist_panel.sort_mode,
+                        self.playlist_panel.sort_ascending,
+                    );
+                }
+                "tools.customizeToolbar" => {
+                    dialogs::open_toolbar_customization(&mut self.dialogs);
+                }
+                "tools.preferences" => {
+                    dialogs::open_preferences(&mut self.dialogs, &self.settings);
+                }
+                "help.shortcuts" => dialogs::open_shortcuts(&mut self.dialogs),
+                "help.about" => dialogs::open_about(&mut self.dialogs),
                 "recent.clear" => {
                     if self.recent_files.clear() {
                         self.persist_recent();
                     }
+                }
+                "reset.uiLayout" => {
+                    self.ui_state.reset_ui();
+                    self.ui_state.save(&mut self.settings);
+                    let _ = self.settings.save();
+                    self.pull_ui_state();
                 }
                 other => {
                     if let Some(path) = other.strip_prefix("open:") {
@@ -447,6 +551,63 @@ impl VidCraftApp {
         let _ = self.player.set_volume(volume);
         self.settings.set("volume", volume);
         let _ = self.settings.save();
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        let speed = speed.clamp(0.25, 4.0);
+        let _ = self.player.set_speed(speed);
+        self.settings.set("speed", speed);
+        let _ = self.settings.save();
+        self.notify_info(format!("Speed {speed:.2}x"));
+    }
+
+    fn set_zoom(&mut self, zoom: f64) {
+        self.zoom = zoom.clamp(*ZOOM_RANGE.start(), *ZOOM_RANGE.end());
+        let _ = self.player.set_video_zoom(self.zoom);
+        self.gesture.set_zoomed(self.zoom > 1.0);
+    }
+
+    fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+        let _ = self.player.set_video_zoom(1.0);
+        let _ = self.player.set_video_pan(0.0, 0.0);
+        self.gesture.set_zoomed(false);
+        self.checkables.panscan = false;
+        let _ = self.player.set_panscan(false);
+    }
+
+    /// Set A: mark it on the seek bar (and drop any previous B).
+    fn set_ab_a(&mut self, a: f64) {
+        self.ab_loop = Some(crate::ui::seek_bar::AbLoop { a, b: None });
+        let _ = self.player.set_ab_loop(0.0, 0.0, true);
+        self.notify_info(format!(
+            "A = {} (set B next)",
+            crate::ui::seek_bar::format_time(a)
+        ));
+    }
+
+    /// Set B: mark it, jump back to A and loop (mpv's ab-loop does the loop).
+    fn set_ab_b(&mut self, b: f64) {
+        let Some(ab) = self.ab_loop else {
+            self.notify_error("Set A before B");
+            return;
+        };
+        if b <= ab.a {
+            self.notify_error("B must be after A");
+            return;
+        }
+        self.ab_loop = Some(crate::ui::seek_bar::AbLoop {
+            a: ab.a,
+            b: Some(b),
+        });
+        let _ = self.player.set_ab_loop(ab.a, b, false);
+        let _ = self.player.seek_absolute(ab.a, false);
+        let _ = self.player.play();
+        self.notify_info(format!(
+            "A-B loop {}-{}",
+            crate::ui::seek_bar::format_time(ab.a),
+            crate::ui::seek_bar::format_time(b)
+        ));
     }
 
     /// Keep checkable toggles in sync with the player and the playback order.
@@ -466,6 +627,16 @@ impl VidCraftApp {
         if self.checkables.panscan != self.applied_panscan {
             self.applied_panscan = self.checkables.panscan;
             let _ = self.player.set_panscan(self.checkables.panscan);
+        }
+        if self.checkables.always_on_top != self.applied_always_on_top {
+            self.applied_always_on_top = self.checkables.always_on_top;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                if self.checkables.always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
+            ));
         }
         if self.playlist_order.repeat_mode() != self.checkables.repeat {
             self.playlist_order.set_repeat_mode(self.checkables.repeat);
@@ -495,6 +666,68 @@ impl VidCraftApp {
         let _ = self.settings.save();
     }
 
+    /// Push the live app state into the UI-state registry.
+    fn sync_ui_state(&mut self) {
+        let checkables = &self.checkables;
+        let order = &self.playlist_order;
+        let volume = self.player.volume();
+        let speed = self.player.speed();
+        let state = &mut self.ui_state;
+        state.set(ui_state::TOOLBARS_VISIBLE, UiValue::Bool(checkables.toolbars));
+        state.set(ui_state::PLAYLIST_VISIBLE, UiValue::Bool(checkables.playlist));
+        state.set(ui_state::STATUS_BAR_VISIBLE, UiValue::Bool(checkables.status_bar));
+        state.set(ui_state::MENU_BAR_VISIBLE, UiValue::Bool(checkables.menu_bar));
+        state.set(ui_state::MINIMAL_MODE, UiValue::Bool(checkables.minimal_mode));
+        state.set(ui_state::FULLSCREEN, UiValue::Bool(checkables.fullscreen));
+        state.set(ui_state::ALWAYS_ON_TOP, UiValue::Bool(checkables.always_on_top));
+        state.set(ui_state::PANSCAN, UiValue::Bool(checkables.panscan));
+        state.set(ui_state::MUTE, UiValue::Bool(checkables.mute));
+        state.set(
+            ui_state::REPEAT_MODE,
+            UiValue::Int(i64::from(order.repeat_mode().as_i32())),
+        );
+        state.set(ui_state::SHUFFLE, UiValue::Bool(order.shuffle()));
+        state.set(ui_state::STOP_AFTER_CURRENT, UiValue::Bool(order.stop_after_current()));
+        state.set(ui_state::VOLUME, UiValue::Int(i64::from(volume)));
+        state.set(ui_state::SPEED, UiValue::Double(speed));
+    }
+
+    /// Apply registry values back to the live widgets/player (UI reset).
+    fn pull_ui_state(&mut self) {
+        let state = &self.ui_state;
+        self.checkables.toolbars = state.bool(ui_state::TOOLBARS_VISIBLE);
+        self.checkables.playlist = state.bool(ui_state::PLAYLIST_VISIBLE);
+        self.checkables.status_bar = state.bool(ui_state::STATUS_BAR_VISIBLE);
+        self.checkables.menu_bar = state.bool(ui_state::MENU_BAR_VISIBLE);
+        self.checkables.minimal_mode = state.bool(ui_state::MINIMAL_MODE);
+        self.checkables.fullscreen = state.bool(ui_state::FULLSCREEN);
+        self.checkables.always_on_top = state.bool(ui_state::ALWAYS_ON_TOP);
+        self.checkables.panscan = state.bool(ui_state::PANSCAN);
+        self.checkables.mute = state.bool(ui_state::MUTE);
+        self.checkables.repeat = RepeatMode::from_i32(state.int(ui_state::REPEAT_MODE) as i32)
+            .unwrap_or(RepeatMode::Off);
+        self.checkables.shuffle = state.bool(ui_state::SHUFFLE);
+        self.playlist_order.set_repeat_mode(self.checkables.repeat);
+        self.playlist_order.set_shuffle(self.checkables.shuffle);
+        self.playlist_order
+            .set_stop_after_current(state.bool(ui_state::STOP_AFTER_CURRENT));
+        let _ = self.player.set_volume(state.int(ui_state::VOLUME) as i32);
+        let _ = self.player.set_mute(self.checkables.mute);
+        let _ = self.player.set_speed(state.double(ui_state::SPEED));
+    }
+
+    /// Write changed UI state to the settings store at most twice a second
+    /// (the source syncs on a 500 ms timer); `on_exit` flushes the rest.
+    fn persist_ui_state(&mut self, now: Instant) {
+        if now.duration_since(self.last_ui_persist) < Duration::from_millis(500) {
+            return;
+        }
+        self.last_ui_persist = now;
+        if self.ui_state.save(&mut self.settings) {
+            let _ = self.settings.save();
+        }
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|input| {
             input
@@ -512,6 +745,11 @@ impl VidCraftApp {
     fn handle_startup_path(&mut self) {
         if let Some(path) = self.path.take() {
             self.open_paths(vec![PathBuf::from(path)], true);
+            // PV_PAUSE applies once the startup file is loaded.
+            if self.pause_at_startup {
+                self.pause_at_startup = false;
+                let _ = self.player.pause();
+            }
         }
     }
 
@@ -527,12 +765,9 @@ impl VidCraftApp {
                 self.checkables.set("video.fullscreen", !current);
             }
             Gesture::ZoomStep(step) => {
-                // mpv video-zoom is relative: 1.0 = fit; step is +/-1.
-                let current = self.zoom;
-                let next = (current + step as f64).max(0.0);
-                self.zoom = next;
-                let _ = self.player.set_video_zoom(next + 1.0);
-                self.gesture.set_zoomed(next > 0.0);
+                // 1.0 = fit; each step multiplies by ZOOM_STEP.
+                let next = self.zoom * ZOOM_STEP.powf(f64::from(step));
+                self.set_zoom(next);
             }
             Gesture::Pan(dx, dy) => {
                 let _ = self.player.set_video_pan((dx / 100.0) as f64, (-dy / 100.0) as f64);
@@ -548,6 +783,17 @@ impl VidCraftApp {
 impl eframe::App for VidCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let now = Instant::now();
+        // mpv events update position/duration/pause/end state; drain them
+        // before anything reads the player.
+        if self.player.process_events() {
+            ui.ctx().request_repaint();
+        }
+        if self.player.state() == PlaybackState::Playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        // Registry first: the chrome visibility below reads the effective
+        // state (preference && !minimal && !fullscreen) for this frame.
+        self.sync_ui_state();
         self.notifications.expire(now);
         self.notifications
             .set_hidden(self.checkables.minimal_mode || self.checkables.fullscreen);
@@ -582,19 +828,23 @@ impl eframe::App for VidCraftApp {
             &mut self.checkables,
             &mut self.title_bar_state,
             &mut self.settings,
-            &self.tokens,
+            crate::ui::title_bar::TitleBarStyle {
+                tokens: &self.tokens,
+                show_menus: self.ui_state.effective_visible(ui_state::MENU_BAR_VISIBLE),
+            },
         );
 
-        if self.checkables.toolbars {
+        if self.ui_state.effective_visible(ui_state::TOOLBARS_VISIBLE) {
             egui::Panel::top("toolbar").show(ui, |ui| {
                 crate::ui::toolbar::toolbars_ui(
                     &mut self.checkables,
                     ui,
                     self.player.state() == PlaybackState::Playing,
+                    &self.settings,
                 );
             });
         }
-        if self.checkables.status_bar {
+        if self.ui_state.effective_visible(ui_state::STATUS_BAR_VISIBLE) {
             egui::Panel::bottom("status").show(ui, |ui| {
                 crate::ui::status_bar::status_bar(&self.notifications, ui);
             });
@@ -602,8 +852,19 @@ impl eframe::App for VidCraftApp {
 
         // Control panel sits above the status bar at the bottom edge.
         // Inside it the seek bar is drawn above the transport buttons.
-        egui::Panel::bottom("control-panel").show(ui, |ui| {
-            crate::ui::control_panel::control_panel_ui(ui, 0.85, false, |ui| {
+        let control_panel = if self.checkables.minimal_mode {
+            None
+        } else {
+            Some(egui::Panel::bottom("control-panel").show(ui, |ui| {
+            let overlay_opacity = self
+                .settings
+                .get_f64("controls/overlayOpacity")
+                .unwrap_or(0.85) as f32;
+            let advanced_visible = self
+                .settings
+                .get_bool("controls/advancedVisible")
+                .unwrap_or(false);
+            crate::ui::control_panel::control_panel_ui(ui, overlay_opacity, advanced_visible, |ui| {
                 let seek_step = self.settings.get_f64("playback/seekStep").unwrap_or(10.0);
                 if let Some(request) = crate::ui::seek_bar::seek_bar_ui(
                     ui,
@@ -641,10 +902,14 @@ impl eframe::App for VidCraftApp {
                     let _ = self.settings.save();
                 }
             });
-        });
+            }))
+        };
+        let control_rect = control_panel
+            .as_ref()
+            .map_or(egui::Rect::NOTHING, |panel| panel.response.rect);
 
         // Playlist dock on the right (View > Playlist, Playlist > Show Playlist).
-        if self.checkables.playlist {
+        if self.ui_state.effective_visible(ui_state::PLAYLIST_VISIBLE) {
             // The collapsed strip keeps its own panel id so each state keeps
             // its remembered width.
             let collapsed = self.playlist_panel.collapsed;
@@ -686,7 +951,7 @@ impl eframe::App for VidCraftApp {
         }
 
         // No frame padding: the video surface sits flush against the edges.
-        egui::CentralPanel::default()
+        let central = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.tokens.canvas))
             .show(ui, |ui| {
             crate::ui::video_surface::paint_video(
@@ -695,10 +960,28 @@ impl eframe::App for VidCraftApp {
             );
 
             // Feed pointer events from egui into the gesture recognizer.
+            // Only events over the video surface count (the source recognizer
+            // lives on the video widget, so clicks on menus/buttons must not
+            // toggle playback).
+            let video_rect = ui.max_rect();
             let events: Vec<egui::Event> = ui.input(|input| input.events.clone());
             let ctrl = ui.input(|input| input.modifiers.ctrl);
+            let pointer = ui.input(|input| input.pointer.hover_pos());
+            let layer = ui.layer_id();
+            let ctx = ui.ctx().clone();
             let mut gestures = Vec::new();
             for event in events {
+                // Only when the video is on top under the pointer: a click in
+                // a dialog or menu floating over it must not toggle playback.
+                let top_layer_at = |pos: egui::Pos2| ctx.layer_id_at(pos) == Some(layer);
+                if !crate::ui::video_surface::event_hits_video(
+                    video_rect,
+                    &event,
+                    pointer,
+                    &top_layer_at,
+                ) {
+                    continue;
+                }
                 match event {
                     egui::Event::PointerButton { pos, button, pressed, .. } => {
                         let kind = if button == egui::PointerButton::Primary {
@@ -747,6 +1030,43 @@ impl eframe::App for VidCraftApp {
 
         crate::ui::title_bar::resize_handles(ui);
 
+        // Right-click menus on the video surface and the control panel.
+        let just_opened = context_menu::detect(
+            ui,
+            central.response.rect,
+            control_rect,
+            &mut self.context_menu,
+        );
+        if let Some(command) = context_menu::show(
+            ui.ctx(),
+            &mut self.context_menu,
+            &mut self.checkables,
+            &mut self.settings,
+            &mut self.ui_state,
+            just_opened,
+        ) {
+            self.checkables.push_command(command);
+        }
+
+        // Preferences and Keyboard Shortcuts windows.
+        let outcome = dialogs::show(ui.ctx(), &mut self.dialogs, &mut self.settings);
+        if outcome.preferences_applied {
+            let speed = self.settings.get_f64("playback/defaultSpeed").unwrap_or(1.0);
+            let _ = self.player.set_speed(speed);
+            self.notify_info("Preferences applied");
+        }
+        if let Some(url) = outcome.open_url {
+            self.open_paths(vec![PathBuf::from(url)], true);
+        }
+
+        // Remember the window geometry for the next launch (saved on exit).
+        self.window_maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+        if let Some(rect) = ui.input(|input| input.viewport().outer_rect) {
+            if !self.window_maximized {
+                self.last_window_rect = Some(rect);
+            }
+        }
+
         // Deferred work: dialogs, background jobs, queued commands and the
         // playlist sequencer run once per frame after every UI surface.
         self.pump_file_dialog(ui.ctx());
@@ -756,20 +1076,91 @@ impl eframe::App for VidCraftApp {
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());
         self.handle_startup_path();
+        self.persist_ui_state(now);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        // Flush UI state and the window geometry once, at shutdown.
+        if !self.window_maximized && !self.checkables.fullscreen {
+            if let Some(rect) = self.last_window_rect {
+                self.settings.set(
+                    "window/normalGeometry",
+                    format!(
+                        "{:.0},{:.0},{:.0},{:.0}",
+                        rect.min.x,
+                        rect.min.y,
+                        rect.width(),
+                        rect.height()
+                    ),
+                );
+            }
+        }
+        let checkables = &self.checkables;
+        let order = &self.playlist_order;
+        let volume = self.player.volume();
+        let speed = self.player.speed();
+        let state = &mut self.ui_state;
+        state.set(ui_state::TOOLBARS_VISIBLE, UiValue::Bool(checkables.toolbars));
+        state.set(ui_state::PLAYLIST_VISIBLE, UiValue::Bool(checkables.playlist));
+        state.set(ui_state::STATUS_BAR_VISIBLE, UiValue::Bool(checkables.status_bar));
+        state.set(ui_state::MENU_BAR_VISIBLE, UiValue::Bool(checkables.menu_bar));
+        state.set(ui_state::MINIMAL_MODE, UiValue::Bool(checkables.minimal_mode));
+        state.set(ui_state::FULLSCREEN, UiValue::Bool(checkables.fullscreen));
+        state.set(ui_state::ALWAYS_ON_TOP, UiValue::Bool(checkables.always_on_top));
+        state.set(ui_state::PANSCAN, UiValue::Bool(checkables.panscan));
+        state.set(ui_state::MUTE, UiValue::Bool(checkables.mute));
+        state.set(
+            ui_state::REPEAT_MODE,
+            UiValue::Int(i64::from(order.repeat_mode().as_i32())),
+        );
+        state.set(ui_state::SHUFFLE, UiValue::Bool(order.shuffle()));
+        state.set(ui_state::STOP_AFTER_CURRENT, UiValue::Bool(order.stop_after_current()));
+        state.set(ui_state::VOLUME, UiValue::Int(i64::from(volume)));
+        state.set(ui_state::SPEED, UiValue::Double(speed));
+        self.ui_state.save(&mut self.settings);
+        let _ = self.settings.save();
+    }
+}
+
+/// Parse a stored `x,y,w,h` window geometry.
+fn parse_geometry(text: &str) -> Option<(egui::Pos2, egui::Vec2)> {
+    let values: Vec<f32> = text
+        .split(',')
+        .map(|part| part.trim().parse::<f32>().ok())
+        .collect::<Option<Vec<f32>>>()?;
+    match values.as_slice() {
+        [x, y, w, h] if *w > 0.0 && *h > 0.0 => Some((egui::pos2(*x, *y), egui::vec2(*w, *h))),
+        _ => None,
     }
 }
 
 /// Run the egui app with the given settings, optional startup file path,
-/// fullscreen flag and initialized player backend.
-pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool, player: Player) {
+/// fullscreen/pause flags and initialized player backend.
+pub fn run(
+    settings: Settings,
+    path: Option<String>,
+    fullscreen_at_startup: bool,
+    pause_at_startup: bool,
+    player: Player,
+) {
     // The whole window frame is drawn by egui (PhotoCraft-style), so the
     // native decorations are disabled and custom resize handles are used.
+    let startup_state = UiState::load(&settings);
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_decorations(false)
         .with_inner_size([900.0, 600.0]);
+    if let Some((position, size)) =
+        parse_geometry(settings.get("window/normalGeometry").unwrap_or(""))
+    {
+        viewport = viewport.with_position(position).with_inner_size(size);
+    }
+    if startup_state.bool(ui_state::ALWAYS_ON_TOP) {
+        viewport = viewport.with_always_on_top();
+    }
     if fullscreen_at_startup {
         viewport = viewport.with_fullscreen(true);
     }
+    let startup_always_on_top = startup_state.bool(ui_state::ALWAYS_ON_TOP);
     let native_options = eframe::NativeOptions {
         viewport,
         // eframe's default features include wgpu, and with both backends
@@ -783,7 +1174,15 @@ pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool
         native_options,
         Box::new(move |cc| {
             crate::fonts::install(&cc.egui_ctx);
-            let mut app = VidCraftApp::new(settings, player).with_path(path);
+            let mut app = VidCraftApp::new(settings, player)
+                .with_path(path)
+                .with_startup_flags(pause_at_startup);
+            app.applied_always_on_top = startup_always_on_top;
+            if fullscreen_at_startup {
+                // The viewport is already fullscreen: don't toggle it again.
+                app.applied_fullscreen = true;
+                app.checkables.fullscreen = true;
+            }
             app.attach_gl(cc.gl.clone(), cc.get_proc_address.clone());
             Ok(Box::new(app))
         }),
@@ -791,5 +1190,22 @@ pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool
     if let Err(error) = result {
         eprintln!("vidcraft: failed to start window: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_geometry_accepts_stored_rects() {
+        assert_eq!(
+            parse_geometry("10,20,800,600"),
+            Some((egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0)))
+        );
+        assert_eq!(parse_geometry(""), None);
+        assert_eq!(parse_geometry("1,2,3"), None);
+        assert_eq!(parse_geometry("1,2,0,4"), None);
+        assert_eq!(parse_geometry("a,b,c,d"), None);
     }
 }

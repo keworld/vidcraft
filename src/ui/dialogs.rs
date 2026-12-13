@@ -1,0 +1,504 @@
+//! egui dialogs: Preferences (port of `PreferencesDialog`) and the Keyboard
+//! Shortcuts customization with conflict checking (port of `ShortcutMap`).
+
+use egui;
+
+use crate::actions;
+use crate::settings::Settings;
+use crate::shortcuts;
+use crate::ui_state;
+
+/// What an applied dialog asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DialogOutcome {
+    /// Preferences were saved: re-apply the default speed to the player.
+    pub preferences_applied: bool,
+    /// Open this URL (Open URL dialog accepted).
+    pub open_url: Option<String>,
+}
+
+/// Preferences draft, edited until OK.
+#[derive(Debug, Clone)]
+struct PreferencesDraft {
+    default_speed: String,
+    seek_step: i32,
+    auto_scan: bool,
+    scan_recursive: bool,
+}
+
+impl PreferencesDraft {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            default_speed: format!(
+                "{:.2}",
+                settings.get_f64("playback/defaultSpeed").unwrap_or(1.0)
+            ),
+            seek_step: settings.get_int("playback/seekStep").unwrap_or(10) as i32,
+            auto_scan: settings.get_bool("autoScanFolder").unwrap_or(true),
+            scan_recursive: settings.get_bool("scanRecursive").unwrap_or(false),
+        }
+    }
+}
+
+/// Dialog state kept by the app.
+#[derive(Debug, Default)]
+pub struct DialogsState {
+    pub preferences_open: bool,
+    preferences: Option<PreferencesDraft>,
+    preferences_error: Option<String>,
+    pub shortcuts_open: bool,
+    /// Action id whose shortcut is being recorded.
+    recording: Option<String>,
+    shortcuts_error: Option<String>,
+    open_url_open: bool,
+    open_url_text: String,
+    open_url_error: Option<String>,
+    customize_toolbar_open: bool,
+    about_open: bool,
+}
+
+pub fn open_preferences(state: &mut DialogsState, settings: &Settings) {
+    state.preferences = Some(PreferencesDraft::from_settings(settings));
+    state.preferences_error = None;
+    state.preferences_open = true;
+}
+
+pub fn open_shortcuts(state: &mut DialogsState) {
+    state.shortcuts_open = true;
+    state.recording = None;
+    state.shortcuts_error = None;
+}
+
+pub fn open_url(state: &mut DialogsState) {
+    state.open_url_open = true;
+    state.open_url_error = None;
+}
+
+pub fn open_toolbar_customization(state: &mut DialogsState) {
+    state.customize_toolbar_open = true;
+}
+
+pub fn open_about(state: &mut DialogsState) {
+    state.about_open = true;
+}
+
+/// Draw the open dialogs and apply their buttons.
+pub fn show(
+    ctx: &egui::Context,
+    state: &mut DialogsState,
+    settings: &mut Settings,
+) -> DialogOutcome {
+    let mut outcome = DialogOutcome::default();
+    show_preferences(ctx, state, settings, &mut outcome);
+    show_shortcuts(ctx, state, settings);
+    show_open_url(ctx, state, &mut outcome);
+    show_toolbar_customization(ctx, state, settings);
+    show_about(ctx, state);
+    outcome
+}
+
+fn show_open_url(ctx: &egui::Context, state: &mut DialogsState, outcome: &mut DialogOutcome) {
+    if !state.open_url_open {
+        return;
+    }
+    let mut open = true;
+    let mut submit = false;
+    egui::Window::new("Open URL")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label("Media or YouTube URL:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.open_url_text)
+                    .desired_width(360.0)
+                    .hint_text("https://..."),
+            );
+            if let Some(error) = &state.open_url_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Open").clicked() {
+                    submit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    state.open_url_open = false;
+                }
+            });
+        });
+    if submit {
+        let url = state.open_url_text.trim().to_string();
+        if url.is_empty() {
+            state.open_url_error = Some("Enter a URL.".to_string());
+        } else {
+            outcome.open_url = Some(url);
+            state.open_url_open = false;
+            state.open_url_text.clear();
+            state.open_url_error = None;
+        }
+    }
+    if !open {
+        state.open_url_open = false;
+    }
+}
+
+fn show_toolbar_customization(
+    ctx: &egui::Context,
+    state: &mut DialogsState,
+    settings: &mut Settings,
+) {
+    if !state.customize_toolbar_open {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Customize Toolbar")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label("Visible toolbars:");
+            for name in actions::toolbar_names() {
+                let mut visible = ui_state::toolbar_preference(settings, name);
+                if ui.checkbox(&mut visible, name).changed() {
+                    ui_state::set_toolbar_preference(settings, name, visible);
+                    let _ = settings.save();
+                }
+            }
+        });
+    if !open {
+        state.customize_toolbar_open = false;
+    }
+}
+
+fn show_about(ctx: &egui::Context, state: &mut DialogsState) {
+    if !state.about_open {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("About VidCraft")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.heading("VidCraft");
+            ui.label("A video player written in Rust with egui and libmpv.");
+            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.label("Ported from PideoPlayer (Qt).");
+        });
+    if !open {
+        state.about_open = false;
+    }
+}
+
+fn show_preferences(
+    ctx: &egui::Context,
+    state: &mut DialogsState,
+    settings: &mut Settings,
+    outcome: &mut DialogOutcome,
+) {
+    if !state.preferences_open {
+        return;
+    }
+    let mut open = true;
+    let mut draft = state
+        .preferences
+        .take()
+        .unwrap_or_else(|| PreferencesDraft::from_settings(settings));
+    let (mut apply, mut cancel) = (false, false);
+    egui::Window::new("Preferences")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.heading("Playback");
+            egui::Grid::new("preferences-playback")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Default speed:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.default_speed)
+                            .desired_width(90.0)
+                            .hint_text("e.g. 1.00"),
+                    );
+                    ui.end_row();
+                    ui.label("Seek step:");
+                    ui.add(egui::DragValue::new(&mut draft.seek_step).range(1..=600).suffix(" s"));
+                    ui.end_row();
+                });
+            ui.separator();
+            ui.heading("Folder Scan");
+            ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
+            ui.checkbox(&mut draft.scan_recursive, "Recursive folder scan");
+            if let Some(error) = &state.preferences_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    apply = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if apply {
+        match draft.default_speed.trim().parse::<f64>() {
+            Ok(speed) if speed > 0.0 && speed <= 4.0 => {
+                settings.set("playback/defaultSpeed", speed);
+                settings.set("playback/seekStep", draft.seek_step);
+                settings.set("autoScanFolder", draft.auto_scan);
+                settings.set("scanRecursive", draft.scan_recursive);
+                let _ = settings.save();
+                state.preferences_open = false;
+                state.preferences_error = None;
+                outcome.preferences_applied = true;
+            }
+            _ => {
+                state.preferences_error =
+                    Some("Default speed must be a number between 0.25 and 4.0.".to_string());
+                state.preferences = Some(draft);
+            }
+        }
+    } else if cancel || !open {
+        state.preferences_open = false;
+        state.preferences_error = None;
+    } else {
+        state.preferences = Some(draft);
+    }
+}
+
+fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut Settings) {
+    if !state.shortcuts_open {
+        return;
+    }
+    let mut open = true;
+    let mut reset: Option<String> = None;
+    egui::Window::new("Keyboard Shortcuts")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(380.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("shortcuts-grid")
+                        .num_columns(3)
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            for action in actions::ACTIONS {
+                                let key = format!("shortcuts/{}", action.id);
+                                let overridden = settings.get(&key).is_some();
+                                let spec = settings
+                                    .get(&key)
+                                    .or(action.shortcut)
+                                    .unwrap_or("");
+                                ui.label(action.label);
+                                ui.monospace(if spec.is_empty() { "–" } else { spec });
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Record").clicked() {
+                                        state.recording = Some(action.id.to_string());
+                                        state.shortcuts_error = None;
+                                    }
+                                    if overridden && ui.small_button("Reset").clicked() {
+                                        reset = Some(key.clone());
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(id) = state.recording.clone() {
+                ui.separator();
+                ui.label(format!("Press a key combination for {id} (Esc cancels)"));
+                if let Some(spec) = captured_key(ctx) {
+                    if spec.is_empty() {
+                        state.recording = None;
+                    } else {
+                        match set_shortcut(settings, &id, &spec) {
+                            Ok(()) => {
+                                state.recording = None;
+                                state.shortcuts_error = None;
+                            }
+                            Err(message) => state.shortcuts_error = Some(message),
+                        }
+                    }
+                }
+            }
+            if let Some(error) = &state.shortcuts_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            let conflicts = shortcuts::conflicts(&shortcuts::bindings_with_overrides(settings));
+            if !conflicts.is_empty() {
+                ui.separator();
+                ui.label("Conflicts:");
+                for conflict in conflicts {
+                    ui.colored_label(ui.visuals().warn_fg_color, conflict);
+                }
+            }
+        });
+    if let Some(key) = reset {
+        settings.remove(&key);
+        let _ = settings.save();
+    }
+    if !open {
+        state.shortcuts_open = false;
+        state.recording = None;
+    }
+}
+
+/// Store a shortcut override after validating it and checking conflicts.
+pub fn set_shortcut(settings: &mut Settings, action_id: &str, spec: &str) -> Result<(), String> {
+    let key = format!("shortcuts/{action_id}");
+    if spec.is_empty() {
+        settings.remove(&key);
+        let _ = settings.save();
+        return Ok(());
+    }
+    let parsed = shortcuts::parse(spec)
+        .ok_or_else(|| format!("Invalid shortcut: {spec}"))?;
+    let mut bindings = shortcuts::bindings_with_overrides(settings);
+    match bindings.iter_mut().find(|(id, _)| id == action_id) {
+        Some(entry) => entry.1 = parsed,
+        None => bindings.push((action_id.to_string(), parsed)),
+    }
+    let conflicts: Vec<String> = shortcuts::conflicts(&bindings)
+        .into_iter()
+        .filter(|conflict| conflict.contains(action_id))
+        .collect();
+    if !conflicts.is_empty() {
+        return Err(format!("Shortcut conflicts: {}", conflicts.join("; ")));
+    }
+    settings.set(&key, spec);
+    let _ = settings.save();
+    Ok(())
+}
+
+/// The key combination pressed this frame, Qt-style (`Ctrl+O`), or an empty
+/// string when Escape cancels recording.
+fn captured_key(ctx: &egui::Context) -> Option<String> {
+    ctx.input(|input| {
+        for event in &input.events {
+            let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if *key == egui::Key::Escape {
+                return Some(String::new());
+            }
+            let Some(name) = key_name(*key) else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            if modifiers.ctrl {
+                parts.push("Ctrl");
+            }
+            if modifiers.alt {
+                parts.push("Alt");
+            }
+            if modifiers.shift {
+                parts.push("Shift");
+            }
+            if modifiers.mac_cmd {
+                parts.push("Meta");
+            }
+            parts.push(name);
+            return Some(parts.join("+"));
+        }
+        None
+    })
+}
+
+/// Qt-style name of an egui key.
+fn key_name(key: egui::Key) -> Option<&'static str> {
+    use egui::Key;
+    Some(match key {
+        Key::A => "A", Key::B => "B", Key::C => "C", Key::D => "D", Key::E => "E",
+        Key::F => "F", Key::G => "G", Key::H => "H", Key::I => "I", Key::J => "J",
+        Key::K => "K", Key::L => "L", Key::M => "M", Key::N => "N", Key::O => "O",
+        Key::P => "P", Key::Q => "Q", Key::R => "R", Key::S => "S", Key::T => "T",
+        Key::U => "U", Key::V => "V", Key::W => "W", Key::X => "X", Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0", Key::Num1 => "1", Key::Num2 => "2", Key::Num3 => "3",
+        Key::Num4 => "4", Key::Num5 => "5", Key::Num6 => "6", Key::Num7 => "7",
+        Key::Num8 => "8", Key::Num9 => "9",
+        Key::F1 => "F1", Key::F2 => "F2", Key::F3 => "F3", Key::F4 => "F4",
+        Key::F5 => "F5", Key::F6 => "F6", Key::F7 => "F7", Key::F8 => "F8",
+        Key::F9 => "F9", Key::F10 => "F10", Key::F11 => "F11", Key::F12 => "F12",
+        Key::Space => "Space",
+        Key::Enter => "Return",
+        Key::Tab => "Tab",
+        Key::Backspace => "Backspace",
+        Key::Delete => "Delete",
+        Key::Insert => "Insert",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::Minus => "-",
+        Key::Plus => "+",
+        Key::Equals => "=",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Backslash => "\\\\",
+        Key::Semicolon => ";",
+        Key::Quote => "'",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Backtick => "`",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_names_are_qt_style() {
+        assert_eq!(key_name(egui::Key::O), Some("O"));
+        assert_eq!(key_name(egui::Key::Enter), Some("Return"));
+        assert_eq!(key_name(egui::Key::ArrowLeft), Some("Left"));
+        assert_eq!(key_name(egui::Key::F11), Some("F11"));
+        assert_eq!(key_name(egui::Key::Space), Some("Space"));
+    }
+
+    #[test]
+    fn shortcut_overrides_validate_and_check_conflicts() {
+        let mut settings = Settings::with_defaults();
+        assert!(set_shortcut(&mut settings, "playback.playPause", "P").is_ok());
+        assert_eq!(settings.get("shortcuts/playback.playPause"), Some("P"));
+        // Ctrl+O is already taken by File > Open File.
+        assert!(set_shortcut(&mut settings, "playback.playPause", "Ctrl+O").is_err());
+        // Invalid specs are rejected.
+        assert!(set_shortcut(&mut settings, "playback.playPause", "Ctrl+").is_err());
+        // An empty spec removes the override.
+        assert!(set_shortcut(&mut settings, "playback.playPause", "").is_ok());
+        assert!(settings.get("shortcuts/playback.playPause").is_none());
+    }
+
+    #[test]
+    fn preferences_draft_reads_settings() {
+        let mut settings = Settings::with_defaults();
+        settings.set("playback/defaultSpeed", 1.5);
+        settings.set("playback/seekStep", 5);
+        let draft = PreferencesDraft::from_settings(&settings);
+        assert_eq!(draft.default_speed, "1.50");
+        assert_eq!(draft.seek_step, 5);
+        assert!(draft.auto_scan);
+        assert!(!draft.scan_recursive);
+    }
+}

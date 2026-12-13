@@ -303,6 +303,21 @@ fn row(
     response
 }
 
+/// One row of a context menu (same look as the menu bar rows).
+pub fn context_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    checked: Option<bool>,
+    radio: bool,
+) -> egui::Response {
+    row(ui, label, None, checked, radio)
+}
+
+/// A submenu row for context menus.
+pub fn context_submenu(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    submenu_row(ui, label, contents);
+}
+
 /// A radio row for the Appearance menu (theme/mode choices).
 pub fn radio_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     row(ui, label, None, Some(selected), true)

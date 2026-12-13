@@ -9,21 +9,19 @@ use egui;
 use crate::actions::{self, CheckableState};
 use crate::ui::icons;
 
-fn toolbars() -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = actions::ACTIONS
-        .iter()
-        .filter_map(|action| action.toolbar)
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
-pub fn toolbars_ui(state: &mut CheckableState, ui: &mut egui::Ui, playing: bool) {
+pub fn toolbars_ui(
+    state: &mut CheckableState,
+    ui: &mut egui::Ui,
+    playing: bool,
+    settings: &crate::settings::Settings,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         let mut first_group = true;
-        for name in toolbars() {
+        for name in actions::toolbar_names() {
+            if !crate::ui_state::toolbar_preference(settings, name) {
+                continue;
+            }
             if !first_group {
                 ui.separator();
             }
