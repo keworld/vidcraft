@@ -79,6 +79,17 @@ fn matches_filter(playlist: &Playlist, index: usize, filter: &str) -> bool {
     item.title.to_lowercase().contains(&needle) || item.path.to_lowercase().contains(&needle)
 }
 
+/// Insertion index for a drag at `pointer_y`, given only the laid-out rows.
+/// With virtualization these are the visible rows, so below them the target
+/// is the row after the last visible one, not the playlist length.
+fn drop_target(row_rects: &[(usize, egui::Rect)], pointer_y: f32) -> usize {
+    row_rects
+        .iter()
+        .find(|(_, rect)| pointer_y < rect.center().y)
+        .map(|(index, _)| *index)
+        .unwrap_or_else(|| row_rects.last().map_or(0, |(index, _)| index + 1))
+}
+
 /// Draw the playlist dock inside the given UI.
 pub fn playlist_panel(
     ui: &mut egui::Ui,
@@ -188,7 +199,7 @@ pub fn playlist_panel(
             ui.dnd_drop_zone::<usize, _>(egui::Frame::NONE, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, row_range| {
                         if visible.is_empty() {
                             ui.label(
                                 egui::RichText::new(if playlist.is_empty() {
@@ -200,8 +211,10 @@ pub fn playlist_panel(
                             );
                             return;
                         }
-                        for index in &visible {
-                            let index = *index;
+                        // Only the rows inside the scroll viewport are laid
+                        // out: a 10k-item playlist costs O(visible), not O(n).
+                        for row in row_range {
+                            let index = visible[row];
                             let Some(item) = playlist.item_at(index) else {
                                 continue;
                             };
@@ -275,11 +288,7 @@ pub fn playlist_panel(
 
     if let Some(from) = dropped.map(|index| *index) {
         if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-            let target = row_rects
-                .iter()
-                .find(|(_, rect)| pointer.y < rect.center().y)
-                .map(|(index, _)| *index)
-                .unwrap_or_else(|| playlist.len());
+            let target = drop_target(&row_rects, pointer.y);
             if target != from && target != from + 1 {
                 let _ = playlist.move_rows(from, 1, target);
             }
@@ -352,6 +361,21 @@ mod tests {
         assert!(matches_filter(&playlist, 0, "/MEDIA/"));
         assert!(!matches_filter(&playlist, 1, "holiday"));
         assert!(matches_filter(&playlist, 1, ""));
+    }
+
+    #[test]
+    fn drop_target_uses_the_visible_rows() {
+        let row = |index: usize, y: f32| {
+            (
+                index,
+                egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(10.0, 20.0)),
+            )
+        };
+        let rows = vec![row(100, 0.0), row(101, 20.0), row(102, 40.0)];
+        assert_eq!(drop_target(&rows, 5.0), 100);
+        assert_eq!(drop_target(&rows, 25.0), 101);
+        assert_eq!(drop_target(&rows, 100.0), 103);
+        assert_eq!(drop_target(&[], 10.0), 0);
     }
 
     /// Performance probe (Phase 10): lays out a 10 000-item playlist.
