@@ -53,26 +53,46 @@ pub fn ab_markers(a: f64, b: f64, duration: f64) -> Option<(f32, f32)> {
     Some((fraction(a, duration), fraction(b, duration)))
 }
 
-/// Draw the seek bar; returns Some(target seconds) when dragged/clicked.
+/// Paint the VLC-style groove (background track + elapsed part) shared by
+/// the seek bar and the volume slider; returns the groove rect.
+pub fn paint_groove(painter: &egui::Painter, rect: Rect, value: f32) -> Rect {
+    let value = value.clamp(0.0, 1.0);
+    let y = rect.center().y - 3.0..=rect.center().y + 3.0;
+    let groove = Rect::from_x_y_ranges(rect.min.x..=rect.max.x, y.clone());
+    painter.rect_filled(groove, 3.0, Color32::from_gray(60));
+    let elapsed =
+        Rect::from_x_y_ranges(rect.min.x..=rect.min.x + rect.width() * value, y);
+    painter.rect_filled(elapsed, 3.0, Color32::from_rgb(80, 160, 255));
+    groove
+}
+
+/// A seek request from the seek bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeekRequest {
+    /// Target position in seconds.
+    pub target: f64,
+    /// Wheel requests apply at once; drags are throttled by the caller.
+    pub immediate: bool,
+}
+
+/// Target after `notches` wheel notches over the bar (positive = forward).
+pub fn wheel_target(position: f64, duration: f64, step: f64, notches: i32) -> f64 {
+    (position + notches as f64 * step).clamp(0.0, duration.max(0.0))
+}
+
+/// Draw the seek bar; returns a seek request when dragged, clicked or
+/// wheel-scrolled (`wheel_step` seconds per notch).
 pub fn seek_bar_ui(
     ui: &mut egui::Ui,
     position: f64,
     duration: f64,
     ab: Option<(f64, f64)>,
-) -> Option<f64> {
+    wheel_step: f64,
+) -> Option<SeekRequest> {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::drag());
     let painter = ui.painter();
     let value = fraction(position, duration);
-    let groove = Rect::from_x_y_ranges(
-        rect.min.x..=rect.max.x,
-        rect.center().y - 3.0..=rect.center().y + 3.0,
-    );
-    painter.rect_filled(groove, 3.0, Color32::from_gray(60));
-    let elapsed = Rect::from_x_y_ranges(
-        rect.min.x..=rect.min.x + rect.width() * value,
-        rect.center().y - 3.0..=rect.center().y + 3.0,
-    );
-    painter.rect_filled(elapsed, 3.0, Color32::from_rgb(80, 160, 255));
+    paint_groove(painter, rect, value);
     let handle_x = rect.min.x + rect.width() * value;
     painter.circle_filled(
         Pos2::new(handle_x, rect.center().y),
@@ -104,12 +124,21 @@ pub fn seek_bar_ui(
         }
     }
     if response.dragged() || response.clicked() {
-        response
-            .interact_pointer_pos()
-            .map(|pos| position_from_fraction((pos.x - rect.min.x) / rect.width(), duration))
-    } else {
-        None
+        return response.interact_pointer_pos().map(|pos| SeekRequest {
+            target: position_from_fraction((pos.x - rect.min.x) / rect.width(), duration),
+            immediate: false,
+        });
     }
+    if response.hovered() {
+        let notches = crate::ui::wheel::notches(ui, response.id);
+        if notches != 0 && duration > 0.0 {
+            return Some(SeekRequest {
+                target: wheel_target(position, duration, wheel_step, notches),
+                immediate: true,
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -148,6 +177,14 @@ mod tests {
         assert!(should_emit(None, now, Duration::from_millis(250)));
         assert!(!should_emit(Some(now), now + Duration::from_millis(100), Duration::from_millis(250)));
         assert!(should_emit(Some(now), now + Duration::from_millis(250), Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn wheel_moves_by_step_and_clamps() {
+        assert_eq!(wheel_target(10.0, 60.0, 10.0, 1), 20.0);
+        assert_eq!(wheel_target(10.0, 60.0, 10.0, -1), 0.0);
+        assert_eq!(wheel_target(55.0, 60.0, 10.0, 1), 60.0);
+        assert_eq!(wheel_target(10.0, 60.0, 10.0, 0), 10.0);
     }
 
     #[test]

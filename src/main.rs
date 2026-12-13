@@ -12,10 +12,12 @@
 #![allow(dead_code)]
 
 mod actions;
+mod fonts;
 mod app;
 mod notify;
 mod player;
 mod shortcuts;
+mod theme;
 mod ui;
 mod settings;
 

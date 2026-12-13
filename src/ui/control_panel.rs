@@ -53,11 +53,20 @@ pub fn control_panel_ui(
     advanced_visible: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.set_opacity(clamp_opacity(opacity));
-    if advanced_visible {
-        ui.label("Advanced controls");
-    }
-    contents(ui);
+    // Padding keeps the controls comfortably away from the panel edges.
+    let frame = egui::Frame::NONE.inner_margin(egui::Margin {
+        left: 10,
+        right: 10,
+        top: 6,
+        bottom: 10,
+    });
+    frame.show(ui, |ui| {
+        ui.set_opacity(clamp_opacity(opacity));
+        if advanced_visible {
+            ui.label("Advanced controls");
+        }
+        contents(ui);
+    });
 }
 
 #[cfg(test)]

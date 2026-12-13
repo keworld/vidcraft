@@ -36,6 +36,10 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("playlist/shuffle", "false".to_string()),
         ("playlist/stopAfterCurrent", "false".to_string()),
         ("recentFiles", String::new()),
+        // PhotoCraft appearance prefs (port of interface.* keys).
+        ("interface/appearanceMode", "dark".to_string()),
+        ("interface/darkTheme", "craft.artcraft".to_string()),
+        ("interface/lightTheme", "craft.pro".to_string()),
     ]
 }
 
@@ -197,6 +201,9 @@ mod tests {
         assert_eq!(settings.get_int("playlist/repeatMode"), Some(0));
         assert_eq!(settings.get_bool("playlist/shuffle"), Some(false));
         assert_eq!(settings.get_bool("playlist/stopAfterCurrent"), Some(false));
+        assert_eq!(settings.get("interface/appearanceMode"), Some("dark"));
+        assert_eq!(settings.get("interface/darkTheme"), Some("craft.artcraft"));
+        assert_eq!(settings.get("interface/lightTheme"), Some("craft.pro"));
     }
 
     #[test]

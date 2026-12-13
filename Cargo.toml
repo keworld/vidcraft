@@ -9,3 +9,5 @@ eframe = { version = "0.36", features = ["glow"] }
 egui = "0.36"
 egui_glow = "0.36"
 glow = "0.17"
+usvg = { version = "0.50", default-features = false }
+tiny-skia-path = "0.12"

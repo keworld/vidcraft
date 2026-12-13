@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::actions::CheckableState;
+use crate::ui::title_bar::TitleBarState;
 use crate::notify::NotificationCenter;
+use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
 use crate::player::renderer::Renderer;
 use crate::player::Player;
 use crate::settings::Settings;
@@ -30,16 +32,27 @@ pub struct VidCraftApp {
     last_seek_emit: Option<Instant>,
     ab_loop: Option<(f64, f64)>,
     zoom: f64,
+    title_bar_state: TitleBarState,
+    applied_theme: Option<(ThemeId, bool)>,
+    tokens: Tokens,
 }
 
 impl VidCraftApp {
-    pub fn new(settings: Settings, player: Player) -> Self {
+    pub fn new(settings: Settings, mut player: Player) -> Self {
+        // Restore the saved audio state on startup (settings are Phase 6
+        // prefs; the volume slider persists them from the control panel).
+        let volume = settings.get_int("volume").unwrap_or(100) as i32;
+        let mute = settings.get_bool("mute").unwrap_or(false);
+        let _ = player.set_volume(volume);
+        let _ = player.set_mute(mute);
+        let mut checkables = CheckableState::new();
+        checkables.mute = mute;
         Self {
             renderer: None,
             player,
             settings,
             path: None,
-            checkables: CheckableState::new(),
+            checkables,
             notifications: NotificationCenter::new(),
             gl: None,
             proc_address: None,
@@ -47,6 +60,9 @@ impl VidCraftApp {
             last_seek_emit: None,
             ab_loop: None,
             zoom: 1.0,
+            title_bar_state: TitleBarState::default(),
+            applied_theme: None,
+            tokens: theme::tokens_for(ThemeId::ProMedium),
         }
     }
 
@@ -105,7 +121,7 @@ impl VidCraftApp {
 }
 
 impl eframe::App for VidCraftApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let now = Instant::now();
         self.notifications.expire(now);
         self.notifications
@@ -117,12 +133,40 @@ impl eframe::App for VidCraftApp {
             }
         }
 
+        // Resolve and apply the PhotoCraft-style appearance every time the
+        // saved mode/slots (or the OS appearance in Auto) change.
+        let system_light = ui.ctx().system_theme().map(|t| t == egui::Theme::Light);
+        let mode = AppearanceMode::parse(self.settings.get("interface/appearanceMode").unwrap_or("dark"))
+            .unwrap_or(AppearanceMode::Dark);
+        let light = ThemeId::parse_in(self.settings.get("interface/lightTheme").unwrap_or("craft.pro"), false)
+            .unwrap_or(ThemeId::ProLight);
+        let dark = ThemeId::parse_in(self.settings.get("interface/darkTheme").unwrap_or("craft.artcraft"), true)
+            .unwrap_or(ThemeId::ProMedium);
+        let (theme_id, is_dark) = theme::resolve(mode, system_light, light, dark);
+        if self.applied_theme != Some((theme_id, is_dark)) {
+            self.tokens = theme::tokens_for(theme_id);
+            theme::apply(ui.ctx(), self.tokens);
+            self.applied_theme = Some((theme_id, is_dark));
+        }
+
         // Self-drawn window chrome (borderless window, custom title bar).
-        crate::ui::title_bar::title_bar(ui, "VidCraft", &mut self.checkables);
+        crate::ui::title_bar::title_bar(
+            ui,
+            frame,
+            "VidCraft",
+            &mut self.checkables,
+            &mut self.title_bar_state,
+            &mut self.settings,
+            &self.tokens,
+        );
 
         if self.checkables.toolbars {
             egui::Panel::top("toolbar").show(ui, |ui| {
-                crate::ui::toolbar::toolbars_ui(&mut self.checkables, ui);
+                crate::ui::toolbar::toolbars_ui(
+                    &mut self.checkables,
+                    ui,
+                    self.player.state() == crate::player::types::PlaybackState::Playing,
+                );
             });
         }
         if self.checkables.status_bar {
@@ -135,20 +179,42 @@ impl eframe::App for VidCraftApp {
         // Inside it the seek bar is drawn above the transport buttons.
         egui::Panel::bottom("control-panel").show(ui, |ui| {
             crate::ui::control_panel::control_panel_ui(ui, 0.85, false, |ui| {
-                let _seek_step = self.settings.get_f64("playback/seekStep");
-                if let Some(target) = crate::ui::seek_bar::seek_bar_ui(
+                let seek_step = self.settings.get_f64("playback/seekStep").unwrap_or(10.0);
+                if let Some(request) = crate::ui::seek_bar::seek_bar_ui(
                     ui,
                     self.player.position(),
                     self.player.duration(),
                     self.ab_loop,
+                    seek_step,
                 ) {
                     let throttle = std::time::Duration::from_millis(250);
-                    if crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle) {
+                    if request.immediate
+                        || crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle)
+                    {
                         self.last_seek_emit = Some(now);
-                        let _ = self.player.seek_absolute(target, false);
+                        let _ = self.player.seek_absolute(request.target, false);
                     }
                 }
-                crate::ui::transport_panel::transport_panel(&mut self.checkables, ui);
+                let playing =
+                    self.player.state() == crate::player::types::PlaybackState::Playing;
+                let changes = crate::ui::transport_panel::transport_panel(
+                    &mut self.checkables,
+                    ui,
+                    playing,
+                    self.player.volume(),
+                );
+                if let Some(volume) = changes.volume {
+                    let _ = self.player.set_volume(volume);
+                }
+                if changes.volume_committed {
+                    self.settings.set("volume", self.player.volume());
+                    let _ = self.settings.save();
+                }
+                if let Some(mute) = changes.mute {
+                    let _ = self.player.set_mute(mute);
+                    self.settings.set("mute", mute);
+                    let _ = self.settings.save();
+                }
             });
         });
         egui::CentralPanel::default().show(ui, |ui| {
@@ -236,6 +302,7 @@ pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool
         "vidcraft",
         native_options,
         Box::new(move |cc| {
+            crate::fonts::install(&cc.egui_ctx);
             let mut app = VidCraftApp::new(settings, player).with_path(path);
             app.attach_gl(cc.gl.clone(), cc.get_proc_address.clone());
             Ok(Box::new(app))
