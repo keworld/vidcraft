@@ -1,10 +1,11 @@
-//! egui chrome: menu bar, toolbar and status bar built from action metadata.
+//! egui chrome: menu bar, toolbar and subtitle-styled notices built from
+//! action metadata.
 
 pub mod appearance;
 pub mod chrome;
 pub mod context_menu;
 pub mod dialogs;
-pub mod status_bar;
+pub mod subtitle_notice;
 pub mod title_bar;
 pub mod icon_data;
 pub mod icons;

@@ -25,6 +25,7 @@ mod theme;
 mod ui_state;
 mod ui;
 mod settings;
+mod subtitle;
 
 
 /// Parsed command line.

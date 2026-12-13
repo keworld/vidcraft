@@ -106,7 +106,6 @@ const fn text_item(id: &'static str, default: &'static str, key: &'static str) -
 // Canonical ids (UiStateModel.h).
 pub const TOOLBARS_VISIBLE: &str = "view.toolbarsVisible";
 pub const PLAYLIST_VISIBLE: &str = "view.playlistVisible";
-pub const STATUS_BAR_VISIBLE: &str = "view.statusBarVisible";
 pub const MENU_BAR_VISIBLE: &str = "view.menuBarVisible";
 pub const MINIMAL_MODE: &str = "view.minimalMode";
 pub const FULLSCREEN: &str = "view.fullscreen";
@@ -127,7 +126,6 @@ pub const PANEL_POSITION: &str = "view.panelPosition";
 pub const ITEMS: &[UiItem] = &[
     bool_item(TOOLBARS_VISIBLE, true, "ui/toolbarsVisible"),
     bool_item(PLAYLIST_VISIBLE, true, "ui/playlistVisible"),
-    bool_item(STATUS_BAR_VISIBLE, true, "ui/statusBarVisible"),
     bool_item(MENU_BAR_VISIBLE, true, "ui/menuBarVisible"),
     bool_item(MINIMAL_MODE, false, "ui/minimalMode"),
     bool_item(FULLSCREEN, false, "ui/fullscreen"),
@@ -301,7 +299,7 @@ impl UiState {
     pub fn effective_visible(&self, id: &str) -> bool {
         let is_chrome = matches!(
             id,
-            TOOLBARS_VISIBLE | PLAYLIST_VISIBLE | STATUS_BAR_VISIBLE | MENU_BAR_VISIBLE
+            TOOLBARS_VISIBLE | PLAYLIST_VISIBLE | MENU_BAR_VISIBLE
         );
         if !is_chrome {
             return self.bool(id);

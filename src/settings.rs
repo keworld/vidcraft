@@ -50,6 +50,18 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("controls/overlayPos", "-1,-1".to_string()),
         ("controls/advancedVisible", "false".to_string()),
         ("controls/showRemaining", "true".to_string()),
+        // Subtitle preferences (global); per-video state uses
+        // `subtitle/video/<key>/...` keys written on demand.
+        ("subtitle/preferredLanguages", "vi".to_string()),
+        ("subtitle/font", String::new()),
+        ("subtitle/fontSizePercent", "5".to_string()),
+        ("subtitle/textColor", "#FFFFFF".to_string()),
+        ("subtitle/outlinePx", "2".to_string()),
+        ("subtitle/backgroundOpacity", "0".to_string()),
+        ("subtitle/bottomMarginPercent", "5".to_string()),
+        ("subtitle/fallbackEncoding", "windows-1258".to_string()),
+        ("subtitle/sdh", "false".to_string()),
+        ("subtitle/overrideAssStyle", "false".to_string()),
         (
             "youtube/preferFormat",
             "bestvideo[height<=1080][fps<=60][vcodec^=avc1]+bestaudio/best[height<=1080][fps<=60][vcodec^=avc1]/best[height<=1080][fps<=60]".to_string(),

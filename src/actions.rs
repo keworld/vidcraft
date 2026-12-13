@@ -60,7 +60,6 @@ pub const ACTIONS: &[Action] = &[
     // View
     Action { id: "view.menuBar", label: "Menu Bar", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 0, toolbar: None },
     Action { id: "view.showToolbars", label: "Toolbars", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 1, toolbar: None },
-    Action { id: "view.statusBar", label: "Status Bar", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 2, toolbar: None },
     Action { id: "view.playlist", label: "Playlist", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 3, toolbar: None },
     Action { id: "view.minimalMode", label: "Minimal Mode", shortcut: Some("Ctrl+Shift+M"), checkable: true, menu_path: "View", group: 0, order: 4, toolbar: None },
     Action { id: "view.alwaysOnTop", label: "Always on Top", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 5, toolbar: None },
@@ -68,6 +67,16 @@ pub const ACTIONS: &[Action] = &[
     Action { id: "audio.volumeUp", label: "Volume Up", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 0, toolbar: None },
     Action { id: "audio.volumeDown", label: "Volume Down", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 1, toolbar: None },
     Action { id: "audio.mute", label: "Mute", shortcut: None, checkable: true, menu_path: "Audio", group: 0, order: 2, toolbar: Some("Playback") },
+    // Subtitle
+    Action { id: "subtitle.toggle", label: "Toggle Subtitles", shortcut: Some("V"), checkable: true, menu_path: "Subtitle", group: 0, order: 0, toolbar: None },
+    Action { id: "subtitle.next", label: "Next Subtitle Track", shortcut: Some("J"), checkable: false, menu_path: "Subtitle", group: 0, order: 1, toolbar: None },
+    Action { id: "subtitle.previous", label: "Previous Subtitle Track", shortcut: Some("Shift+J"), checkable: false, menu_path: "Subtitle", group: 0, order: 2, toolbar: None },
+    Action { id: "subtitle.delayMinus", label: "Delay -100 ms", shortcut: Some("Z"), checkable: false, menu_path: "Subtitle/Delay", group: 1, order: 0, toolbar: None },
+    Action { id: "subtitle.delayPlus", label: "Delay +100 ms", shortcut: Some("X"), checkable: false, menu_path: "Subtitle/Delay", group: 1, order: 1, toolbar: None },
+    Action { id: "subtitle.delayReset", label: "Reset Delay", shortcut: Some("Shift+Z"), checkable: false, menu_path: "Subtitle/Delay", group: 1, order: 2, toolbar: None },
+    Action { id: "subtitle.fontSizeUp", label: "Increase Font Size", shortcut: Some("Ctrl+Plus"), checkable: false, menu_path: "Subtitle/Size", group: 1, order: 0, toolbar: None },
+    Action { id: "subtitle.fontSizeDown", label: "Decrease Font Size", shortcut: Some("Ctrl+Minus"), checkable: false, menu_path: "Subtitle/Size", group: 1, order: 1, toolbar: None },
+    Action { id: "subtitle.openFile", label: "Open Subtitle File...", shortcut: None, checkable: false, menu_path: "Subtitle", group: 0, order: 3, toolbar: None },
     // Playlist
     Action { id: "playlist.show", label: "Show Playlist", shortcut: None, checkable: false, menu_path: "Playlist", group: 0, order: 0, toolbar: None },
     Action { id: "playlist.add", label: "Add File...", shortcut: None, checkable: false, menu_path: "Playlist", group: 0, order: 1, toolbar: None },
@@ -129,11 +138,16 @@ pub struct CheckableState {
     pub shuffle: bool,
     pub menu_bar: bool,
     pub toolbars: bool,
-    pub status_bar: bool,
     pub playlist: bool,
     pub minimal_mode: bool,
     pub always_on_top: bool,
     pub mute: bool,
+    /// Subtitle visibility and the tracks/labels of the loaded file.
+    pub subtitle_visible: bool,
+    pub subtitle_tracks: Vec<(i64, String)>,
+    pub subtitle_sid: Option<i64>,
+    pub subtitle_delay_ms: i64,
+    pub subtitle_encoding: String,
     /// Commands triggered since the last drain (non-checkable actions).
     commands: Vec<String>,
 }
@@ -147,11 +161,15 @@ impl CheckableState {
             shuffle: false,
             menu_bar: true,
             toolbars: true,
-            status_bar: true,
             playlist: false,
             minimal_mode: false,
             always_on_top: false,
             mute: false,
+            subtitle_visible: true,
+            subtitle_tracks: Vec::new(),
+            subtitle_sid: None,
+            subtitle_delay_ms: 0,
+            subtitle_encoding: "auto".to_string(),
             commands: Vec::new(),
         }
     }
@@ -177,11 +195,11 @@ impl CheckableState {
             "playback.shuffle" => Some(self.shuffle),
             "view.menuBar" => Some(self.menu_bar),
             "view.showToolbars" => Some(self.toolbars),
-            "view.statusBar" => Some(self.status_bar),
             "view.playlist" => Some(self.playlist),
             "view.minimalMode" => Some(self.minimal_mode),
             "view.alwaysOnTop" => Some(self.always_on_top),
             "audio.mute" => Some(self.mute),
+            "subtitle.toggle" => Some(self.subtitle_visible),
             _ => None,
         }
     }
@@ -196,11 +214,11 @@ impl CheckableState {
             "playback.shuffle" => self.shuffle = value,
             "view.menuBar" => self.menu_bar = value,
             "view.showToolbars" => self.toolbars = value,
-            "view.statusBar" => self.status_bar = value,
             "view.playlist" => self.playlist = value,
             "view.minimalMode" => self.minimal_mode = value,
             "view.alwaysOnTop" => self.always_on_top = value,
             "audio.mute" => self.mute = value,
+            "subtitle.toggle" => self.subtitle_visible = value,
             _ => {}
         }
     }

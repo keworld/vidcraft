@@ -135,7 +135,6 @@ fn video_rows(
     for id in [
         "view.showToolbars",
         "view.playlist",
-        "view.statusBar",
         "view.menuBar",
     ] {
         let checked = checkables.get(id).unwrap_or(false);

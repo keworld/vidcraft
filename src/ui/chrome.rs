@@ -23,7 +23,7 @@ const INDICATOR: f32 = 14.0;
 /// PhotoCraft-style top-level menu order. Menus present in the action table
 /// but not listed here follow in sorted order.
 pub const TOP_MENUS: &[&str] = &[
-    "File", "Play", "Video", "Audio", "Playlist", "View", "Tools", "Help",
+    "File", "Play", "Video", "Audio", "Subtitle", "Playlist", "View", "Tools", "Help",
 ];
 
 /// Mnemonic letters of the top-level menus: Alt+letter opens the menu.
@@ -181,6 +181,42 @@ fn menu_contents(
     if menu == "File" {
         ui.separator();
         open_recent_submenu(ui, state, settings);
+    }
+    if menu == "Subtitle" {
+        ui.separator();
+        submenu_row(ui, "Track", |ui| {
+            if row(ui, "Off", None, Some(state.subtitle_sid.is_none()), true).clicked() {
+                state.push_command("subtitle.off");
+                ui.close();
+            }
+            if state.subtitle_tracks.is_empty() {
+                ui.label(
+                    egui::RichText::new("No subtitle tracks")
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+            let tracks = state.subtitle_tracks.clone();
+            for (id, label) in tracks {
+                if row(ui, &label, None, Some(state.subtitle_sid == Some(id)), true).clicked() {
+                    state.push_command(format!("subtitle.sid:{id}"));
+                    ui.close();
+                }
+            }
+        });
+        submenu_row(ui, "Encoding", |ui| {
+            for (id, label) in crate::subtitle::ENCODINGS {
+                if row(ui, label, None, Some(state.subtitle_encoding == *id), true).clicked() {
+                    state.push_command(format!("subtitle.encoding:{id}"));
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        ui.label(
+            egui::RichText::new(format!("Delay: {:+} ms", state.subtitle_delay_ms))
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
     }
 }
 
@@ -355,7 +391,7 @@ mod tests {
     #[test]
     fn top_menus_come_from_metadata() {
         let menus = top_level_menus();
-        assert_eq!(&menus[..8], TOP_MENUS);
+        assert_eq!(&menus[..TOP_MENUS.len()], TOP_MENUS);
         assert!(menus.contains(&"File"));
         assert!(menus.contains(&"Help"));
     }

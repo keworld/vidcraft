@@ -6,6 +6,7 @@ use egui;
 use crate::actions;
 use crate::settings::Settings;
 use crate::shortcuts;
+use crate::subtitle::SubtitlePrefs;
 use crate::ui_state;
 
 /// What an applied dialog asks the app to do.
@@ -24,6 +25,7 @@ struct PreferencesDraft {
     seek_step: i32,
     auto_scan: bool,
     scan_recursive: bool,
+    subtitle: SubtitlePrefs,
 }
 
 impl PreferencesDraft {
@@ -36,6 +38,7 @@ impl PreferencesDraft {
             seek_step: settings.get_int("playback/seekStep").unwrap_or(10) as i32,
             auto_scan: settings.get_bool("autoScanFolder").unwrap_or(true),
             scan_recursive: settings.get_bool("scanRecursive").unwrap_or(false),
+            subtitle: SubtitlePrefs::load(settings),
         }
     }
 }
@@ -242,6 +245,85 @@ fn show_preferences(
             ui.heading("Folder Scan");
             ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
             ui.checkbox(&mut draft.scan_recursive, "Recursive folder scan");
+            ui.separator();
+            ui.heading("Subtitle");
+            egui::Grid::new("preferences-subtitle")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Preferred languages:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.subtitle.languages)
+                            .desired_width(150.0)
+                            .hint_text("vi,en"),
+                    );
+                    ui.end_row();
+                    ui.label("Font:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.subtitle.font)
+                            .desired_width(150.0)
+                            .hint_text("system default"),
+                    );
+                    ui.end_row();
+                    ui.label("Font size:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.font_size_percent)
+                            .range(2.0..=12.0)
+                            .suffix(" %"),
+                    );
+                    ui.end_row();
+                    ui.label("Text color:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.subtitle.text_color)
+                            .desired_width(90.0)
+                            .hint_text("#FFFFFF"),
+                    );
+                    ui.end_row();
+                    ui.label("Outline:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.outline_px)
+                            .range(0.0..=6.0)
+                            .suffix(" px"),
+                    );
+                    ui.end_row();
+                    ui.label("Background opacity:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.background_opacity)
+                            .range(0..=100)
+                            .suffix(" %"),
+                    );
+                    ui.end_row();
+                    ui.label("Bottom margin:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.bottom_margin_percent)
+                            .range(0.0..=40.0)
+                            .suffix(" %"),
+                    );
+                    ui.end_row();
+                    ui.label("Encoding fallback:");
+                    egui::ComboBox::from_id_salt("subtitle-encoding")
+                        .selected_text(crate::subtitle::encoding_label(
+                            &draft.subtitle.fallback_encoding,
+                        ))
+                        .show_ui(ui, |ui| {
+                            for (id, label) in crate::subtitle::ENCODINGS
+                                .iter()
+                                .filter(|(id, _)| *id != "auto")
+                            {
+                                ui.selectable_value(
+                                    &mut draft.subtitle.fallback_encoding,
+                                    (*id).to_string(),
+                                    *label,
+                                );
+                            }
+                        });
+                    ui.end_row();
+                });
+            ui.checkbox(&mut draft.subtitle.sdh, "Prefer SDH/CC tracks");
+            ui.checkbox(
+                &mut draft.subtitle.override_ass_style,
+                "Override ASS/SSA style",
+            );
             if let Some(error) = &state.preferences_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
@@ -258,14 +340,21 @@ fn show_preferences(
     if apply {
         match draft.default_speed.trim().parse::<f64>() {
             Ok(speed) if speed > 0.0 && speed <= 4.0 => {
-                settings.set("playback/defaultSpeed", speed);
-                settings.set("playback/seekStep", draft.seek_step);
-                settings.set("autoScanFolder", draft.auto_scan);
-                settings.set("scanRecursive", draft.scan_recursive);
-                let _ = settings.save();
-                state.preferences_open = false;
-                state.preferences_error = None;
-                outcome.preferences_applied = true;
+                if crate::subtitle::parse_hex_rgb(&draft.subtitle.text_color).is_none() {
+                    state.preferences_error =
+                        Some("Subtitle text color must be #RRGGBB.".to_string());
+                    state.preferences = Some(draft);
+                } else {
+                    settings.set("playback/defaultSpeed", speed);
+                    settings.set("playback/seekStep", draft.seek_step);
+                    settings.set("autoScanFolder", draft.auto_scan);
+                    settings.set("scanRecursive", draft.scan_recursive);
+                    draft.subtitle.save(settings);
+                    let _ = settings.save();
+                    state.preferences_open = false;
+                    state.preferences_error = None;
+                    outcome.preferences_applied = true;
+                }
             }
             _ => {
                 state.preferences_error =
