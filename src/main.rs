@@ -13,6 +13,9 @@
 
 mod actions;
 mod fonts;
+mod jobs;
+mod library;
+mod playlist;
 mod app;
 mod notify;
 mod player;

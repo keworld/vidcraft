@@ -2,16 +2,12 @@
 //! port (single-click play/pause, double-click fullscreen, Ctrl+wheel zoom,
 //! drag-to-pan, right-click context menu).
 
-use std::ffi::{c_void, CStr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, Vec2};
-use glow::HasContext;
 
 use crate::player::renderer::RenderHandle;
-
-type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
@@ -146,13 +142,7 @@ impl Default for ClickGestureRecognizer {
 
 /// Paint the mpv video as an underlay inside the given Ui. egui paints its
 /// chrome afterwards, on top.
-pub fn paint_video(
-    ui: &mut egui::Ui,
-    renderer: Option<RenderHandle>,
-    get_proc_address: Option<ProcAddress>,
-) {
-    // Keep the GL proc-address loader alive for the lifetime of the callback.
-    let _loader = get_proc_address;
+pub fn paint_video(ui: &mut egui::Ui, renderer: Option<RenderHandle>) {
     let Some(handle) = renderer else {
         // Do NOT use centered_and_justified here: it consumes the whole Ui
         // height and pushes the transport/control panels below the window.
@@ -160,25 +150,15 @@ pub fn paint_video(
         return;
     };
     let rect = ui.max_rect();
-    let ppi = ui.ctx().pixels_per_point();
-    let fb_h = (ui.ctx().content_rect().height() * ppi).round() as i32;
     let callback = egui_glow::CallbackFn::new(move |info, painter| {
         let scale = info.pixels_per_point;
         let x = (info.viewport.min.x * scale).round() as i32;
-        let y = (info.viewport.min.y * scale).round() as i32;
+        let top = (info.viewport.min.y * scale).round() as i32;
         let w = (info.viewport.width() * scale).round().max(1.0) as i32;
         let h = (info.viewport.height() * scale).round().max(1.0) as i32;
-        let gl_bottom_y = fb_h - (y + h);
-        let gl = painter.gl();
-        unsafe {
-            gl.viewport(x, gl_bottom_y, w, h);
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(x, gl_bottom_y, w, h);
-        }
-        let _ = handle.render(x, y, w, h, fb_h);
-        unsafe {
-            gl.disable(glow::SCISSOR_TEST);
-        }
+        // GL's origin is bottom-left.
+        let y = info.screen_size_px[1] as i32 - (top + h);
+        let _ = handle.render(painter.gl(), x, y, w, h);
     });
     ui.painter().add(egui::PaintCallback {
         rect,

@@ -140,6 +140,10 @@ fn menu_contents(
     let mut emitted_submenus: Vec<&str> = Vec::new();
     let mut last_group: Option<i32> = None;
     for action in actions::menu_actions(menu) {
+        // Open Recent is a dynamic submenu rendered after the static rows.
+        if menu == "File" && action.id == "file.openRecent" {
+            continue;
+        }
         match action.menu_path.split_once('/') {
             Some((_, submenu)) => {
                 if emitted_submenus.contains(&submenu) {
@@ -174,6 +178,39 @@ fn menu_contents(
             crate::ui::appearance::appearance_rows(ui, settings);
         });
     }
+    if menu == "File" {
+        ui.separator();
+        open_recent_submenu(ui, state, settings);
+    }
+}
+
+/// File > Open Recent: the remembered files plus Clear Recent.
+fn open_recent_submenu(
+    ui: &mut egui::Ui,
+    state: &mut CheckableState,
+    settings: &mut crate::settings::Settings,
+) {
+    use crate::library::recent_files::{RecentFiles, SETTINGS_KEY};
+    let recent = RecentFiles::from_setting(settings.get(SETTINGS_KEY).unwrap_or(""));
+    submenu_row(ui, "Open Recent", |ui| {
+        if recent.is_empty() {
+            ui.label(
+                egui::RichText::new("No recent files")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+        for path in recent.paths() {
+            if row(ui, &RecentFiles::display_name(path), None, None, false).clicked() {
+                state.push_command(format!("open:{path}"));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if row(ui, "Clear Recent", None, None, false).clicked() {
+            state.push_command("recent.clear");
+            ui.close();
+        }
+    });
 }
 
 /// A checkable or command menu row for one action.

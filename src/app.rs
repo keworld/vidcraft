@@ -1,21 +1,39 @@
 //! Composition root: `VidCraftApp` (plain struct) and the thin eframe run
-//! loop. Menus, toolbars, status bar, video underlay, transport and seek
-//! bar are built from ActionMetadata / pure policy modules.
+//! loop. Menus, toolbars, status bar, video underlay, transport, seek bar and
+//! the playlist dock are built from ActionMetadata / pure policy modules.
 
 use std::ffi::{c_void, CStr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::actions::CheckableState;
-use crate::ui::title_bar::TitleBarState;
-use crate::notify::NotificationCenter;
-use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
+use crate::jobs::{JobRequest, JobResult, Jobs};
+use crate::library::folder_scan::ScanError;
+use crate::library::recent_files::{self, RecentFiles};
+use crate::notify::{NotificationCenter, Severity};
+use crate::playlist::order::{PlaybackEndReason, PlaybackOrder, RepeatMode};
+use crate::playlist::{Playlist, PlaylistItem};
 use crate::player::renderer::Renderer;
+use crate::player::types::{EndReason, PlaybackState};
 use crate::player::Player;
 use crate::settings::Settings;
+use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
+use crate::ui::playlist_panel::{self, PlaylistPanelState, PlaylistRequest};
+use crate::ui::title_bar::TitleBarState;
 use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
+
+/// What an open file dialog is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogPurpose {
+    OpenMedia,
+    OpenFolder,
+    AddFiles,
+    SavePlaylist,
+    LoadPlaylist,
+}
 
 /// Plain composition-root struct. `renderer` is declared before `player` so
 /// the render context is freed before the mpv handle (render.h requirement).
@@ -35,18 +53,64 @@ pub struct VidCraftApp {
     title_bar_state: TitleBarState,
     applied_theme: Option<(ThemeId, bool)>,
     tokens: Tokens,
+    playlist: Playlist,
+    playlist_order: PlaybackOrder,
+    recent_files: RecentFiles,
+    playlist_panel: PlaylistPanelState,
+    jobs: Jobs,
+    file_dialog: egui_file_dialog::FileDialog,
+    dialog_purpose: Option<DialogPurpose>,
+    applied_fullscreen: bool,
+    applied_panscan: bool,
+    applied_mute: bool,
+}
+
+fn shuffle_seed() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos() ^ elapsed.as_secs() as u32)
+        .unwrap_or(1)
 }
 
 impl VidCraftApp {
     pub fn new(settings: Settings, mut player: Player) -> Self {
-        // Restore the saved audio state on startup (settings are Phase 6
-        // prefs; the volume slider persists them from the control panel).
+        // Restore the saved audio state on startup.
         let volume = settings.get_int("volume").unwrap_or(100) as i32;
         let mute = settings.get_bool("mute").unwrap_or(false);
         let _ = player.set_volume(volume);
         let _ = player.set_mute(mute);
         let mut checkables = CheckableState::new();
         checkables.mute = mute;
+
+        let mut playlist_order = PlaybackOrder::new(shuffle_seed());
+        let repeat = RepeatMode::from_i32(
+            settings.get_int("playlist/repeatMode").unwrap_or(0) as i32,
+        )
+        .unwrap_or(RepeatMode::Off);
+        playlist_order.set_repeat_mode(repeat);
+        let shuffle = settings.get_bool("playlist/shuffle").unwrap_or(false);
+        playlist_order.set_shuffle(shuffle);
+        playlist_order
+            .set_stop_after_current(settings.get_bool("playlist/stopAfterCurrent").unwrap_or(false));
+        checkables.repeat = repeat;
+        checkables.shuffle = shuffle;
+
+        let recent_files =
+            RecentFiles::from_setting(settings.get(recent_files::SETTINGS_KEY).unwrap_or(""));
+        let file_dialog = egui_file_dialog::FileDialog::new()
+            .title("VidCraft")
+            .add_file_filter_extensions(
+                "Media",
+                crate::library::media_types::EXTENSIONS.to_vec(),
+            )
+            .default_file_filter("Media")
+            .add_file_filter_extensions("Playlist", vec!["m3u", "m3u8"])
+            .add_save_extension("Playlist", "m3u8")
+            .default_save_extension("Playlist");
+
+        let applied_mute = checkables.mute;
+        let applied_fullscreen = checkables.fullscreen;
+        let applied_panscan = checkables.panscan;
         Self {
             renderer: None,
             player,
@@ -63,6 +127,16 @@ impl VidCraftApp {
             title_bar_state: TitleBarState::default(),
             applied_theme: None,
             tokens: theme::tokens_for(ThemeId::ProMedium),
+            playlist: Playlist::new(),
+            playlist_order,
+            recent_files,
+            playlist_panel: PlaylistPanelState::default(),
+            jobs: Jobs::new(),
+            file_dialog,
+            dialog_purpose: None,
+            applied_fullscreen,
+            applied_panscan,
+            applied_mute,
         }
     }
 
@@ -83,13 +157,365 @@ impl VidCraftApp {
                     match Renderer::new(handle, loader) {
                         Ok(renderer) => self.renderer = Some(renderer),
                         Err(status) => {
-                            self.notifications.push(status.message(), crate::notify::Severity::Error, Instant::now());
+                            self.notify_error(status.message());
                         }
                     }
                 }
             }
         }
     }
+
+    fn notify_error(&mut self, message: impl Into<String>) {
+        self.notifications
+            .push(message.into(), Severity::Error, Instant::now());
+    }
+
+    fn notify_info(&mut self, message: impl Into<String>) {
+        self.notifications
+            .push(message.into(), Severity::Info, Instant::now());
+    }
+
+    // ----- playlist playback --------------------------------------------------
+
+    /// Load and play one playlist item; the order records the new current.
+    fn play_playlist_index(&mut self, index: usize) {
+        let Some(item) = self.playlist.item_at(index) else {
+            return;
+        };
+        let path = item.path.clone();
+        let audio_url = item.audio_url.clone();
+        let title = item.title.clone();
+        match self.player.load(&path, &audio_url) {
+            Ok(()) => {
+                self.playlist.set_current_index(Some(index));
+                self.playlist_order
+                    .on_current_changed(index as i32, self.playlist.len() as i32);
+                if let Err(status) = self.player.play() {
+                    self.notify_error(status.message());
+                }
+                if self.recent_files.add(&path) {
+                    self.persist_recent();
+                }
+                self.notify_info(format!("Playing {title}"));
+            }
+            Err(status) => self.notify_error(status.message()),
+        }
+    }
+
+    fn play_next(&mut self, reason: PlaybackEndReason) {
+        if self.playlist.current_index_i32() < 0 {
+            if !self.playlist.is_empty() {
+                self.play_playlist_index(0);
+            }
+            return;
+        }
+        let next = self.playlist_order.next(
+            self.playlist.current_index_i32(),
+            self.playlist.len() as i32,
+            reason,
+        );
+        if let Some(index) = next {
+            self.play_playlist_index(index as usize);
+        }
+    }
+
+    fn play_previous(&mut self) {
+        if self.playlist.current_index_i32() < 0 {
+            if !self.playlist.is_empty() {
+                self.play_playlist_index(0);
+            }
+            return;
+        }
+        let previous = self.playlist_order.previous(
+            self.playlist.current_index_i32(),
+            self.playlist.len() as i32,
+            self.player.position(),
+        );
+        match previous {
+            Some(index) if index == self.playlist.current_index_i32() => {
+                let _ = self.player.seek_absolute(0.0, false);
+            }
+            Some(index) => self.play_playlist_index(index as usize),
+            None => {}
+        }
+    }
+
+    fn handle_end_of_file(&mut self) {
+        match self.player.take_end_reason() {
+            Some(EndReason::Eof) => self.play_next(PlaybackEndReason::EndOfFile),
+            Some(EndReason::Error) => self.notify_error("Playback failed"),
+            _ => {}
+        }
+    }
+
+    // ----- files, folders and jobs --------------------------------------------
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>, play_first: bool) {
+        let mut first_added = None;
+        for path in paths {
+            if path.is_dir() {
+                self.start_scan(path.to_string_lossy().into_owned(), false);
+            } else {
+                let text = path.to_string_lossy().into_owned();
+                if self.playlist.append_item(&text, "", None).is_some()
+                    && first_added.is_none()
+                {
+                    first_added = Some(self.playlist.len() - 1);
+                }
+            }
+        }
+        if play_first {
+            if let Some(index) = first_added {
+                self.play_playlist_index(index);
+            }
+        }
+    }
+
+    fn start_scan(&mut self, folder: String, replace: bool) {
+        let recursive = self.settings.get_bool("scanRecursive").unwrap_or(false);
+        self.jobs.spawn(JobRequest::ScanFolder {
+            folder,
+            recursive,
+            replace,
+        });
+    }
+
+    fn open_dialog(&mut self, purpose: DialogPurpose) {
+        self.dialog_purpose = Some(purpose);
+        match purpose {
+            DialogPurpose::OpenMedia | DialogPurpose::LoadPlaylist => self.file_dialog.pick_file(),
+            DialogPurpose::OpenFolder => self.file_dialog.pick_directory(),
+            DialogPurpose::AddFiles => self.file_dialog.pick_multiple(),
+            DialogPurpose::SavePlaylist => self.file_dialog.save_file(),
+        }
+    }
+
+    fn pump_file_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialog_purpose.is_none() {
+            return;
+        }
+        self.file_dialog.update(ctx);
+        let single = self.file_dialog.take_picked();
+        let multiple = self.file_dialog.take_picked_multiple();
+        let Some(purpose) = self.dialog_purpose else {
+            return;
+        };
+        match purpose {
+            DialogPurpose::OpenMedia => {
+                if let Some(path) = single {
+                    self.dialog_purpose = None;
+                    self.open_paths(vec![path], true);
+                }
+            }
+            DialogPurpose::AddFiles => {
+                if let Some(paths) = multiple {
+                    self.dialog_purpose = None;
+                    self.open_paths(paths, false);
+                }
+            }
+            DialogPurpose::OpenFolder => {
+                if let Some(path) = single {
+                    self.dialog_purpose = None;
+                    self.start_scan(path.to_string_lossy().into_owned(), true);
+                }
+            }
+            DialogPurpose::LoadPlaylist => {
+                if let Some(path) = single {
+                    self.dialog_purpose = None;
+                    self.jobs.spawn(JobRequest::LoadPlaylist {
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+            DialogPurpose::SavePlaylist => {
+                if let Some(mut path) = single {
+                    self.dialog_purpose = None;
+                    if path.extension().is_none() {
+                        path.set_extension("m3u8");
+                    }
+                    self.jobs.spawn(JobRequest::SavePlaylist {
+                        path: path.to_string_lossy().into_owned(),
+                        items: self.playlist.items().to_vec(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn pump_jobs(&mut self) {
+        for result in self.jobs.poll() {
+            match result {
+                JobResult::Scanned {
+                    folder,
+                    replace,
+                    result,
+                } => match result {
+                    Ok(items) => {
+                        let items: Vec<PlaylistItem> = items
+                            .into_iter()
+                            .map(|item| PlaylistItem {
+                                path: item.path,
+                                title: item.title,
+                                ..PlaylistItem::default()
+                            })
+                            .collect();
+                        if replace {
+                            let current = self
+                                .playlist
+                                .current_item()
+                                .map(|item| item.path.clone())
+                                .unwrap_or_default();
+                            self.playlist.replace_items(items, &current);
+                            if !self.playlist.is_empty() {
+                                let index = self.playlist.current_index().unwrap_or(0);
+                                self.play_playlist_index(index);
+                            }
+                        } else if !items.is_empty() {
+                            let row = self.playlist.len();
+                            self.playlist.insert_items(row, items);
+                        }
+                        self.notify_info(format!("Scanned {folder}"));
+                    }
+                    Err(ScanError::Cancelled) => {}
+                    Err(ScanError::Io(message)) => self.notify_error(message),
+                },
+                JobResult::PlaylistLoaded { path, result } => match result {
+                    Ok(items) => {
+                        let current = self
+                            .playlist
+                            .current_item()
+                            .map(|item| item.path.clone())
+                            .unwrap_or_default();
+                        self.playlist.replace_items(items, &current);
+                        self.notify_info(format!("Loaded playlist {path}"));
+                    }
+                    Err(message) => self.notify_error(message),
+                },
+                JobResult::PlaylistSaved { path, result } => match result {
+                    Ok(()) => self.notify_info(format!("Saved playlist {path}")),
+                    Err(message) => self.notify_error(message),
+                },
+            }
+        }
+    }
+
+    // ----- action commands ----------------------------------------------------
+
+    fn run_commands(&mut self, ctx: &egui::Context) {
+        for command in self.checkables.take_commands() {
+            match command.as_str() {
+                "playback.playPause" => {
+                    let _ = self.player.toggle_play_pause();
+                }
+                "playback.previous" => self.play_previous(),
+                "playback.next" => self.play_next(PlaybackEndReason::Manual),
+                "playback.stop" => {
+                    let _ = self.player.stop();
+                }
+                "playback.seekMinus10" => {
+                    let _ = self.player.seek_relative(-10.0, false);
+                }
+                "playback.seekPlus10" => {
+                    let _ = self.player.seek_relative(10.0, false);
+                }
+                "audio.volumeUp" => self.step_volume(1),
+                "audio.volumeDown" => self.step_volume(-1),
+                "playlist.show" => self.checkables.playlist = !self.checkables.playlist,
+                "file.openFile" => self.open_dialog(DialogPurpose::OpenMedia),
+                "file.openFolder" => self.open_dialog(DialogPurpose::OpenFolder),
+                "file.savePlaylist" => self.open_dialog(DialogPurpose::SavePlaylist),
+                "file.exit" | "file.close" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                "recent.clear" => {
+                    if self.recent_files.clear() {
+                        self.persist_recent();
+                    }
+                }
+                other => {
+                    if let Some(path) = other.strip_prefix("open:") {
+                        self.open_paths(vec![PathBuf::from(path)], true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_volume(&mut self, direction: i32) {
+        let step = self.settings.get_int("audio/volumeStep").unwrap_or(5) as i32;
+        let volume = (self.player.volume() + direction * step).clamp(0, 100);
+        let _ = self.player.set_volume(volume);
+        self.settings.set("volume", volume);
+        let _ = self.settings.save();
+    }
+
+    /// Keep checkable toggles in sync with the player and the playback order.
+    fn sync_checkable_effects(&mut self, ctx: &egui::Context) {
+        if self.checkables.fullscreen != self.applied_fullscreen {
+            self.applied_fullscreen = self.checkables.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                self.checkables.fullscreen,
+            ));
+        }
+        if self.checkables.mute != self.applied_mute {
+            self.applied_mute = self.checkables.mute;
+            let _ = self.player.set_mute(self.checkables.mute);
+            self.settings.set("mute", self.checkables.mute);
+            let _ = self.settings.save();
+        }
+        if self.checkables.panscan != self.applied_panscan {
+            self.applied_panscan = self.checkables.panscan;
+            let _ = self.player.set_panscan(self.checkables.panscan);
+        }
+        if self.playlist_order.repeat_mode() != self.checkables.repeat {
+            self.playlist_order.set_repeat_mode(self.checkables.repeat);
+        }
+        if self.playlist_order.shuffle() != self.checkables.shuffle {
+            self.playlist_order.set_shuffle(self.checkables.shuffle);
+        }
+        self.persist_order_settings();
+    }
+
+    fn persist_order_settings(&mut self) {
+        let repeat = self.playlist_order.repeat_mode().as_i32();
+        if self.settings.get_int("playlist/repeatMode") != Some(i64::from(repeat)) {
+            self.settings.set("playlist/repeatMode", repeat);
+            let _ = self.settings.save();
+        }
+        let shuffle = self.playlist_order.shuffle();
+        if self.settings.get_bool("playlist/shuffle") != Some(shuffle) {
+            self.settings.set("playlist/shuffle", shuffle);
+            let _ = self.settings.save();
+        }
+    }
+
+    fn persist_recent(&mut self) {
+        self.settings
+            .set(recent_files::SETTINGS_KEY, self.recent_files.to_setting());
+        let _ = self.settings.save();
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.open_paths(dropped, true);
+        }
+    }
+
+    fn handle_startup_path(&mut self) {
+        if let Some(path) = self.path.take() {
+            self.open_paths(vec![PathBuf::from(path)], true);
+        }
+    }
+
+    // ----- gestures -----------------------------------------------------------
 
     fn apply_gesture(&mut self, gesture: Gesture, ui: &mut egui::Ui) {
         match gesture {
@@ -98,9 +524,7 @@ impl VidCraftApp {
             }
             Gesture::ToggleFullscreen => {
                 let current = self.checkables.get("video.fullscreen").unwrap_or(false);
-                let next = !current;
-                self.checkables.set("video.fullscreen", next);
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
+                self.checkables.set("video.fullscreen", !current);
             }
             Gesture::ZoomStep(step) => {
                 // mpv video-zoom is relative: 1.0 = fit; step is +/-1.
@@ -117,6 +541,7 @@ impl VidCraftApp {
                 // Context menu actions are wired in Phase 6 (dialogs).
             }
         }
+        let _ = ui;
     }
 }
 
@@ -165,7 +590,7 @@ impl eframe::App for VidCraftApp {
                 crate::ui::toolbar::toolbars_ui(
                     &mut self.checkables,
                     ui,
-                    self.player.state() == crate::player::types::PlaybackState::Playing,
+                    self.player.state() == PlaybackState::Playing,
                 );
             });
         }
@@ -195,8 +620,7 @@ impl eframe::App for VidCraftApp {
                         let _ = self.player.seek_absolute(request.target, false);
                     }
                 }
-                let playing =
-                    self.player.state() == crate::player::types::PlaybackState::Playing;
+                let playing = self.player.state() == PlaybackState::Playing;
                 let changes = crate::ui::transport_panel::transport_panel(
                     &mut self.checkables,
                     ui,
@@ -212,16 +636,62 @@ impl eframe::App for VidCraftApp {
                 }
                 if let Some(mute) = changes.mute {
                     let _ = self.player.set_mute(mute);
+                    self.applied_mute = mute;
                     self.settings.set("mute", mute);
                     let _ = self.settings.save();
                 }
             });
         });
-        egui::CentralPanel::default().show(ui, |ui| {
+
+        // Playlist dock on the right (View > Playlist, Playlist > Show Playlist).
+        if self.checkables.playlist {
+            // The collapsed strip keeps its own panel id so each state keeps
+            // its remembered width.
+            let collapsed = self.playlist_panel.collapsed;
+            let panel = if collapsed {
+                egui::Panel::right("playlist-collapsed").exact_size(30.0)
+            } else {
+                egui::Panel::right("playlist")
+                    .default_size(260.0)
+                    .min_size(200.0)
+                    .resizable(true)
+            };
+            panel.show(ui, |ui| {
+                    let requests = playlist_panel::playlist_panel(
+                        ui,
+                        &mut self.playlist,
+                        &mut self.playlist_order,
+                        &mut self.playlist_panel,
+                    );
+                    for request in requests {
+                        match request {
+                            PlaylistRequest::Play(index) => self.play_playlist_index(index),
+                            PlaylistRequest::AddFiles => {
+                                self.open_dialog(DialogPurpose::AddFiles);
+                            }
+                            PlaylistRequest::Save => {
+                                self.open_dialog(DialogPurpose::SavePlaylist);
+                            }
+                            PlaylistRequest::Load => {
+                                self.open_dialog(DialogPurpose::LoadPlaylist);
+                            }
+                            PlaylistRequest::Persist => {
+                                self.checkables.repeat = self.playlist_order.repeat_mode();
+                                self.checkables.shuffle = self.playlist_order.shuffle();
+                                self.persist_order_settings();
+                            }
+                        }
+                    }
+                });
+        }
+
+        // No frame padding: the video surface sits flush against the edges.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(self.tokens.canvas))
+            .show(ui, |ui| {
             crate::ui::video_surface::paint_video(
                 ui,
                 self.renderer.as_ref().map(|r| r.handle()),
-                self.proc_address.clone(),
             );
 
             // Feed pointer events from egui into the gesture recognizer.
@@ -273,13 +743,19 @@ impl eframe::App for VidCraftApp {
             for gesture in gestures {
                 self.apply_gesture(gesture, ui);
             }
-
-            if let Some(path) = &self.path {
-                ui.label(format!("Pending open: {path}"));
-            }
         });
 
         crate::ui::title_bar::resize_handles(ui);
+
+        // Deferred work: dialogs, background jobs, queued commands and the
+        // playlist sequencer run once per frame after every UI surface.
+        self.pump_file_dialog(ui.ctx());
+        self.pump_jobs();
+        self.run_commands(ui.ctx());
+        self.sync_checkable_effects(ui.ctx());
+        self.handle_end_of_file();
+        self.handle_dropped_files(ui.ctx());
+        self.handle_startup_path();
     }
 }
 
@@ -296,6 +772,10 @@ pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool
     }
     let native_options = eframe::NativeOptions {
         viewport,
+        // eframe's default features include wgpu, and with both backends
+        // compiled it picks wgpu - whose CreationContext has no GL context,
+        // so the mpv OpenGL render context could never be created.
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     let result = eframe::run_native(

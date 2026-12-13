@@ -106,7 +106,13 @@ pub fn transport_panel(
             let icon = icons::action_icon(id, playing, state.mute);
             let response = icons::icon_button(ui, icon, 30.0, &tooltip(action), is_active(id, state));
             if response.clicked() {
-                if let Some(mut checked) = state.get(id) {
+                if *id == "playback.repeatAll" {
+                    match crate::ui::playlist_panel::next_repeat(state.repeat) {
+                        RepeatMode::Off => actions::dispatch("playback.repeatOff", state, true),
+                        RepeatMode::One => actions::dispatch("playback.repeatOne", state, true),
+                        RepeatMode::All => actions::dispatch("playback.repeatAll", state, true),
+                    }
+                } else if let Some(mut checked) = state.get(id) {
                     checked = !checked;
                     actions::dispatch(id, state, checked);
                 } else {

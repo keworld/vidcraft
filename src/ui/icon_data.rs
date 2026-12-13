@@ -7,6 +7,7 @@
 pub static ICONS: &[(&str, &str)] = &[
     ("arrow-up-down", include_str!("../../assets/icons/arrow-up-down.svg")),
     ("check", include_str!("../../assets/icons/check.svg")),
+    ("chevron-left", include_str!("../../assets/icons/chevron-left.svg")),
     ("chevron-right", include_str!("../../assets/icons/chevron-right.svg")),
     ("circle", include_str!("../../assets/icons/circle.svg")),
     ("clock", include_str!("../../assets/icons/clock.svg")),

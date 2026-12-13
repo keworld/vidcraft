@@ -1,14 +1,18 @@
-//! mpv OpenGL render-context lifecycle (Phase 3).
+//! mpv OpenGL render-context lifecycle (Phase 3, offscreen target).
 //!
 //! The context is created from the mpv handle with
-//! `MPV_RENDER_API_TYPE_OPENGL` and rendered into the default framebuffer
-//! (`mpv_opengl_fbo.fbo = 0`) with `MPV_RENDER_PARAM_FLIP_Y = 1`, per
-//! render.h. All mpv_render_* calls happen on the UI (GL) thread.
-//! The update callback only sets an atomic flag; the UI requests a repaint.
+//! `MPV_RENDER_API_TYPE_OPENGL`. mpv renders into an offscreen framebuffer
+//! texture that the paint callback then blits into the callback's viewport of
+//! the window framebuffer: mpv sets the GL viewport to the full FBO itself, so
+//! rendering straight into the default framebuffer would always cover the
+//! bottom-left corner (over the control panel). All mpv_render_* calls happen
+//! on the UI (GL) thread; the update callback only sets an atomic flag.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use glow::HasContext as _;
 
 use crate::player::mpv::{self, mpv_opengl_fbo, mpv_render_param};
 use crate::player::types::{Status, StatusCode};
@@ -42,8 +46,10 @@ pub fn create_params(
 ) -> [mpv_render_param; 3] {
     [
         mpv_render_param {
+            // render.h: API_TYPE's data is the string itself (`char *`),
+            // not a pointer to it.
             param_type: mpv::MPV_RENDER_PARAM_API_TYPE,
-            data: &api_type as *const *const c_char as *mut c_void,
+            data: api_type as *mut c_char as *mut c_void,
         },
         mpv_render_param {
             param_type: mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
@@ -57,7 +63,7 @@ pub fn create_params(
     ]
 }
 
-/// Build the parameter array for rendering into the default framebuffer.
+/// Build the parameter array for rendering into a framebuffer.
 pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 3] {
     [
         mpv_render_param {
@@ -75,36 +81,161 @@ pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 3
     ]
 }
 
+/// Offscreen render target shared between the Renderer and its handles.
+#[derive(Clone, Copy, Debug)]
+struct Offscreen {
+    fbo: glow::Framebuffer,
+    texture: glow::Texture,
+    width: i32,
+    height: i32,
+}
+
 /// mpv_render_context wrapper.
 pub struct Renderer {
     ctx: *mut c_void,
     update_pending: Arc<AtomicBool>,
+    offscreen: Arc<Mutex<Option<Offscreen>>>,
 }
 
 /// Cloneable, Send+Sync handle for use inside an egui PaintCallback.
 #[derive(Clone)]
 pub struct RenderHandle {
     ctx_addr: usize,
+    offscreen: Arc<Mutex<Option<Offscreen>>>,
 }
 
 impl RenderHandle {
-    pub fn render(&self, x: i32, y: i32, w: i32, h: i32, framebuffer_h: i32) -> Result<(), Status> {
-        render_context(self.ctx_addr as *mut c_void, x, y, w, h, framebuffer_h)
+    /// Render the current mpv frame into the window framebuffer viewport
+    /// (x, y, w, h), with a bottom-left origin.
+    pub fn render(
+        &self,
+        gl: &glow::Context,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Result<(), Status> {
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        let mut slot = self
+            .offscreen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let offscreen = ensure_offscreen(gl, &mut slot, w, h)?;
+        render_context(self.ctx_addr as *mut c_void, offscreen.fbo, w, h)?;
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(offscreen.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.blit_framebuffer(
+                0,
+                0,
+                w,
+                h,
+                x,
+                y,
+                x + w,
+                y + h,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        Ok(())
     }
 }
 
-fn render_context(ctx: *mut c_void, x: i32, y: i32, w: i32, h: i32, framebuffer_h: i32) -> Result<(), Status> {
+/// Create (or reuse) the offscreen framebuffer for a w x h video area.
+fn ensure_offscreen(
+    gl: &glow::Context,
+    slot: &mut Option<Offscreen>,
+    width: i32,
+    height: i32,
+) -> Result<Offscreen, Status> {
+    if let Some(existing) = slot {
+        if existing.width == width && existing.height == height {
+            return Ok(*existing);
+        }
+        unsafe {
+            gl.delete_framebuffer(existing.fbo);
+            gl.delete_texture(existing.texture);
+        }
+        *slot = None;
+    }
+    let init_error = |message: String| Status::error(StatusCode::Init, message);
+    unsafe {
+        let texture = gl
+            .create_texture()
+            .map_err(|error| init_error(format!("creating video texture failed: {error}")))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            width,
+            height,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+
+        let fbo = gl
+            .create_framebuffer()
+            .map_err(|error| init_error(format!("creating video framebuffer failed: {error}")))?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        let complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        if !complete {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(texture);
+            return Err(init_error("video framebuffer is incomplete".to_string()));
+        }
+        let offscreen = Offscreen {
+            fbo,
+            texture,
+            width,
+            height,
+        };
+        *slot = Some(offscreen);
+        Ok(offscreen)
+    }
+}
+
+fn render_context(
+    ctx: *mut c_void,
+    fbo: glow::Framebuffer,
+    width: i32,
+    height: i32,
+) -> Result<(), Status> {
     if ctx.is_null() {
         return Err(Status::error(StatusCode::Init, "render context is null"));
     }
-    let fbo = mpv_opengl_fbo { fbo: 0, w, h };
+    let fbo = mpv_opengl_fbo {
+        fbo: fbo.0.get() as i32,
+        w: width,
+        h: height,
+    };
     let flip_y: i32 = 1;
     let mut params = render_params(&fbo, &flip_y);
-    let _gl_bottom_y = framebuffer_h - (y + h);
-    let _ = x;
     let result = unsafe { mpv::mpv_render_context_render(ctx, params.as_mut_ptr() as *mut c_void) };
     if result < 0 {
-        return Err(Status::error(StatusCode::Internal, format!("mpv_render_context_render failed: {result}")));
+        return Err(Status::error(
+            StatusCode::Internal,
+            format!("mpv_render_context_render failed: {result}"),
+        ));
     }
     Ok(())
 }
@@ -112,7 +243,10 @@ fn render_context(ctx: *mut c_void, x: i32, y: i32, w: i32, h: i32, framebuffer_
 impl Renderer {
     /// Cloneable handle for the paint callback (the Renderer owns the context).
     pub fn handle(&self) -> RenderHandle {
-        RenderHandle { ctx_addr: self.ctx as usize }
+        RenderHandle {
+            ctx_addr: self.ctx as usize,
+            offscreen: Arc::clone(&self.offscreen),
+        }
     }
 
     /// Create a render context. Requires a current OpenGL context on this
@@ -150,21 +284,13 @@ impl Renderer {
         Ok(Self {
             ctx,
             update_pending,
+            offscreen: Arc::new(Mutex::new(None)),
         })
     }
 
     /// Consume the update flag set by the mpv render callback.
     pub fn take_update(&self) -> bool {
         self.update_pending.swap(false, Ordering::SeqCst)
-    }
-
-    /// Render the current frame to the default framebuffer using the
-    /// pixel-space viewport (x, y, w, h) with a top-left origin.
-    pub fn render(&self, x: i32, y: i32, w: i32, h: i32, framebuffer_h: i32) -> Result<(), Status> {
-        if self.ctx.is_null() {
-            return Err(Status::error(StatusCode::Init, "render context is null"));
-        }
-        render_context(self.ctx, x, y, w, h, framebuffer_h)
     }
 
     pub fn raw_context(&self) -> *mut c_void {
@@ -174,7 +300,9 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        // render.h: free the render context before the GL context dies.
+        // render.h: free the render context before the GL context dies. The
+        // offscreen texture/framebuffer are left to process teardown because
+        // the GL context may already be gone here.
         if !self.ctx.is_null() {
             unsafe { mpv::mpv_render_context_free(self.ctx) };
         }
@@ -202,7 +330,11 @@ mod tests {
         let api = RENDER_API_TYPE.as_ptr();
         let params = create_params(api, std::ptr::null_mut());
         assert_eq!(params[0].param_type, mpv::MPV_RENDER_PARAM_API_TYPE);
-        assert!(!params[0].data.is_null());
+        assert_eq!(
+            params[0].data,
+            api as *mut c_char as *mut c_void,
+            "API_TYPE must point at the string itself"
+        );
         assert_eq!(
             params[1].param_type,
             mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
@@ -211,9 +343,9 @@ mod tests {
     }
 
     #[test]
-    fn render_params_use_default_fbo_and_flip_y() {
+    fn render_params_use_the_given_fbo_and_flip_y() {
         let fbo = mpv_opengl_fbo {
-            fbo: 0,
+            fbo: 7,
             w: 1280,
             h: 720,
         };
@@ -223,10 +355,11 @@ mod tests {
         assert_eq!(params[1].param_type, mpv::MPV_RENDER_PARAM_FLIP_Y);
         assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
         unsafe {
+            assert_eq!((*(params[0].data as *const mpv_opengl_fbo)).fbo, 7);
             assert_eq!(
                 *(params[1].data as *const i32),
                 1,
-                "FLIP_Y must be 1 for default framebuffer"
+                "FLIP_Y must be 1 for an OpenGL framebuffer"
             );
         }
     }

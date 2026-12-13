@@ -108,12 +108,8 @@ pub fn toolbar_actions(toolbar: &str) -> Vec<&'static Action> {
 }
 
 /// Exclusive repeat mode (port of the repeatOff/One/All action group).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepeatMode {
-    Off,
-    One,
-    All,
-}
+/// The enum lives in `playlist::order` so playback logic and the UI share it.
+pub use crate::playlist::order::RepeatMode;
 
 /// Authoritative state for checkable actions (single source of truth).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +124,8 @@ pub struct CheckableState {
     pub playlist: bool,
     pub minimal_mode: bool,
     pub mute: bool,
+    /// Commands triggered since the last drain (non-checkable actions).
+    commands: Vec<String>,
 }
 
 impl CheckableState {
@@ -143,7 +141,19 @@ impl CheckableState {
             playlist: false,
             minimal_mode: false,
             mute: false,
+            commands: Vec::new(),
         }
+    }
+
+    /// Take the commands triggered since the last call. The app executes
+    /// them once per frame, after every UI surface has run.
+    pub fn take_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.commands)
+    }
+
+    /// Queue a command (static action id or a dynamic one like `open:<path>`).
+    pub fn push_command(&mut self, id: impl Into<String>) {
+        self.commands.push(id.into());
     }
 
     pub fn get(&self, id: &str) -> Option<bool> {
@@ -194,6 +204,8 @@ impl Default for CheckableState {
 pub fn dispatch(id: &str, state: &mut CheckableState, value: bool) {
     if state.get(id).is_some() {
         state.set(id, value);
+    } else {
+        state.push_command(id);
     }
 }
 
@@ -242,6 +254,16 @@ mod tests {
         dispatch("playback.shuffle", &mut state, true);
         assert_eq!(state.get("playback.shuffle"), Some(true));
         assert!(state.get("playback.playPause").is_none());
+    }
+
+    #[test]
+    fn commands_queue_only_non_checkable_actions() {
+        let mut state = CheckableState::new();
+        dispatch("playback.playPause", &mut state, true);
+        dispatch("video.fullscreen", &mut state, true);
+        assert_eq!(state.take_commands(), ["playback.playPause"]);
+        assert!(state.take_commands().is_empty());
+        assert_eq!(state.fullscreen, true);
     }
 
     #[test]

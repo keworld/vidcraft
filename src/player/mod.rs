@@ -57,6 +57,7 @@ pub struct Player {
     observed: HashMap<u64, String>,
     next_userdata: u64,
     last_position_signal: Instant,
+    last_end_reason: Option<EndReasonT>,
 }
 
 impl Player {
@@ -75,6 +76,7 @@ impl Player {
             observed: HashMap::new(),
             next_userdata: 1,
             last_position_signal: Instant::now(),
+            last_end_reason: None,
         }
     }
 
@@ -464,6 +466,12 @@ impl Player {
         self.idle
     }
 
+    /// Take the reason of the last ended file, if one ended since the last
+    /// call (the playlist sequencer uses it to advance on end-of-file).
+    pub fn take_end_reason(&mut self) -> Option<EndReasonT> {
+        self.last_end_reason.take()
+    }
+
     // ----- event handling ------------------------------------------------------
 
     fn handle_event(&mut self, ev: mpv_event) {
@@ -480,6 +488,7 @@ impl Player {
                     MPV_END_FILE_REASON_ERROR => EndReasonT::Error,
                     _ => EndReasonT::Unknown,
                 };
+                self.last_end_reason = Some(reason);
                 match reason {
                     EndReasonT::Stop => {
                         self.state = PlaybackStateT::Stopped;
