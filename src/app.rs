@@ -1311,6 +1311,9 @@ pub fn run(
         native_options,
         Box::new(move |cc| {
             crate::fonts::install(&cc.egui_ctx);
+            // mpv events arrive on its own thread; wake the UI so a new file
+            // starts rendering even when the pointer is outside the window.
+            crate::player::event_loop::set_repaint_context(cc.egui_ctx.clone());
             let mut app = VidCraftApp::new(settings, player)
                 .with_path(path)
                 .with_startup_flags(pause_at_startup);

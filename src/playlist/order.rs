@@ -147,6 +147,11 @@ impl PlaybackOrder {
         if reason == PlaybackEndReason::EndOfFile && self.stop_after_current {
             return None;
         }
+        // Repeat Off: a finished video stops playback; only a manual skip
+        // moves to another item.
+        if reason == PlaybackEndReason::EndOfFile && self.repeat_mode == RepeatMode::Off {
+            return None;
+        }
         if reason == PlaybackEndReason::EndOfFile && self.repeat_mode == RepeatMode::One {
             return Some(current);
         }
@@ -336,11 +341,19 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_without_repeat_stops_after_one_cycle() {
+    fn repeat_off_stops_at_end_of_file_but_manual_skip_advances() {
+        let mut order = order();
+        assert_eq!(order.next(0, 3, PlaybackEndReason::EndOfFile), None);
+        assert_eq!(order.next(0, 3, PlaybackEndReason::Manual), Some(1));
+        order.set_repeat_mode(RepeatMode::All);
+        assert_eq!(order.next(2, 3, PlaybackEndReason::EndOfFile), Some(0));
+    }
+
+    #[test]
+    fn shuffle_with_repeat_off_stops_at_end_of_file() {
         let mut order = order();
         order.set_shuffle(true);
-        assert!(order.next(0, 2, PlaybackEndReason::EndOfFile).is_some());
-        assert_eq!(order.next(1, 2, PlaybackEndReason::EndOfFile), None);
+        assert_eq!(order.next(0, 2, PlaybackEndReason::EndOfFile), None);
     }
 
     #[test]

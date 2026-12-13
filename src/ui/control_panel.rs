@@ -151,14 +151,6 @@ impl ControlPanelState {
                 request_repaint_after: None,
             };
         }
-        let Some(pointer) = input.pointer else {
-            // No pointer position (left the window): do not start a hide.
-            self.outside_since = None;
-            return ControlPanelDecision {
-                hidden: self.hidden,
-                request_repaint_after: None,
-            };
-        };
         if input.interaction_blocked {
             // Dragging, menu or dialog open: never hide, but do not reveal a
             // hidden panel either (a click on the video must not pop it up).
@@ -174,9 +166,11 @@ impl ControlPanelState {
                 request_repaint_after: None,
             };
         }
-        let inside = input
-            .panel_rect
-            .is_some_and(|rect| rect.contains(pointer));
+        // A missing pointer (cursor left the window) counts as outside.
+        let inside = match (input.pointer, input.panel_rect) {
+            (Some(pointer), Some(rect)) => rect.contains(pointer),
+            _ => false,
+        };
         if inside {
             self.outside_since = None;
             return ControlPanelDecision {
@@ -484,11 +478,13 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_pointer_does_not_start_hiding() {
+    fn a_missing_pointer_counts_as_outside() {
         let start = Instant::now();
         let mut state = ControlPanelState::default();
         let mut no_pointer = input(start, Pos2::ZERO);
         no_pointer.pointer = None;
         assert!(!state.update(no_pointer).hidden);
+        no_pointer.now = start + Duration::from_secs(5);
+        assert!(state.update(no_pointer).hidden);
     }
 }
