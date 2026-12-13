@@ -201,26 +201,129 @@ pub fn title_bar(
     });
 }
 
-/// Thin draggable strips around the window edges so a borderless window is
-/// still resizable. Corners are registered last (higher interaction priority).
+/// Thickness of the window-edge resize grip.
+const RESIZE_EDGE: f32 = 6.0;
+/// Size of the corner resize grips (they win over the edges).
+const RESIZE_CORNER: f32 = 18.0;
+
+/// Resize direction under `pos`, if it is on a window edge or corner.
+///
+/// Corners are checked first and are larger than the edge strips, so the
+/// diagonal cursor wins near a corner.
+pub fn resize_direction_at(rect: Rect, pos: egui::Pos2) -> Option<ResizeDirection> {
+    if pos.x < rect.min.x || pos.x > rect.max.x || pos.y < rect.min.y || pos.y > rect.max.y {
+        return None;
+    }
+    let left = pos.x - rect.min.x;
+    let right = rect.max.x - pos.x;
+    let top = pos.y - rect.min.y;
+    let bottom = rect.max.y - pos.y;
+
+    let at_left = left <= RESIZE_CORNER;
+    let at_right = right <= RESIZE_CORNER;
+    let at_top = top <= RESIZE_CORNER;
+    let at_bottom = bottom <= RESIZE_CORNER;
+    match (at_top, at_bottom, at_left, at_right) {
+        (true, _, true, _) => return Some(ResizeDirection::NorthWest),
+        (true, _, _, true) => return Some(ResizeDirection::NorthEast),
+        (_, true, true, _) => return Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => return Some(ResizeDirection::SouthEast),
+        _ => {}
+    }
+
+    match (top <= RESIZE_EDGE, bottom <= RESIZE_EDGE, left <= RESIZE_EDGE, right <= RESIZE_EDGE) {
+        (true, _, _, _) => Some(ResizeDirection::North),
+        (_, true, _, _) => Some(ResizeDirection::South),
+        (_, _, true, _) => Some(ResizeDirection::West),
+        (_, _, _, true) => Some(ResizeDirection::East),
+        _ => None,
+    }
+}
+
+/// Cursor icon for a resize direction.
+pub fn cursor_for(direction: ResizeDirection) -> egui::CursorIcon {
+    use egui::CursorIcon;
+    match direction {
+        ResizeDirection::North => CursorIcon::ResizeNorth,
+        ResizeDirection::South => CursorIcon::ResizeSouth,
+        ResizeDirection::East => CursorIcon::ResizeEast,
+        ResizeDirection::West => CursorIcon::ResizeWest,
+        ResizeDirection::NorthEast => CursorIcon::ResizeNorthEast,
+        ResizeDirection::NorthWest => CursorIcon::ResizeNorthWest,
+        ResizeDirection::SouthEast => CursorIcon::ResizeSouthEast,
+        ResizeDirection::SouthWest => CursorIcon::ResizeSouthWest,
+    }
+}
+
+/// Resize grips around the borderless window: show the matching resize cursor
+/// and start a native resize on press. Raw pointer handling is used instead of
+/// widget interaction so the video surface or a panel under the edge can never
+/// swallow the press.
 pub fn resize_handles(ui: &mut egui::Ui) {
-    let rect = ui.max_rect();
-    let t = 6.0;
-    let zones: [(Rect, ResizeDirection); 8] = [
-        (Rect::from_min_size(rect.min, Vec2::new(rect.width(), t)), ResizeDirection::North),
-        (Rect::from_min_size(rect.min + Vec2::new(0.0, rect.height() - t), Vec2::new(rect.width(), t)), ResizeDirection::South),
-        (Rect::from_min_size(rect.min, Vec2::new(t, rect.height())), ResizeDirection::West),
-        (Rect::from_min_size(rect.min + Vec2::new(rect.width() - t, 0.0), Vec2::new(t, rect.height())), ResizeDirection::East),
-        (Rect::from_min_size(rect.min, Vec2::new(18.0, 18.0)), ResizeDirection::NorthWest),
-        (Rect::from_min_size(rect.min + Vec2::new(rect.width() - 18.0, 0.0), Vec2::new(18.0, 18.0)), ResizeDirection::NorthEast),
-        (Rect::from_min_size(rect.min + Vec2::new(0.0, rect.height() - 18.0), Vec2::new(18.0, 18.0)), ResizeDirection::SouthWest),
-        (Rect::from_min_size(rect.max - Vec2::new(18.0, 18.0), Vec2::new(18.0, 18.0)), ResizeDirection::SouthEast),
-    ];
-    for (index, (zone, direction)) in zones.into_iter().enumerate() {
-        let response = ui.interact(zone, ui.id().with(("resize", index)), Sense::drag());
-        if response.drag_started() {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
-        }
+    let ctx = ui.ctx().clone();
+    let rect = ctx.content_rect();
+    let Some(pointer) = ctx.input(|input| input.pointer.hover_pos()) else {
+        return;
+    };
+    let Some(direction) = resize_direction_at(rect, pointer) else {
+        return;
+    };
+    ctx.set_cursor_icon(cursor_for(direction));
+    if ctx.input(|input| input.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window() -> Rect {
+        Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))
+    }
+
+    #[test]
+    fn corners_and_edges_map_to_resize_directions() {
+        let rect = window();
+        assert_eq!(
+            resize_direction_at(rect, egui::pos2(1.0, 1.0)),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            resize_direction_at(rect, egui::pos2(799.0, 599.0)),
+            Some(ResizeDirection::SouthEast)
+        );
+        assert_eq!(
+            resize_direction_at(rect, egui::pos2(799.0, 300.0)),
+            Some(ResizeDirection::East)
+        );
+        assert_eq!(
+            resize_direction_at(rect, egui::pos2(1.0, 300.0)),
+            Some(ResizeDirection::West)
+        );
+        assert_eq!(
+            resize_direction_at(rect, egui::pos2(400.0, 599.0)),
+            Some(ResizeDirection::South)
+        );
+        assert_eq!(
+            resize_direction_at(rect, egui::pos2(400.0, 1.0)),
+            Some(ResizeDirection::North)
+        );
+        // Inside the window: no resize.
+        assert_eq!(resize_direction_at(rect, egui::pos2(400.0, 300.0)), None);
+        // Outside the window: no resize.
+        assert_eq!(resize_direction_at(rect, egui::pos2(900.0, 300.0)), None);
+    }
+
+    #[test]
+    fn cursor_matches_direction() {
+        assert_eq!(
+            cursor_for(ResizeDirection::SouthEast),
+            egui::CursorIcon::ResizeSouthEast
+        );
+        assert_eq!(
+            cursor_for(ResizeDirection::West),
+            egui::CursorIcon::ResizeWest
+        );
     }
 }
