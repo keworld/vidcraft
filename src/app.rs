@@ -117,6 +117,9 @@ impl eframe::App for VidCraftApp {
             }
         }
 
+        // Self-drawn window chrome (borderless window, custom title bar).
+        crate::ui::title_bar::title_bar(ui, "VidCraft");
+
         if self.checkables.menu_bar {
             egui::Panel::top("menu").show(ui, |ui| {
                 crate::ui::chrome::menu_bar(&mut self.checkables, ui);
@@ -127,6 +130,26 @@ impl eframe::App for VidCraftApp {
                 crate::ui::toolbar::toolbars_ui(&mut self.checkables, ui);
             });
         }
+        // Control panel sits on the bottom edge of the window. Inside it
+        // the seek bar is drawn above the transport buttons.
+        egui::Panel::bottom("control-panel").show(ui, |ui| {
+            crate::ui::control_panel::control_panel_ui(ui, 0.85, false, |ui| {
+                let _seek_step = self.settings.get_f64("playback/seekStep");
+                if let Some(target) = crate::ui::seek_bar::seek_bar_ui(
+                    ui,
+                    self.player.position(),
+                    self.player.duration(),
+                    self.ab_loop,
+                ) {
+                    let throttle = std::time::Duration::from_millis(250);
+                    if crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle) {
+                        self.last_seek_emit = Some(now);
+                        let _ = self.player.seek_absolute(target, false);
+                    }
+                }
+                crate::ui::transport_panel::transport_panel(&mut self.checkables, ui);
+            });
+        });
         if self.checkables.status_bar {
             egui::Panel::bottom("status").show(ui, |ui| {
                 crate::ui::status_bar::status_bar(&self.notifications, ui);
@@ -190,43 +213,30 @@ impl eframe::App for VidCraftApp {
                 self.apply_gesture(gesture, ui);
             }
 
-            crate::ui::transport_panel::transport_panel(&mut self.checkables, ui);
-            let _seek_step = self.settings.get_f64("playback/seekStep");
-            if let Some(target) = crate::ui::seek_bar::seek_bar_ui(
-                ui,
-                self.player.position(),
-                self.player.duration(),
-                self.ab_loop,
-            ) {
-                let throttle = std::time::Duration::from_millis(250);
-                if crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle) {
-                    self.last_seek_emit = Some(now);
-                    let _ = self.player.seek_absolute(target, false);
-                }
-            }
-            if self.checkables.status_bar {
-                crate::ui::control_panel::control_panel_ui(
-                    ui.ctx(),
-                    crate::ui::control_panel::Placement::BottomLeft,
-                    0.85,
-                    false,
-                    |_ui| {},
-                );
-            }
             if let Some(path) = &self.path {
                 ui.label(format!("Pending open: {path}"));
             }
         });
+
+        crate::ui::title_bar::resize_handles(ui);
     }
 }
 
 /// Run the egui app with the given settings, optional startup file path,
 /// fullscreen flag and initialized player backend.
 pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool, player: Player) {
-    let mut native_options = eframe::NativeOptions::default();
+    // The whole window frame is drawn by egui (PhotoCraft-style), so the
+    // native decorations are disabled and custom resize handles are used.
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_decorations(false)
+        .with_inner_size([900.0, 600.0]);
     if fullscreen_at_startup {
-        native_options.viewport = native_options.viewport.with_fullscreen(true);
+        viewport = viewport.with_fullscreen(true);
     }
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
     let result = eframe::run_native(
         "vidcraft",
         native_options,

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Pos2, Rect, Vec2};
+use egui::{Pos2, Rect, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
@@ -45,39 +45,19 @@ pub fn should_autohide(last_interaction: Instant, now: Instant, timeout: Duratio
     !timeout.is_zero() && now.duration_since(last_interaction) >= timeout
 }
 
-/// Draw the control panel as an egui Window using the placement policy.
+/// Draw the control panel contents inside a bottom panel. The seek bar is
+/// composed first (above), then transport controls.
 pub fn control_panel_ui(
-    ctx: &egui::Context,
-    placement: Placement,
+    ui: &mut egui::Ui,
     opacity: f32,
     advanced_visible: bool,
-    ui_fn: impl FnOnce(&mut egui::Ui),
+    contents: impl FnOnce(&mut egui::Ui),
 ) {
-    // Anchor to the requested corner of the viewport and constrain the
-    // window to the viewport so it can never be clipped by the window edge.
-    // Also clear any stale default position from earlier frames.
-    let (align, offset) = match placement {
-        Placement::BottomLeft => (egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -12.0)),
-        Placement::BottomRight => (egui::Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -12.0)),
-        Placement::TopLeft => (egui::Align2::LEFT_TOP, Vec2::new(12.0, 12.0)),
-        Placement::TopRight => (egui::Align2::RIGHT_TOP, Vec2::new(-12.0, 12.0)),
-        Placement::Center => (egui::Align2::CENTER_TOP, Vec2::ZERO),
-    };
-    egui::Window::new("control-panel")
-        .title_bar(false)
-        .resizable(false)
-        .collapsible(false)
-        .frame(egui::Frame::NONE)
-        .anchor(align, offset)
-        .constrain_to(ctx.content_rect())
-        .show(ctx, |ui| {
-            ui.set_opacity(clamp_opacity(opacity));
-            if advanced_visible {
-                ui.label("Advanced controls");
-            }
-            ui_fn(ui);
-            let _ = Color32::WHITE;
-        });
+    ui.set_opacity(clamp_opacity(opacity));
+    if advanced_visible {
+        ui.label("Advanced controls");
+    }
+    contents(ui);
 }
 
 #[cfg(test)]
