@@ -917,7 +917,6 @@ impl eframe::App for VidCraftApp {
             crate::ui::title_bar::title_bar(
                 ui,
                 frame,
-                "VidCraft",
                 &mut self.checkables,
                 &mut self.title_bar_state,
                 &mut self.settings,
@@ -1032,6 +1031,7 @@ impl eframe::App for VidCraftApp {
                             PlaylistRequest::Load => {
                                 self.open_dialog(DialogPurpose::LoadPlaylist, ui.ctx());
                             }
+                            PlaylistRequest::Hide => self.checkables.playlist = false,
                             PlaylistRequest::Persist => {
                                 self.checkables.repeat = self.playlist_order.repeat_mode();
                                 self.checkables.shuffle = self.playlist_order.shuffle();

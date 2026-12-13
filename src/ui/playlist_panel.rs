@@ -23,6 +23,8 @@ pub enum PlaylistRequest {
     Save,
     /// Open the load-playlist dialog.
     Load,
+    /// Hide the playlist dock (the header's close button).
+    Hide,
     /// Repeat/shuffle changed: persist and sync the action state.
     Persist,
 }
@@ -68,6 +70,14 @@ pub fn next_repeat(mode: RepeatMode) -> RepeatMode {
     }
 }
 
+/// Icon of the repeat button: the "1" variant in Repeat One.
+pub fn repeat_icon(mode: RepeatMode) -> &'static str {
+    match mode {
+        RepeatMode::Off | RepeatMode::All => "repeat",
+        RepeatMode::One => "repeat-1",
+    }
+}
+
 fn matches_filter(playlist: &Playlist, index: usize, filter: &str) -> bool {
     if filter.is_empty() {
         return true;
@@ -109,10 +119,13 @@ pub fn playlist_panel(
         return requests;
     }
 
-    // Header with the collapse button in the top-right corner.
+    // Header: close on the far right, collapse next to it.
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Playlist").strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if crate::ui::icons::icon_button(ui, "x", 20.0, "Hide playlist", false).clicked() {
+                requests.push(PlaylistRequest::Hide);
+            }
             if crate::ui::icons::icon_button(ui, "chevron-right", 20.0, "Collapse playlist", false)
                 .clicked()
             {
@@ -122,16 +135,21 @@ pub fn playlist_panel(
     });
 
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(repeat_label(order.repeat_mode()))
-            .on_hover_text("Cycle repeat mode")
-            .clicked()
+        if crate::ui::icons::icon_button(
+            ui,
+            repeat_icon(order.repeat_mode()),
+            20.0,
+            repeat_label(order.repeat_mode()),
+            order.repeat_mode() != RepeatMode::Off,
+        )
+        .clicked()
         {
             order.set_repeat_mode(next_repeat(order.repeat_mode()));
             requests.push(PlaylistRequest::Persist);
         }
 
-        ui.menu_button("Sort", |ui| {
+        let sort = crate::ui::icons::icon_button(ui, "arrow-up-down", 20.0, "Sort playlist", false);
+        egui::Popup::menu(&sort).show(|ui| {
             for (mode, label) in [
                 (SortMode::Name, "Name"),
                 (SortMode::Size, "Size"),
@@ -162,16 +180,17 @@ pub fn playlist_panel(
             }
         });
 
-        if ui.button("Clear").clicked() {
+        if crate::ui::icons::icon_button(ui, "trash", 20.0, "Clear playlist", false).clicked() {
             playlist.clear();
         }
-        if ui.button("Add").clicked() {
+        if crate::ui::icons::icon_button(ui, "plus", 20.0, "Add files", false).clicked() {
             requests.push(PlaylistRequest::AddFiles);
         }
-        if ui.button("Save").clicked() {
+        if crate::ui::icons::icon_button(ui, "save", 20.0, "Save playlist", false).clicked() {
             requests.push(PlaylistRequest::Save);
         }
-        if ui.button("Load").clicked() {
+        if crate::ui::icons::icon_button(ui, "folder-open", 20.0, "Load playlist", false).clicked()
+        {
             requests.push(PlaylistRequest::Load);
         }
     });
@@ -327,6 +346,13 @@ mod tests {
         assert_eq!(next_repeat(RepeatMode::All), RepeatMode::One);
         assert_eq!(next_repeat(RepeatMode::One), RepeatMode::Off);
         assert_eq!(repeat_label(RepeatMode::All), "Repeat: Playlist");
+    }
+
+    #[test]
+    fn repeat_icon_uses_the_one_variant_only_for_repeat_one() {
+        assert_eq!(repeat_icon(RepeatMode::Off), "repeat");
+        assert_eq!(repeat_icon(RepeatMode::All), "repeat");
+        assert_eq!(repeat_icon(RepeatMode::One), "repeat-1");
     }
 
     #[test]

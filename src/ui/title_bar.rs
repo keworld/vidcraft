@@ -2,10 +2,9 @@
 //! custom title bar (drag, minimize, maximize/restore, close) and resize
 //! handles. All actions go through egui ViewportCommands.
 //!
-//! Composition follows PhotoCraft's title bar: brand mark, then the menus,
-//! then the document title. Caption buttons sit flush in the top-right
-//! corner; the free space between drags the window and a double-click
-//! maximizes it.
+//! Composition follows PhotoCraft's title bar: brand mark, then the menus.
+//! Caption buttons sit flush in the top-right corner; the free space between
+//! drags the window and a double-click maximizes it.
 
 use egui::viewport::{ResizeDirection, ViewportCommand};
 use std::time::{Duration, Instant};
@@ -66,7 +65,6 @@ pub struct TitleBarStyle<'a> {
 pub fn title_bar(
     ui: &mut egui::Ui,
     frame: &mut eframe::Frame,
-    title: &str,
     state: &mut CheckableState,
     bar_state: &mut TitleBarState,
     settings: &mut Settings,
@@ -120,20 +118,6 @@ pub fn title_bar(
             )
             .inner;
         interactive.extend(menus.iter().copied());
-
-        // Document title after the menus, as in PhotoCraft's title bar.
-        let title_x = menus
-            .last()
-            .map_or(row_rect.min.x + 32.0, |rect| rect.max.x + 10.0);
-        if title_x < row_rect.max.x - caption_width - 40.0 {
-            ui.painter().text(
-                egui::pos2(title_x, row_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                title,
-                crate::fonts::medium(13.0),
-                tokens.text,
-            );
-        }
 
         // Caption buttons, flush in the top-right corner.
         let caption_rect = Rect::from_min_max(
