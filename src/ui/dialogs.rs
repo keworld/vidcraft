@@ -205,6 +205,25 @@ fn show_about(ctx: &egui::Context, state: &mut DialogsState) {
     }
 }
 
+/// One `#RRGGBB` row: text field plus an sRGB colour picker.
+fn hex_color_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(90.0)
+                .hint_text(hint),
+        );
+        let mut rgb = crate::subtitle::parse_hex_rgb(value)
+            .map(|(r, g, b)| [r, g, b])
+            .unwrap_or([0, 0, 0]);
+        if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
+            *value = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        }
+    });
+    ui.end_row();
+}
+
 fn show_preferences(
     ctx: &egui::Context,
     state: &mut DialogsState,
@@ -223,8 +242,15 @@ fn show_preferences(
     egui::Window::new("Preferences")
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .default_width(480.0)
         .show(ctx, |ui| {
+            // The settings can be taller than the window on small screens:
+            // scroll them, keeping OK/Cancel fixed below.
+            let max_height = (ctx.content_rect().height() - 140.0).max(200.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
             ui.heading("Playback");
             egui::Grid::new("preferences-playback")
                 .num_columns(2)
@@ -272,13 +298,7 @@ fn show_preferences(
                             .suffix(" %"),
                     );
                     ui.end_row();
-                    ui.label("Text color:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.subtitle.text_color)
-                            .desired_width(90.0)
-                            .hint_text("#FFFFFF"),
-                    );
-                    ui.end_row();
+                    hex_color_row(ui, "Text color:", &mut draft.subtitle.text_color, "#FFFFFF");
                     ui.label("Outline:");
                     ui.add(
                         egui::DragValue::new(&mut draft.subtitle.outline_px)
@@ -286,13 +306,7 @@ fn show_preferences(
                             .suffix(" px"),
                     );
                     ui.end_row();
-                    ui.label("Outline color:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.subtitle.outline_color)
-                            .desired_width(90.0)
-                            .hint_text("#000000"),
-                    );
-                    ui.end_row();
+                    hex_color_row(ui, "Outline color:", &mut draft.subtitle.outline_color, "#000000");
                     ui.label("Background opacity:");
                     ui.add(
                         egui::DragValue::new(&mut draft.subtitle.background_opacity)
@@ -334,6 +348,7 @@ fn show_preferences(
             if let Some(error) = &state.preferences_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
+                });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("OK").clicked() {
