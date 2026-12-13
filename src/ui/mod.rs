@@ -2,4 +2,8 @@
 
 pub mod chrome;
 pub mod status_bar;
+pub mod transport_panel;
+pub mod control_panel;
+pub mod video_surface;
+pub mod seek_bar;
 pub mod toolbar;

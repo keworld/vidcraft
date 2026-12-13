@@ -66,54 +66,55 @@ pub struct mpv_event_property {
 
 #[link(name = "mpv")]
 extern "C" {
-    fn mpv_create() -> *mut c_void;
-    fn mpv_destroy(mpv_handle: *mut c_void);
-    fn mpv_initialize(mpv_handle: *mut c_void) -> c_int;
-    fn mpv_terminate_destroy(mpv_handle: *mut c_void);
-    fn mpv_set_option_string(
+    pub fn mpv_create() -> *mut c_void;
+    pub fn mpv_destroy(mpv_handle: *mut c_void);
+    pub fn mpv_initialize(mpv_handle: *mut c_void) -> c_int;
+    pub fn mpv_terminate_destroy(mpv_handle: *mut c_void);
+    pub fn mpv_set_option_string(
         mpv_handle: *mut c_void,
         name: *const c_char,
         value: *const c_char,
     ) -> c_int;
-    fn mpv_command(mpv_handle: *mut c_void, args: *const *const c_char) -> c_int;
-    fn mpv_set_property(
+    pub fn mpv_command(mpv_handle: *mut c_void, args: *const *const c_char) -> c_int;
+    pub fn mpv_set_property(
         mpv_handle: *mut c_void,
         name: *const c_char,
         format: mpv_format,
         data: *mut c_void,
     ) -> c_int;
-    fn mpv_set_property_string(
+    pub fn mpv_set_property_string(
         mpv_handle: *mut c_void,
         name: *const c_char,
         data: *const c_char,
     ) -> c_int;
-    fn mpv_get_property(
+    pub fn mpv_get_property(
         mpv_handle: *mut c_void,
         name: *const c_char,
         format: mpv_format,
         data: *mut c_void,
     ) -> c_int;
-    fn mpv_get_property_string(mpv_handle: *mut c_void, name: *const c_char) -> *mut c_char;
-    fn mpv_observe_property(
+    pub fn mpv_get_property_string(mpv_handle: *mut c_void, name: *const c_char) -> *mut c_char;
+    pub fn mpv_observe_property(
         mpv_handle: *mut c_void,
         reply_userdata: u64,
         name: *const c_char,
         format: mpv_format,
     ) -> c_int;
-    fn mpv_request_event(mpv_handle: *mut c_void, event: mpv_event_id, enable: c_int) -> c_int;
-    fn mpv_wait_event(mpv_handle: *mut c_void, timeout: c_double) -> *mut mpv_event;
-    fn mpv_set_wakeup_callback(
+    pub fn mpv_request_event(mpv_handle: *mut c_void, event: mpv_event_id, enable: c_int) -> c_int;
+    pub fn mpv_wait_event(mpv_handle: *mut c_void, timeout: c_double) -> *mut mpv_event;
+    pub fn mpv_set_wakeup_callback(
         mpv_handle: *mut c_void,
         callback: Option<extern "C" fn(*mut c_void)>,
         data: *mut c_void,
     );
-    fn mpv_free(data: *mut c_void);
-    fn mpv_error_string(error: c_int) -> *const c_char;
+    pub fn mpv_free(data: *mut c_void);
+    pub fn mpv_error_string(error: c_int) -> *const c_char;
 
     // Render API (render.h); used by player/renderer.rs in Phase 3.
-    fn mpv_render_context_create(res: *mut *mut c_void, mpv: *mut c_void, params: *mut c_void) -> c_int;
-    fn mpv_render_context_render(ctx: *mut c_void, params: *mut c_void) -> c_int;
-    fn mpv_render_context_set_update_callback(ctx: *mut c_void, callback: Option<extern "C" fn(*mut c_void)>, data: *mut c_void);
+    pub fn mpv_render_context_create(res: *mut *mut c_void, mpv: *mut c_void, params: *mut c_void) -> c_int;
+    pub fn mpv_render_context_render(ctx: *mut c_void, params: *mut c_void) -> c_int;
+    pub fn mpv_render_context_free(ctx: *mut c_void);
+    pub fn mpv_render_context_set_update_callback(ctx: *mut c_void, callback: Option<extern "C" fn(*mut c_void)>, data: *mut c_void);
 }
 
 fn cstr(s: &str) -> CString {
@@ -292,4 +293,29 @@ pub fn set_property_int64(handle: *mut c_void, name: &str, value: i64) -> c_int 
             std::ptr::addr_of_mut!(data) as *mut c_void,
         )
     }
+}
+
+// ----- render API structs/constants (render.h / render_gl.h) ---------------
+
+#[allow(non_camel_case_types)]
+pub type mpv_render_param_type = c_int;
+
+pub const MPV_RENDER_PARAM_API_TYPE: mpv_render_param_type = 1;
+pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: mpv_render_param_type = 2;
+pub const MPV_RENDER_PARAM_OPENGL_FBO: mpv_render_param_type = 3;
+pub const MPV_RENDER_PARAM_FLIP_Y: mpv_render_param_type = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct mpv_render_param {
+    pub param_type: mpv_render_param_type,
+    pub data: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct mpv_opengl_fbo {
+    pub fbo: c_int,
+    pub w: c_int,
+    pub h: c_int,
 }

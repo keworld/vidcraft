@@ -1,34 +1,106 @@
 //! Composition root: `VidCraftApp` (plain struct) and the thin eframe run
-//! loop. Menus, toolbars and status bar are built from ActionMetadata.
+//! loop. Menus, toolbars, status bar, video underlay, transport and seek
+//! bar are built from ActionMetadata / pure policy modules.
 
+use std::ffi::{c_void, CStr};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::actions::CheckableState;
 use crate::notify::NotificationCenter;
+use crate::player::renderer::Renderer;
+use crate::player::Player;
 use crate::settings::Settings;
+use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
 
-/// Plain composition-root struct.
+type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
+
+/// Plain composition-root struct. `renderer` is declared before `player` so
+/// the render context is freed before the mpv handle (render.h requirement).
 pub struct VidCraftApp {
+    renderer: Option<Renderer>,
+    player: Player,
     settings: Settings,
     path: Option<String>,
     checkables: CheckableState,
     notifications: NotificationCenter,
+    gl: Option<Arc<glow::Context>>,
+    proc_address: Option<ProcAddress>,
+    gesture: ClickGestureRecognizer,
+    last_seek_emit: Option<Instant>,
+    ab_loop: Option<(f64, f64)>,
+    zoom: f64,
 }
 
 impl VidCraftApp {
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(settings: Settings, player: Player) -> Self {
         Self {
+            renderer: None,
+            player,
             settings,
             path: None,
             checkables: CheckableState::new(),
             notifications: NotificationCenter::new(),
+            gl: None,
+            proc_address: None,
+            gesture: ClickGestureRecognizer::new(),
+            last_seek_emit: None,
+            ab_loop: None,
+            zoom: 1.0,
         }
     }
 
-    /// Record the optional startup file path (opened by later phases).
     pub fn with_path(mut self, path: Option<String>) -> Self {
         self.path = path;
         self
+    }
+
+    /// Attach the GL context and proc-address loader supplied by eframe,
+    /// then create the mpv render context.
+    pub fn attach_gl(&mut self, gl: Option<Arc<glow::Context>>, loader: Option<ProcAddress>) {
+        self.gl = gl;
+        self.proc_address = loader.clone();
+        if self.renderer.is_none() {
+            let handle = self.player.raw_handle();
+            if !handle.is_null() {
+                if let Some(loader) = loader {
+                    match Renderer::new(handle, loader) {
+                        Ok(renderer) => self.renderer = Some(renderer),
+                        Err(status) => {
+                            self.notifications.push(status.message(), crate::notify::Severity::Error, Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_gesture(&mut self, gesture: Gesture, ui: &mut egui::Ui) {
+        match gesture {
+            Gesture::TogglePlayPause => {
+                let _ = self.player.toggle_play_pause();
+            }
+            Gesture::ToggleFullscreen => {
+                let current = self.checkables.get("video.fullscreen").unwrap_or(false);
+                let next = !current;
+                self.checkables.set("video.fullscreen", next);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
+            }
+            Gesture::ZoomStep(step) => {
+                // mpv video-zoom is relative: 1.0 = fit; step is +/-1.
+                let current = self.zoom;
+                let next = (current + step as f64).max(0.0);
+                self.zoom = next;
+                let _ = self.player.set_video_zoom(next + 1.0);
+                self.gesture.set_zoomed(next > 0.0);
+            }
+            Gesture::Pan(dx, dy) => {
+                let _ = self.player.set_video_pan((dx / 100.0) as f64, (-dy / 100.0) as f64);
+            }
+            Gesture::ContextMenu => {
+                // Context menu actions are wired in Phase 6 (dialogs).
+            }
+        }
     }
 }
 
@@ -38,6 +110,12 @@ impl eframe::App for VidCraftApp {
         self.notifications.expire(now);
         self.notifications
             .set_hidden(self.checkables.minimal_mode || self.checkables.fullscreen);
+
+        if let Some(renderer) = &self.renderer {
+            if renderer.take_update() {
+                ui.ctx().request_repaint();
+            }
+        }
 
         if self.checkables.menu_bar {
             egui::Panel::top("menu").show(ui, |ui| {
@@ -56,29 +134,107 @@ impl eframe::App for VidCraftApp {
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("VidCraft");
+            crate::ui::video_surface::paint_video(
+                ui,
+                self.renderer.as_ref().map(|r| r.handle()),
+                self.proc_address.clone(),
+            );
+
+            // Feed pointer events from egui into the gesture recognizer.
+            let events: Vec<egui::Event> = ui.input(|input| input.events.clone());
+            let ctrl = ui.input(|input| input.modifiers.ctrl);
+            let mut gestures = Vec::new();
+            for event in events {
+                match event {
+                    egui::Event::PointerButton { pos, button, pressed, .. } => {
+                        let kind = if button == egui::PointerButton::Primary {
+                            MouseButton::Left
+                        } else {
+                            MouseButton::Right
+                        };
+                        if pressed {
+                            if let Some(g) = self.gesture.press(kind, pos) {
+                                gestures.push(g);
+                            }
+                        } else if let Some(g) = self.gesture.release(pos, now) {
+                            gestures.push(g);
+                        }
+                    }
+                    egui::Event::PointerMoved(pos) => {
+                        if let Some(g) = self.gesture.pointer_move(pos) {
+                            gestures.push(g);
+                        }
+                    }
+                    egui::Event::MouseWheel { delta, .. } => {
+                        if let Some(g) = self.gesture.wheel(delta.y, ctrl) {
+                            gestures.push(g);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let response = ui.interact(
+                ui.max_rect(),
+                ui.id().with("video-gestures"),
+                egui::Sense::click_and_drag(),
+            );
+            if response.double_clicked() {
+                if let Some(g) = self.gesture.double_click() {
+                    gestures.push(g);
+                }
+            }
+            if let Some(g) = self.gesture.finish_single_click(now) {
+                gestures.push(g);
+            }
+            for gesture in gestures {
+                self.apply_gesture(gesture, ui);
+            }
+
+            crate::ui::transport_panel::transport_panel(&mut self.checkables, ui);
+            let _seek_step = self.settings.get_f64("playback/seekStep");
+            if let Some(target) = crate::ui::seek_bar::seek_bar_ui(
+                ui,
+                self.player.position(),
+                self.player.duration(),
+                self.ab_loop,
+            ) {
+                let throttle = std::time::Duration::from_millis(250);
+                if crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle) {
+                    self.last_seek_emit = Some(now);
+                    let _ = self.player.seek_absolute(target, false);
+                }
+            }
+            if self.checkables.status_bar {
+                crate::ui::control_panel::control_panel_ui(
+                    ui.ctx(),
+                    crate::ui::control_panel::Placement::BottomLeft,
+                    0.85,
+                    false,
+                    |_ui| {},
+                );
+            }
             if let Some(path) = &self.path {
                 ui.label(format!("Pending open: {path}"));
-            }
-            if let Some(volume) = self.settings.get_int("volume") {
-                ui.label(format!("volume: {volume}"));
             }
         });
     }
 }
 
-/// Run the egui app with the given settings, optional startup file path
-/// and fullscreen flag.
-pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool) {
+/// Run the egui app with the given settings, optional startup file path,
+/// fullscreen flag and initialized player backend.
+pub fn run(settings: Settings, path: Option<String>, fullscreen_at_startup: bool, player: Player) {
     let mut native_options = eframe::NativeOptions::default();
     if fullscreen_at_startup {
         native_options.viewport = native_options.viewport.with_fullscreen(true);
     }
-    let app = VidCraftApp::new(settings).with_path(path);
     let result = eframe::run_native(
         "vidcraft",
         native_options,
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(move |cc| {
+            let mut app = VidCraftApp::new(settings, player).with_path(path);
+            app.attach_gl(cc.gl.clone(), cc.get_proc_address.clone());
+            Ok(Box::new(app))
+        }),
     );
     if let Err(error) = result {
         eprintln!("vidcraft: failed to start window: {error}");

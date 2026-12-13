@@ -78,7 +78,8 @@ fn main() {
     let _debug_icons = env_flag_is_set("PV_DEBUG_ICONS");
 
     // Fatal libmpv init check: stderr message + non-zero exit.
-    if let Err(status) = player::Player::new().initialize(false) {
+    let mut backend = player::Player::new();
+    if let Err(status) = backend.initialize(false) {
         eprintln!("vidcraft: unable to initialize libmpv: {}", status.message());
         std::process::exit(1);
     }
@@ -91,7 +92,7 @@ fn main() {
     for conflict in shortcuts::conflicts(&shortcuts::bindings_with_overrides(&settings)) {
         eprintln!("vidcraft: shortcut conflict: {conflict}");
     }
-    app::run(settings, cli.path, fullscreen_at_startup);
+    app::run(settings, cli.path, fullscreen_at_startup, backend);
 }
 
 #[cfg(test)]

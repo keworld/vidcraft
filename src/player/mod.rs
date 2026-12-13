@@ -8,6 +8,7 @@
 pub mod backend_options;
 pub mod event_loop;
 pub mod mpv;
+pub mod renderer;
 pub mod types;
 
 use std::collections::HashMap;

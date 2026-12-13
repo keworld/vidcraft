@@ -7,3 +7,5 @@ description = "VidCraft: Qt6 + libmpv desktop video player, ported to Rust (egui
 [dependencies]
 eframe = { version = "0.36", features = ["glow"] }
 egui = "0.36"
+egui_glow = "0.36"
+glow = "0.17"
