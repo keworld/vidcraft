@@ -20,6 +20,7 @@ use crate::player::Player;
 use crate::settings::Settings;
 use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
 use crate::ui::context_menu::{self, ContextMenuState};
+use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
 use crate::ui::dialogs::{self, DialogsState};
 use crate::ui::playlist_panel::{self, PlaylistPanelState, PlaylistRequest};
 use crate::ui::title_bar::TitleBarState;
@@ -36,6 +37,18 @@ enum DialogPurpose {
     AddFiles,
     SavePlaylist,
     LoadPlaylist,
+}
+
+/// Pointer/event data captured from the video surface. It is processed after
+/// every panel is drawn so the control-panel rect is exact when filtering
+/// events (a click on the panel must never reach the video gestures).
+struct VideoInput {
+    rect: egui::Rect,
+    events: Vec<egui::Event>,
+    ctrl: bool,
+    pointer: Option<egui::Pos2>,
+    layer: egui::LayerId,
+    response: egui::Response,
 }
 
 /// Plain composition-root struct. `renderer` is declared before `player` so
@@ -74,6 +87,7 @@ pub struct VidCraftApp {
     window_maximized: bool,
     pause_at_startup: bool,
     context_menu: Option<ContextMenuState>,
+    control_panel_state: ControlPanelState,
 }
 
 /// Zoom factor per step (source `DisplayController::kZoomStep`).
@@ -171,6 +185,7 @@ impl VidCraftApp {
             window_maximized: false,
             pause_at_startup: false,
             context_menu: None,
+            control_panel_state: ControlPanelState::default(),
         }
     }
 
@@ -753,6 +768,49 @@ impl VidCraftApp {
         }
     }
 
+    // ----- control panel ------------------------------------------------------
+
+    /// Contents shared by the stacked panel and the overlay area: the seek bar
+    /// above the transport row, then volume/mute handling.
+    fn control_panel_contents(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let seek_step = self.settings.get_f64("playback/seekStep").unwrap_or(10.0);
+        if let Some(request) = crate::ui::seek_bar::seek_bar_ui(
+            ui,
+            self.player.position(),
+            self.player.duration(),
+            self.ab_loop,
+            seek_step,
+        ) {
+            let throttle = std::time::Duration::from_millis(250);
+            if request.immediate
+                || crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle)
+            {
+                self.last_seek_emit = Some(now);
+                let _ = self.player.seek_absolute(request.target, false);
+            }
+        }
+        let playing = self.player.state() == PlaybackState::Playing;
+        let changes = crate::ui::transport_panel::transport_panel(
+            &mut self.checkables,
+            ui,
+            playing,
+            self.player.volume(),
+        );
+        if let Some(volume) = changes.volume {
+            let _ = self.player.set_volume(volume);
+        }
+        if changes.volume_committed {
+            self.settings.set("volume", self.player.volume());
+            let _ = self.settings.save();
+        }
+        if let Some(mute) = changes.mute {
+            let _ = self.player.set_mute(mute);
+            self.applied_mute = mute;
+            self.settings.set("mute", mute);
+            let _ = self.settings.save();
+        }
+    }
+
     // ----- gestures -----------------------------------------------------------
 
     fn apply_gesture(&mut self, gesture: Gesture, ui: &mut egui::Ui) {
@@ -850,63 +908,61 @@ impl eframe::App for VidCraftApp {
             });
         }
 
-        // Control panel sits above the status bar at the bottom edge.
-        // Inside it the seek bar is drawn above the transport buttons.
-        let control_panel = if self.checkables.minimal_mode {
-            None
-        } else {
-            Some(egui::Panel::bottom("control-panel").show(ui, |ui| {
-            let overlay_opacity = self
-                .settings
-                .get_f64("controls/overlayOpacity")
-                .unwrap_or(0.85) as f32;
+        // Control panel placement: stacked reserves space in the layout;
+        // overlay floats above the video and is drawn after the central panel.
+        let minimal = self.checkables.minimal_mode;
+        let mode = control_panel::resolve_mode(
+            self.ui_state.text(ui_state::CONTROL_PANEL_PLACEMENT),
+            self.checkables.fullscreen,
+        );
+        // Fullscreen transiently forces autohide; the stored preference is
+        // never written and applies again on exit.
+        let autohide = control_panel::effective_autohide(
+            self.settings.get_bool("controls/autohide").unwrap_or(true),
+            self.checkables.fullscreen,
+        );
+        let hide_timeout = Duration::from_millis(
+            self.settings
+                .get_int("controls/hideTimeoutMs")
+                .unwrap_or(5000)
+                .max(0) as u64,
+        );
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
+        let interaction_blocked = pointer_down
+            || self.context_menu.is_some()
+            || self.dialog_purpose.is_some()
+            || self.dialogs.any_open();
+        let panel_rect = self.control_panel_state.last_panel_rect();
+        let decision = self.control_panel_state.update(control_panel::AutohideInput {
+            now,
+            pointer,
+            panel_rect,
+            autohide: autohide && !minimal,
+            timeout: hide_timeout,
+            playing: self.player.state() == PlaybackState::Playing,
+            interaction_blocked,
+            window_rect: ui.ctx().content_rect(),
+        });
+        if let Some(after) = decision.request_repaint_after {
+            ui.ctx().request_repaint_after(after);
+        }
+
+        let mut control_rect = egui::Rect::NOTHING;
+        if !minimal && mode == PlacementMode::Stacked && !decision.hidden {
             let advanced_visible = self
                 .settings
                 .get_bool("controls/advancedVisible")
                 .unwrap_or(false);
-            crate::ui::control_panel::control_panel_ui(ui, overlay_opacity, advanced_visible, |ui| {
-                let seek_step = self.settings.get_f64("playback/seekStep").unwrap_or(10.0);
-                if let Some(request) = crate::ui::seek_bar::seek_bar_ui(
-                    ui,
-                    self.player.position(),
-                    self.player.duration(),
-                    self.ab_loop,
-                    seek_step,
-                ) {
-                    let throttle = std::time::Duration::from_millis(250);
-                    if request.immediate
-                        || crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle)
-                    {
-                        self.last_seek_emit = Some(now);
-                        let _ = self.player.seek_absolute(request.target, false);
-                    }
-                }
-                let playing = self.player.state() == PlaybackState::Playing;
-                let changes = crate::ui::transport_panel::transport_panel(
-                    &mut self.checkables,
-                    ui,
-                    playing,
-                    self.player.volume(),
-                );
-                if let Some(volume) = changes.volume {
-                    let _ = self.player.set_volume(volume);
-                }
-                if changes.volume_committed {
-                    self.settings.set("volume", self.player.volume());
-                    let _ = self.settings.save();
-                }
-                if let Some(mute) = changes.mute {
-                    let _ = self.player.set_mute(mute);
-                    self.applied_mute = mute;
-                    self.settings.set("mute", mute);
-                    let _ = self.settings.save();
-                }
+            let background = control_panel::panel_background(self.tokens.chrome, mode, 1.0);
+            let panel = egui::Panel::bottom("control-panel").show(ui, |ui| {
+                control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
+                    self.control_panel_contents(ui, now);
+                });
             });
-            }))
-        };
-        let control_rect = control_panel
-            .as_ref()
-            .map_or(egui::Rect::NOTHING, |panel| panel.response.rect);
+            control_rect = panel.response.rect;
+            self.control_panel_state.set_panel_rect(control_rect);
+        }
 
         // Playlist dock on the right (View > Playlist, Playlist > Show Playlist).
         if self.ui_state.effective_visible(ui_state::PLAYLIST_VISIBLE) {
@@ -951,34 +1007,83 @@ impl eframe::App for VidCraftApp {
         }
 
         // No frame padding: the video surface sits flush against the edges.
+        let mut video_input = None;
         let central = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.tokens.canvas))
             .show(ui, |ui| {
-            crate::ui::video_surface::paint_video(
-                ui,
-                self.renderer.as_ref().map(|r| r.handle()),
-            );
+                crate::ui::video_surface::paint_video(
+                    ui,
+                    self.renderer.as_ref().map(|r| r.handle()),
+                );
+                // Capture input now; the gesture filter needs the final
+                // control-panel rect, known only after every panel is drawn.
+                let response = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("video-gestures"),
+                    egui::Sense::click_and_drag(),
+                );
+                video_input = Some(VideoInput {
+                    rect: ui.max_rect(),
+                    events: ui.input(|input| input.events.clone()),
+                    ctrl: ui.input(|input| input.modifiers.ctrl),
+                    pointer: ui.input(|input| input.pointer.hover_pos()),
+                    layer: ui.layer_id(),
+                    response,
+                });
+            });
 
-            // Feed pointer events from egui into the gesture recognizer.
-            // Only events over the video surface count (the source recognizer
-            // lives on the video widget, so clicks on menus/buttons must not
-            // toggle playback).
-            let video_rect = ui.max_rect();
-            let events: Vec<egui::Event> = ui.input(|input| input.events.clone());
-            let ctrl = ui.input(|input| input.modifiers.ctrl);
-            let pointer = ui.input(|input| input.pointer.hover_pos());
-            let layer = ui.layer_id();
+        // Overlay control panel: an Area above the video, anchored to the
+        // bottom of the video area (above the status bar when visible). Middle
+        // order keeps it below menus and dialog windows, which are drawn later.
+        if !minimal && mode == PlacementMode::Overlay && !decision.hidden {
+            let video_rect = central.response.rect;
+            let window_rect = ui.ctx().content_rect();
+            let offset = egui::vec2(video_rect.min.x, -(window_rect.max.y - video_rect.max.y));
+            let opacity = self
+                .settings
+                .get_f64("controls/overlayOpacity")
+                .unwrap_or(0.85) as f32;
+            let advanced_visible = self
+                .settings
+                .get_bool("controls/advancedVisible")
+                .unwrap_or(false);
+            let background = control_panel::panel_background(self.tokens.chrome, mode, opacity);
+            let area = egui::Area::new(egui::Id::new("control-panel-overlay"))
+                .order(egui::Order::Middle)
+                .anchor(egui::Align2::LEFT_BOTTOM, offset)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(video_rect.width());
+                    control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
+                        self.control_panel_contents(ui, now);
+                    });
+                });
+            control_rect = area.response.rect;
+            self.control_panel_state.set_panel_rect(control_rect);
+        }
+
+        // Feed pointer events from egui into the gesture recognizer, after all
+        // panels exist: clicks on the control panel must never toggle playback.
+        if let Some(input) = video_input {
+            let VideoInput {
+                rect,
+                events,
+                ctrl,
+                pointer,
+                layer,
+                response,
+            } = input;
             let ctx = ui.ctx().clone();
             let mut gestures = Vec::new();
             for event in events {
-                // Only when the video is on top under the pointer: a click in
-                // a dialog or menu floating over it must not toggle playback.
+                // Only where the video is the topmost layer and no control
+                // panel covers the pointer.
                 let top_layer_at = |pos: egui::Pos2| ctx.layer_id_at(pos) == Some(layer);
                 if !crate::ui::video_surface::event_hits_video(
-                    video_rect,
+                    rect,
                     &event,
                     pointer,
                     &top_layer_at,
+                    control_rect,
                 ) {
                     continue;
                 }
@@ -1010,12 +1115,8 @@ impl eframe::App for VidCraftApp {
                     _ => {}
                 }
             }
-            let response = ui.interact(
-                ui.max_rect(),
-                ui.id().with("video-gestures"),
-                egui::Sense::click_and_drag(),
-            );
-            if response.double_clicked() {
+            let pointer_over_panel = pointer.is_some_and(|pos| control_rect.contains(pos));
+            if !pointer_over_panel && response.double_clicked() {
                 if let Some(g) = self.gesture.double_click() {
                     gestures.push(g);
                 }
@@ -1026,7 +1127,7 @@ impl eframe::App for VidCraftApp {
             for gesture in gestures {
                 self.apply_gesture(gesture, ui);
             }
-        });
+        }
 
         crate::ui::title_bar::resize_handles(ui);
 

@@ -144,15 +144,17 @@ impl Default for ClickGestureRecognizer {
 /// source recognizer lives on the video widget, not the whole window, so
 /// presses and wheel events only count inside the video rect *and* when the
 /// video is the topmost layer there (a dialog or menu over the video owns the
-/// pointer). Releases and moves pass through so a drag that leaves the widget
-/// still tracks.
+/// pointer). `blocked` excludes an overlay panel drawn on top of the video.
+/// Releases and moves pass through so a drag that leaves the widget still
+/// tracks.
 pub fn event_hits_video(
     rect: egui::Rect,
     event: &egui::Event,
     pointer: Option<Pos2>,
     top_layer_at: &dyn Fn(Pos2) -> bool,
+    blocked: egui::Rect,
 ) -> bool {
-    let over_video = |pos: Pos2| rect.contains(pos) && top_layer_at(pos);
+    let over_video = |pos: Pos2| rect.contains(pos) && !blocked.contains(pos) && top_layer_at(pos);
     match event {
         egui::Event::PointerButton { pos, pressed, .. } => !*pressed || over_video(*pos),
         egui::Event::PointerMoved(_) => true,
@@ -213,21 +215,42 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let free = |_: Pos2| true;
-        assert!(event_hits_video(rect, &press(inside), None, &free));
-        assert!(!event_hits_video(rect, &press(outside), None, &free));
+        let no_block = egui::Rect::NOTHING;
+        assert!(event_hits_video(rect, &press(inside), None, &free, no_block));
+        assert!(!event_hits_video(rect, &press(outside), None, &free, no_block));
         // A release outside still ends the gesture that began inside.
-        assert!(event_hits_video(rect, &release(outside), None, &free));
+        assert!(event_hits_video(rect, &release(outside), None, &free, no_block));
         // A dialog over the video owns the pointer: no press reaches it.
         let covered = |pos: Pos2| !rect.contains(pos);
-        assert!(!event_hits_video(rect, &press(inside), None, &covered));
+        assert!(!event_hits_video(rect, &press(inside), None, &covered, no_block));
+        // An overlay panel drawn over the video blocks presses even though the
+        // video layer is underneath.
+        let overlay = egui::Rect::from_min_size(
+            Pos2::new(0.0, 60.0),
+            Vec2::new(100.0, 20.0),
+        );
+        assert!(!event_hits_video(
+            rect,
+            &press(Pos2::new(50.0, 70.0)),
+            None,
+            &free,
+            overlay
+        ));
+        assert!(event_hits_video(
+            rect,
+            &press(Pos2::new(50.0, 20.0)),
+            None,
+            &free,
+            overlay
+        ));
         let wheel = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
             delta: Vec2::new(0.0, 1.0),
             phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
         };
-        assert!(event_hits_video(rect, &wheel, Some(inside), &free));
-        assert!(!event_hits_video(rect, &wheel, Some(outside), &free));
+        assert!(event_hits_video(rect, &wheel, Some(inside), &free, no_block));
+        assert!(!event_hits_video(rect, &wheel, Some(outside), &free, no_block));
     }
 
     #[test]

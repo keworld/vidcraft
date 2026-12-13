@@ -57,6 +57,18 @@ pub struct DialogsState {
     about_open: bool,
 }
 
+impl DialogsState {
+    /// Whether any app dialog window is currently open (used to keep the
+    /// control panel visible while the user interacts with it).
+    pub fn any_open(&self) -> bool {
+        self.preferences_open
+            || self.shortcuts_open
+            || self.open_url_open
+            || self.customize_toolbar_open
+            || self.about_open
+    }
+}
+
 pub fn open_preferences(state: &mut DialogsState, settings: &Settings) {
     state.preferences = Some(PreferencesDraft::from_settings(settings));
     state.preferences_error = None;

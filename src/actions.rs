@@ -276,7 +276,7 @@ mod tests {
         dispatch("video.fullscreen", &mut state, true);
         assert_eq!(state.take_commands(), ["playback.playPause"]);
         assert!(state.take_commands().is_empty());
-        assert_eq!(state.fullscreen, true);
+        assert!(state.fullscreen);
     }
 
     #[test]
