@@ -151,9 +151,11 @@ pub fn set_option_string(handle: *mut c_void, name: &str, value: &str) -> c_int 
 
 pub fn command(handle: *mut c_void, args: &[&str]) -> c_int {
     let cstrings: Vec<CString> = args.iter().map(|s| cstr(s)).collect();
-    let ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
-    let slice: &[*const c_char] = &ptrs;
-    unsafe { mpv_command(handle, slice.as_ptr()) }
+    // mpv_command takes a NULL-terminated argv array (client.h). Without
+    // the terminator libmpv reads past the buffer -> intermittent SIGSEGV.
+    let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    unsafe { mpv_command(handle, ptrs.as_ptr()) }
 }
 
 // ----- properties ---------------------------------------------------------

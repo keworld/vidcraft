@@ -39,7 +39,7 @@ extern "C" fn update_callback(data: *mut c_void) {
 pub fn create_params(
     api_type: *const c_char,
     init_params: *mut c_void,
-) -> [mpv_render_param; 2] {
+) -> [mpv_render_param; 3] {
     [
         mpv_render_param {
             param_type: mpv::MPV_RENDER_PARAM_API_TYPE,
@@ -49,11 +49,16 @@ pub fn create_params(
             param_type: mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
             data: init_params,
         },
+        // render.h: the array must be terminated by type == 0.
+        mpv_render_param {
+            param_type: 0,
+            data: std::ptr::null_mut(),
+        },
     ]
 }
 
 /// Build the parameter array for rendering into the default framebuffer.
-pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 2] {
+pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 3] {
     [
         mpv_render_param {
             param_type: mpv::MPV_RENDER_PARAM_OPENGL_FBO,
@@ -62,6 +67,10 @@ pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 2
         mpv_render_param {
             param_type: mpv::MPV_RENDER_PARAM_FLIP_Y,
             data: flip_y as *const i32 as *mut c_void,
+        },
+        mpv_render_param {
+            param_type: 0,
+            data: std::ptr::null_mut(),
         },
     ]
 }
@@ -198,6 +207,7 @@ mod tests {
             params[1].param_type,
             mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
         );
+        assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
     }
 
     #[test]
@@ -211,6 +221,7 @@ mod tests {
         let params = render_params(&fbo, &flip);
         assert_eq!(params[0].param_type, mpv::MPV_RENDER_PARAM_OPENGL_FBO);
         assert_eq!(params[1].param_type, mpv::MPV_RENDER_PARAM_FLIP_Y);
+        assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
         unsafe {
             assert_eq!(
                 *(params[1].data as *const i32),
