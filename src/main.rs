@@ -11,8 +11,12 @@
 // cover it now. Re-evaluate before G-final.
 #![allow(dead_code)]
 
+mod actions;
 mod app;
+mod notify;
 mod player;
+mod shortcuts;
+mod ui;
 mod settings;
 
 
@@ -82,6 +86,10 @@ fn main() {
     let mut settings = settings::load();
     if reset_ui {
         settings.reset();
+    }
+    // Shortcut conflicts are reported at startup (port of main.cpp qWarning).
+    for conflict in shortcuts::conflicts(&shortcuts::bindings_with_overrides(&settings)) {
+        eprintln!("vidcraft: shortcut conflict: {conflict}");
     }
     app::run(settings, cli.path, fullscreen_at_startup);
 }

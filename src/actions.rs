@@ -1,0 +1,257 @@
+//! Action ids, metadata table, checkable state and dispatch (port of
+//! ActionIds.h + ActionMetadata in ActionRegistry.h).
+//!
+//! The table is the single source of truth for menus and toolbars: UI code
+//! only groups by `menu_path` / `toolbar`; it never names a feature.
+//! Verified defaults come from the source modules (e.g. Ctrl+O, Space,
+//! F11;F11;Alt+Return, Ctrl+L, Ctrl+Left/Right, Ctrl+Shift+M).
+
+/// Stable action descriptor (port of pv::ActionMetadata, fields trimmed to
+/// what the egui UI consumes in Phase 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Action {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: Option<&'static str>,
+    pub checkable: bool,
+    pub menu_path: &'static str,
+    pub group: i32,
+    pub order: i32,
+    pub toolbar: Option<&'static str>,
+}
+
+pub const ACTIONS: &[Action] = &[
+    // File
+    Action { id: "file.openFile", label: "Open File...", shortcut: Some("Ctrl+O"), checkable: false, menu_path: "File", group: 0, order: 0, toolbar: Some("File") },
+    Action { id: "file.openFolder", label: "Open Folder...", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 1, toolbar: None },
+    Action { id: "file.openUrl", label: "Open URL...", shortcut: Some("Ctrl+L"), checkable: false, menu_path: "File", group: 0, order: 2, toolbar: None },
+    Action { id: "file.openRecent", label: "Open Recent", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 3, toolbar: None },
+    Action { id: "file.savePlaylist", label: "Save Playlist...", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 4, toolbar: None },
+    Action { id: "file.close", label: "Close", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 5, toolbar: None },
+    Action { id: "file.exit", label: "Exit", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 6, toolbar: None },
+    // Playback
+    Action { id: "playback.playPause", label: "Play/Pause", shortcut: Some("Space"), checkable: false, menu_path: "Play", group: 0, order: 0, toolbar: Some("Playback") },
+    Action { id: "playback.previous", label: "Previous", shortcut: None, checkable: false, menu_path: "Play", group: 0, order: 1, toolbar: Some("Playback") },
+    Action { id: "playback.next", label: "Next", shortcut: None, checkable: false, menu_path: "Play", group: 0, order: 2, toolbar: Some("Playback") },
+    Action { id: "playback.stop", label: "Stop", shortcut: None, checkable: false, menu_path: "Play", group: 0, order: 3, toolbar: Some("Playback") },
+    Action { id: "playback.seekMinus10", label: "Rewind 10 s", shortcut: Some("Ctrl+Left"), checkable: false, menu_path: "Play/Seek", group: 1, order: 0, toolbar: None },
+    Action { id: "playback.seekPlus10", label: "Forward 10 s", shortcut: Some("Ctrl+Right"), checkable: false, menu_path: "Play/Seek", group: 1, order: 1, toolbar: None },
+    Action { id: "playback.speedUp", label: "Speed Up", shortcut: None, checkable: false, menu_path: "Play/Speed", group: 1, order: 0, toolbar: None },
+    Action { id: "playback.speedDown", label: "Speed Down", shortcut: None, checkable: false, menu_path: "Play/Speed", group: 1, order: 1, toolbar: None },
+    Action { id: "playback.speedReset", label: "Reset Speed", shortcut: None, checkable: false, menu_path: "Play/Speed", group: 1, order: 2, toolbar: None },
+    Action { id: "playback.repeatOff", label: "Repeat Off", shortcut: None, checkable: true, menu_path: "Play/Repeat", group: 1, order: 0, toolbar: None },
+    Action { id: "playback.repeatOne", label: "Repeat One", shortcut: None, checkable: true, menu_path: "Play/Repeat", group: 1, order: 1, toolbar: None },
+    Action { id: "playback.repeatAll", label: "Repeat All", shortcut: None, checkable: true, menu_path: "Play/Repeat", group: 1, order: 2, toolbar: None },
+    Action { id: "playback.shuffle", label: "Shuffle", shortcut: None, checkable: true, menu_path: "Play", group: 0, order: 4, toolbar: Some("Playback") },
+    Action { id: "playback.abSetA", label: "Set A", shortcut: None, checkable: false, menu_path: "Play/A-B Loop", group: 1, order: 0, toolbar: None },
+    Action { id: "playback.abSetB", label: "Set B", shortcut: None, checkable: false, menu_path: "Play/A-B Loop", group: 1, order: 1, toolbar: None },
+    Action { id: "playback.abClear", label: "Clear A-B", shortcut: None, checkable: false, menu_path: "Play/A-B Loop", group: 1, order: 2, toolbar: None },
+    // Video
+    Action { id: "video.fullscreen", label: "Fullscreen", shortcut: Some("F;F11;Alt+Return"), checkable: true, menu_path: "Video", group: 0, order: 0, toolbar: Some("Video") },
+    Action { id: "video.zoomFit", label: "Fit", shortcut: None, checkable: false, menu_path: "Video/Zoom", group: 1, order: 0, toolbar: None },
+    Action { id: "video.zoomIn", label: "Zoom In", shortcut: None, checkable: false, menu_path: "Video/Zoom", group: 1, order: 1, toolbar: None },
+    Action { id: "video.zoomOut", label: "Zoom Out", shortcut: None, checkable: false, menu_path: "Video/Zoom", group: 1, order: 2, toolbar: None },
+    Action { id: "video.aspectAuto", label: "Auto", shortcut: None, checkable: false, menu_path: "Video/Aspect Ratio", group: 1, order: 0, toolbar: None },
+    Action { id: "video.aspect16x9", label: "16:9", shortcut: None, checkable: false, menu_path: "Video/Aspect Ratio", group: 1, order: 1, toolbar: None },
+    Action { id: "video.aspect4x3", label: "4:3", shortcut: None, checkable: false, menu_path: "Video/Aspect Ratio", group: 1, order: 2, toolbar: None },
+    Action { id: "video.rotate0", label: "0 degrees", shortcut: None, checkable: false, menu_path: "Video/Rotate", group: 1, order: 0, toolbar: None },
+    Action { id: "video.rotate90", label: "90 degrees", shortcut: None, checkable: false, menu_path: "Video/Rotate", group: 1, order: 1, toolbar: None },
+    Action { id: "video.panscan", label: "Panscan", shortcut: None, checkable: true, menu_path: "Video", group: 0, order: 1, toolbar: None },
+    // View
+    Action { id: "view.menuBar", label: "Menu Bar", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 0, toolbar: None },
+    Action { id: "view.showToolbars", label: "Toolbars", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 1, toolbar: None },
+    Action { id: "view.statusBar", label: "Status Bar", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 2, toolbar: None },
+    Action { id: "view.playlist", label: "Playlist", shortcut: None, checkable: true, menu_path: "View", group: 0, order: 3, toolbar: None },
+    Action { id: "view.minimalMode", label: "Minimal Mode", shortcut: Some("Ctrl+Shift+M"), checkable: true, menu_path: "View", group: 0, order: 4, toolbar: None },
+    // Audio
+    Action { id: "audio.volumeUp", label: "Volume Up", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 0, toolbar: None },
+    Action { id: "audio.volumeDown", label: "Volume Down", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 1, toolbar: None },
+    Action { id: "audio.mute", label: "Mute", shortcut: None, checkable: true, menu_path: "Audio", group: 0, order: 2, toolbar: Some("Playback") },
+    // Playlist
+    Action { id: "playlist.show", label: "Show Playlist", shortcut: None, checkable: false, menu_path: "Playlist", group: 0, order: 0, toolbar: None },
+    Action { id: "playlist.add", label: "Add File...", shortcut: None, checkable: false, menu_path: "Playlist", group: 0, order: 1, toolbar: None },
+    Action { id: "playlist.remove", label: "Remove", shortcut: None, checkable: false, menu_path: "Playlist", group: 0, order: 2, toolbar: None },
+    Action { id: "playlist.clear", label: "Clear", shortcut: None, checkable: false, menu_path: "Playlist", group: 0, order: 3, toolbar: None },
+    Action { id: "playlist.sort", label: "Sort", shortcut: None, checkable: false, menu_path: "Playlist", group: 0, order: 4, toolbar: None },
+    // Tools / Help
+    Action { id: "tools.customizeToolbar", label: "Customize Toolbar...", shortcut: None, checkable: false, menu_path: "Tools", group: 0, order: 0, toolbar: None },
+    Action { id: "tools.preferences", label: "Preferences...", shortcut: None, checkable: false, menu_path: "Tools", group: 0, order: 1, toolbar: None },
+    Action { id: "help.shortcuts", label: "Keyboard Shortcuts...", shortcut: None, checkable: false, menu_path: "Help", group: 0, order: 0, toolbar: None },
+    Action { id: "help.about", label: "About VidCraft...", shortcut: None, checkable: false, menu_path: "Help", group: 0, order: 1, toolbar: None },
+];
+
+/// Look up a stable action id.
+pub fn metadata(id: &str) -> Option<&'static Action> {
+    ACTIONS.iter().find(|a| a.id == id)
+}
+
+/// Actions whose menu path starts with the given top-level menu name,
+/// ordered by (group, order).
+pub fn menu_actions(menu_path: &str) -> Vec<&'static Action> {
+    let prefix = format!("{menu_path}/");
+    let mut out: Vec<&'static Action> = ACTIONS
+        .iter()
+        .filter(|a| a.menu_path == menu_path || a.menu_path.starts_with(&prefix))
+        .collect();
+    out.sort_by_key(|a| (a.group, a.order));
+    out
+}
+
+/// Actions assigned to a toolbar, ordered by (group, order).
+pub fn toolbar_actions(toolbar: &str) -> Vec<&'static Action> {
+    let mut out: Vec<&'static Action> = ACTIONS
+        .iter()
+        .filter(|a| a.toolbar == Some(toolbar))
+        .collect();
+    out.sort_by_key(|a| (a.group, a.order));
+    out
+}
+
+/// Exclusive repeat mode (port of the repeatOff/One/All action group).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    Off,
+    One,
+    All,
+}
+
+/// Authoritative state for checkable actions (single source of truth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckableState {
+    pub fullscreen: bool,
+    pub panscan: bool,
+    pub repeat: RepeatMode,
+    pub shuffle: bool,
+    pub menu_bar: bool,
+    pub toolbars: bool,
+    pub status_bar: bool,
+    pub playlist: bool,
+    pub minimal_mode: bool,
+    pub mute: bool,
+}
+
+impl CheckableState {
+    pub fn new() -> Self {
+        Self {
+            fullscreen: false,
+            panscan: false,
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            menu_bar: true,
+            toolbars: true,
+            status_bar: true,
+            playlist: false,
+            minimal_mode: false,
+            mute: false,
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<bool> {
+        match id {
+            "video.fullscreen" => Some(self.fullscreen),
+            "video.panscan" => Some(self.panscan),
+            "playback.repeatOff" => Some(self.repeat == RepeatMode::Off),
+            "playback.repeatOne" => Some(self.repeat == RepeatMode::One),
+            "playback.repeatAll" => Some(self.repeat == RepeatMode::All),
+            "playback.shuffle" => Some(self.shuffle),
+            "view.menuBar" => Some(self.menu_bar),
+            "view.showToolbars" => Some(self.toolbars),
+            "view.statusBar" => Some(self.status_bar),
+            "view.playlist" => Some(self.playlist),
+            "view.minimalMode" => Some(self.minimal_mode),
+            "audio.mute" => Some(self.mute),
+            _ => None,
+        }
+    }
+
+    pub fn set(&mut self, id: &str, value: bool) {
+        match id {
+            "video.fullscreen" => self.fullscreen = value,
+            "video.panscan" => self.panscan = value,
+            "playback.repeatOff" if value => self.repeat = RepeatMode::Off,
+            "playback.repeatOne" if value => self.repeat = RepeatMode::One,
+            "playback.repeatAll" if value => self.repeat = RepeatMode::All,
+            "playback.shuffle" => self.shuffle = value,
+            "view.menuBar" => self.menu_bar = value,
+            "view.showToolbars" => self.toolbars = value,
+            "view.statusBar" => self.status_bar = value,
+            "view.playlist" => self.playlist = value,
+            "view.minimalMode" => self.minimal_mode = value,
+            "audio.mute" => self.mute = value,
+            _ => {}
+        }
+    }
+}
+
+impl Default for CheckableState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Dispatch an action trigger. Checkable ids update the authoritative state;
+/// command ids will be wired to the player/playlist facades in later phases.
+pub fn dispatch(id: &str, state: &mut CheckableState, value: bool) {
+    if state.get(id).is_some() {
+        state.set(id, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_unique_and_metadata_exhaustive() {
+        let mut ids: Vec<&str> = ACTIONS.iter().map(|a| a.id).collect();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total);
+        for action in ACTIONS {
+            assert!(metadata(action.id).is_some());
+            assert!(!action.label.is_empty());
+        }
+    }
+
+    #[test]
+    fn menus_built_from_metadata() {
+        assert!(menu_actions("File").iter().any(|a| a.id == "file.openFile"));
+        assert!(menu_actions("Play/Seek").iter().any(|a| a.id == "playback.seekMinus10"));
+        assert!(menu_actions("Video/Zoom").iter().any(|a| a.id == "video.zoomIn"));
+        assert!(menu_actions("Nonexistent").is_empty());
+        // Ordered by (group, order).
+        let file = menu_actions("File");
+        assert_eq!(file[0].id, "file.openFile");
+    }
+
+    #[test]
+    fn toolbars_built_from_metadata() {
+        assert!(toolbar_actions("Playback").iter().any(|a| a.id == "playback.playPause"));
+        assert!(toolbar_actions("File").iter().any(|a| a.id == "file.openFile"));
+    }
+
+    #[test]
+    fn checkable_state_and_dispatch() {
+        let mut state = CheckableState::new();
+        assert_eq!(state.get("video.fullscreen"), Some(false));
+        dispatch("video.fullscreen", &mut state, true);
+        assert_eq!(state.get("video.fullscreen"), Some(true));
+        dispatch("video.panscan", &mut state, true);
+        assert_eq!(state.get("video.panscan"), Some(true));
+        dispatch("playback.shuffle", &mut state, true);
+        assert_eq!(state.get("playback.shuffle"), Some(true));
+        assert!(state.get("playback.playPause").is_none());
+    }
+
+    #[test]
+    fn repeat_group_is_exclusive() {
+        let mut state = CheckableState::new();
+        dispatch("playback.repeatAll", &mut state, true);
+        assert_eq!(state.repeat, RepeatMode::All);
+        assert_eq!(state.get("playback.repeatOff"), Some(false));
+        dispatch("playback.repeatOne", &mut state, true);
+        assert_eq!(state.repeat, RepeatMode::One);
+        assert_eq!(state.get("playback.repeatAll"), Some(false));
+    }
+}
