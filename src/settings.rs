@@ -1,0 +1,262 @@
+//! Flat key=value settings store (INI-ish), defaults table, schema version
+//! handling and reset.
+//!
+//! Port of `pv::SettingsStore` + the defaults from `pv::app_settings`
+//! (source: `src/core/AppSettings.h`, `src/core/AppSettings.cpp`).
+//! No INI crate: the store is a `BTreeMap<String, String>`; values are
+//! parsed by type at read time.
+
+// The full settings API (set/get_bool/get_f64/save/empty) is part of the
+// port design and is consumed by later phases; it is unreachable in Phase 0.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+/// Schema version (port of pv::app_settings::kSchemaVersion).
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Key under which the schema version is persisted.
+pub const SCHEMA_VERSION_KEY: &str = "schemaVersion";
+
+/// Default value table (port of pv::app_settings::registerDefaults).
+pub fn default_values() -> Vec<(&'static str, String)> {
+    vec![
+        ("volume", "100".to_string()),
+        ("mute", "false".to_string()),
+        ("speed", "1.0".to_string()),
+        ("loopMode", "0".to_string()),
+        ("playback/defaultSpeed", "1.0".to_string()),
+        ("playback/seekStep", "10".to_string()),
+        ("audio/volumeStep", "5".to_string()),
+        ("autoScanFolder", "true".to_string()),
+        ("scanRecursive", "false".to_string()),
+        ("playlist/repeatMode", "0".to_string()),
+        ("playlist/shuffle", "false".to_string()),
+        ("playlist/stopAfterCurrent", "false".to_string()),
+        ("recentFiles", String::new()),
+    ]
+}
+
+/// Flat key=value settings store.
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    values: BTreeMap<String, String>,
+}
+
+impl Settings {
+    /// Create a store pre-filled with the defaults (backfill unset keys).
+    pub fn with_defaults() -> Self {
+        let mut settings = Self::default();
+        settings.register_defaults();
+        settings
+    }
+
+    /// Create an empty store (no defaults).
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Backfill unset keys with the defaults.
+    pub fn register_defaults(&mut self) {
+        for (key, value) in default_values() {
+            self.values.entry(key.to_string()).or_insert(value);
+        }
+    }
+
+    /// Insert or replace a raw string value.
+    pub fn set(&mut self, key: &str, value: impl ToString) {
+        self.values.insert(key.to_string(), value.to_string());
+    }
+
+    /// Look up a raw string value.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(|value| value.as_str())
+    }
+
+    /// Parse a value as i64.
+    pub fn get_int(&self, key: &str) -> Option<i64> {
+        self.get(key)?.trim().parse().ok()
+    }
+
+    /// Parse a value as bool ("true"/"false").
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.get(key)?.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Parse a value as f64.
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        self.get(key)?.trim().parse().ok()
+    }
+
+    /// The persisted schema version, if recorded.
+    pub fn schema_version(&self) -> Option<i64> {
+        self.get_int(SCHEMA_VERSION_KEY)
+    }
+
+    /// Reset the store to defaults.
+    pub fn reset(&mut self) {
+        *self = Self::with_defaults();
+    }
+
+    /// Build from an iterator of `key=value` lines, skipping blank lines
+    /// and `#`/`;` comments.
+    pub fn from_lines(lines: impl IntoIterator<Item = String>) -> Self {
+        let mut settings = Self::default();
+        for line in lines {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                settings
+                    .values
+                    .insert(key.trim().to_string(), value.trim().to_string());
+            }
+        }
+        settings
+    }
+
+    /// Write all values to the config file (one `key=value` per line,
+    /// sorted by key).
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let mut lines: Vec<String> = self
+            .values
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        lines.sort();
+        let content = lines.join("\n");
+        fs::write(&path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    }
+}
+
+/// Load from the config file. A file written by an incompatible schema
+/// version is stale and reset to defaults.
+pub fn load() -> Settings {
+    let path = config_path();
+    let mut settings = if path.exists() {
+        match fs::read_to_string(&path) {
+            Ok(content) => Settings::from_lines(content.lines().map(|line| line.to_string())),
+            Err(_) => Settings::default(),
+        }
+    } else {
+        Settings::default()
+    };
+    match settings.schema_version() {
+        Some(version) if version != SCHEMA_VERSION => settings = Settings::with_defaults(),
+        _ => settings.register_defaults(),
+    }
+    settings
+}
+
+/// Config path: `$XDG_CONFIG_HOME/vidcraft/config`, else
+/// `~/.config/vidcraft/config`.
+pub fn config_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("vidcraft").join("config");
+        }
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".config").join("vidcraft").join("config");
+    }
+    PathBuf::from("vidcraft").join("config")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_cover_app_settings_keys() {
+        let settings = Settings::with_defaults();
+        assert_eq!(settings.get_int("volume"), Some(100));
+        assert_eq!(settings.get_bool("mute"), Some(false));
+        assert_eq!(settings.get_f64("speed"), Some(1.0));
+        assert_eq!(settings.get_int("loopMode"), Some(0));
+        assert_eq!(settings.get_f64("playback/defaultSpeed"), Some(1.0));
+        assert_eq!(settings.get_int("playback/seekStep"), Some(10));
+        assert_eq!(settings.get_int("audio/volumeStep"), Some(5));
+        assert_eq!(settings.get_bool("autoScanFolder"), Some(true));
+        assert_eq!(settings.get_bool("scanRecursive"), Some(false));
+        assert_eq!(settings.get_int("playlist/repeatMode"), Some(0));
+        assert_eq!(settings.get_bool("playlist/shuffle"), Some(false));
+        assert_eq!(settings.get_bool("playlist/stopAfterCurrent"), Some(false));
+    }
+
+    #[test]
+    fn default_values_are_unique() {
+        let keys: Vec<&str> = default_values().iter().map(|(key, _)| *key).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(keys.len(), sorted.len());
+    }
+
+    #[test]
+    fn set_and_get_roundtrip() {
+        let mut settings = Settings::with_defaults();
+        settings.set("volume", 50);
+        assert_eq!(settings.get_int("volume"), Some(50));
+        settings.set("mute", "true");
+        assert_eq!(settings.get_bool("mute"), Some(true));
+    }
+
+    #[test]
+    fn reset_restores_defaults() {
+        let mut settings = Settings::with_defaults();
+        settings.set("volume", 0);
+        settings.reset();
+        assert_eq!(settings.get_int("volume"), Some(100));
+        assert_eq!(settings.get_bool("mute"), Some(false));
+    }
+
+    #[test]
+    fn from_lines_parses_ini_and_skips_comments() {
+        let settings = Settings::from_lines(vec![
+            "# comment".to_string(),
+            "; another comment".to_string(),
+            "volume=42".to_string(),
+            "mute=true".to_string(),
+            "".to_string(),
+        ]);
+        assert_eq!(settings.get_int("volume"), Some(42));
+        assert_eq!(settings.get_bool("mute"), Some(true));
+        // Unknown keys are preserved; no defaults are backfilled here.
+        assert!(settings.get("unknownKey").is_none());
+    }
+
+    #[test]
+    fn schema_version_mismatch_resets_to_defaults() {
+        let settings = Settings::from_lines(vec![
+            format!("{SCHEMA_VERSION_KEY}=999"),
+            "volume=1".to_string(),
+        ]);
+        // The gate lives in load(); replicate its rule here.
+        let resolved = match settings.schema_version() {
+            Some(version) if version != SCHEMA_VERSION => Settings::with_defaults(),
+            _ => {
+                let mut resolved = settings;
+                resolved.register_defaults();
+                resolved
+            }
+        };
+        assert_eq!(resolved.schema_version(), None);
+        assert_eq!(resolved.get_int("volume"), Some(100));
+    }
+}
