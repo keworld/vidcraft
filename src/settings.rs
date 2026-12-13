@@ -57,6 +57,7 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("subtitle/fontSizePercent", "5".to_string()),
         ("subtitle/textColor", "#FFFFFF".to_string()),
         ("subtitle/outlinePx", "2".to_string()),
+        ("subtitle/outlineColor", "#000000".to_string()),
         ("subtitle/backgroundOpacity", "0".to_string()),
         ("subtitle/bottomMarginPercent", "5".to_string()),
         ("subtitle/fallbackEncoding", "windows-1258".to_string()),

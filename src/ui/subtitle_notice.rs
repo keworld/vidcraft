@@ -29,6 +29,9 @@ pub fn draw(
         .unwrap_or(Color32::WHITE);
     let outline =
         (prefs.outline_px * video_rect.height() / 1080.0).clamp(0.0, 4.0).max(1.0);
+    let outline_color = parse_hex_rgb(&prefs.outline_color)
+        .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+        .unwrap_or(Color32::BLACK);
     let painter = ui.painter().with_clip_rect(video_rect);
 
     let panel_top = if control_rect == Rect::NOTHING {
@@ -61,7 +64,7 @@ pub fn draw(
             (-outline, outline),
             (outline, outline),
         ] {
-            painter.galley(pos + egui::vec2(dx, dy), galley.clone(), Color32::BLACK);
+            painter.galley(pos + egui::vec2(dx, dy), galley.clone(), outline_color);
         }
         painter.galley(pos, galley.clone(), color);
         y = pos.y - 4.0;

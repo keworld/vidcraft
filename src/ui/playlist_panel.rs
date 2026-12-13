@@ -111,7 +111,7 @@ pub fn playlist_panel(
 
     // Collapsed to a strip: only the expand button remains.
     if state.collapsed {
-        if crate::ui::icons::icon_button(ui, "chevron-left", 20.0, "Expand playlist", false)
+        if crate::ui::icons::icon_button(ui, "chevron-left", 26.0, "Expand playlist", false)
             .clicked()
         {
             state.collapsed = false;
@@ -123,10 +123,10 @@ pub fn playlist_panel(
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Playlist").strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if crate::ui::icons::icon_button(ui, "x", 20.0, "Hide playlist", false).clicked() {
+            if crate::ui::icons::icon_button(ui, "x", 26.0, "Hide playlist", false).clicked() {
                 requests.push(PlaylistRequest::Hide);
             }
-            if crate::ui::icons::icon_button(ui, "chevron-right", 20.0, "Collapse playlist", false)
+            if crate::ui::icons::icon_button(ui, "chevron-right", 26.0, "Collapse playlist", false)
                 .clicked()
             {
                 state.collapsed = true;
@@ -138,7 +138,7 @@ pub fn playlist_panel(
         if crate::ui::icons::icon_button(
             ui,
             repeat_icon(order.repeat_mode()),
-            20.0,
+            26.0,
             repeat_label(order.repeat_mode()),
             order.repeat_mode() != RepeatMode::Off,
         )
@@ -148,7 +148,7 @@ pub fn playlist_panel(
             requests.push(PlaylistRequest::Persist);
         }
 
-        let sort = crate::ui::icons::icon_button(ui, "arrow-up-down", 20.0, "Sort playlist", false);
+        let sort = crate::ui::icons::icon_button(ui, "arrow-up-down", 26.0, "Sort playlist", false);
         egui::Popup::menu(&sort).show(|ui| {
             for (mode, label) in [
                 (SortMode::Name, "Name"),
@@ -180,16 +180,16 @@ pub fn playlist_panel(
             }
         });
 
-        if crate::ui::icons::icon_button(ui, "trash", 20.0, "Clear playlist", false).clicked() {
+        if crate::ui::icons::icon_button(ui, "trash", 26.0, "Clear playlist", false).clicked() {
             playlist.clear();
         }
-        if crate::ui::icons::icon_button(ui, "plus", 20.0, "Add files", false).clicked() {
+        if crate::ui::icons::icon_button(ui, "plus", 26.0, "Add files", false).clicked() {
             requests.push(PlaylistRequest::AddFiles);
         }
-        if crate::ui::icons::icon_button(ui, "save", 20.0, "Save playlist", false).clicked() {
+        if crate::ui::icons::icon_button(ui, "save", 26.0, "Save playlist", false).clicked() {
             requests.push(PlaylistRequest::Save);
         }
-        if crate::ui::icons::icon_button(ui, "folder-open", 20.0, "Load playlist", false).clicked()
+        if crate::ui::icons::icon_button(ui, "folder-open", 26.0, "Load playlist", false).clicked()
         {
             requests.push(PlaylistRequest::Load);
         }

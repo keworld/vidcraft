@@ -17,6 +17,7 @@ pub const KEY_FONT: &str = "subtitle/font";
 pub const KEY_FONT_SIZE: &str = "subtitle/fontSizePercent";
 pub const KEY_TEXT_COLOR: &str = "subtitle/textColor";
 pub const KEY_OUTLINE: &str = "subtitle/outlinePx";
+pub const KEY_OUTLINE_COLOR: &str = "subtitle/outlineColor";
 pub const KEY_BACKGROUND: &str = "subtitle/backgroundOpacity";
 pub const KEY_BOTTOM_MARGIN: &str = "subtitle/bottomMarginPercent";
 pub const KEY_FALLBACK_ENCODING: &str = "subtitle/fallbackEncoding";
@@ -60,6 +61,8 @@ pub struct SubtitlePrefs {
     pub text_color: String,
     /// Outline in px at 1080p (0–6).
     pub outline_px: f32,
+    /// `#RRGGBB` outline colour.
+    pub outline_color: String,
     /// Background opacity 0–100 %.
     pub background_opacity: u8,
     /// Bottom margin as percent of video height (0–40).
@@ -80,6 +83,7 @@ impl Default for SubtitlePrefs {
             font_size_percent: 5.0,
             text_color: "#FFFFFF".to_string(),
             outline_px: 2.0,
+            outline_color: "#000000".to_string(),
             background_opacity: 0,
             bottom_margin_percent: 5.0,
             fallback_encoding: "windows-1258".to_string(),
@@ -108,6 +112,11 @@ impl SubtitlePrefs {
                 .get_f64(KEY_OUTLINE)
                 .map_or(defaults.outline_px, |v| v as f32)
                 .clamp(0.0, 6.0),
+            outline_color: settings
+                .get(KEY_OUTLINE_COLOR)
+                .filter(|v| parse_hex_rgb(v).is_some())
+                .unwrap_or(&defaults.outline_color)
+                .to_string(),
             background_opacity: settings
                 .get_int(KEY_BACKGROUND)
                 .map_or(defaults.background_opacity, |v| v.clamp(0, 100) as u8),
@@ -132,6 +141,7 @@ impl SubtitlePrefs {
         settings.set(KEY_FONT_SIZE, self.font_size_percent);
         settings.set(KEY_TEXT_COLOR, &self.text_color);
         settings.set(KEY_OUTLINE, self.outline_px);
+        settings.set(KEY_OUTLINE_COLOR, &self.outline_color);
         settings.set(KEY_BACKGROUND, self.background_opacity);
         settings.set(KEY_BOTTOM_MARGIN, self.bottom_margin_percent);
         settings.set(KEY_FALLBACK_ENCODING, &self.fallback_encoding);
@@ -162,6 +172,12 @@ impl SubtitlePrefs {
     /// mpv `sub-color` as `#AARRGGBB`.
     pub fn mpv_text_color(&self) -> String {
         let rgb = parse_hex_rgb(&self.text_color).unwrap_or((255, 255, 255));
+        mpv_color(rgb, 255)
+    }
+
+    /// mpv `sub-outline-color` as `#AARRGGBB`.
+    pub fn mpv_outline_color(&self) -> String {
+        let rgb = parse_hex_rgb(&self.outline_color).unwrap_or((0, 0, 0));
         mpv_color(rgb, 255)
     }
 

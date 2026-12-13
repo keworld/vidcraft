@@ -286,6 +286,13 @@ fn show_preferences(
                             .suffix(" px"),
                     );
                     ui.end_row();
+                    ui.label("Outline color:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.subtitle.outline_color)
+                            .desired_width(90.0)
+                            .hint_text("#000000"),
+                    );
+                    ui.end_row();
                     ui.label("Background opacity:");
                     ui.add(
                         egui::DragValue::new(&mut draft.subtitle.background_opacity)
@@ -343,6 +350,10 @@ fn show_preferences(
                 if crate::subtitle::parse_hex_rgb(&draft.subtitle.text_color).is_none() {
                     state.preferences_error =
                         Some("Subtitle text color must be #RRGGBB.".to_string());
+                    state.preferences = Some(draft);
+                } else if crate::subtitle::parse_hex_rgb(&draft.subtitle.outline_color).is_none() {
+                    state.preferences_error =
+                        Some("Subtitle outline color must be #RRGGBB.".to_string());
                     state.preferences = Some(draft);
                 } else {
                     settings.set("playback/defaultSpeed", speed);

@@ -664,6 +664,7 @@ impl Player {
         self.set_double("sub-font-size", prefs.mpv_font_size())?;
         self.set_string("sub-color", &prefs.mpv_text_color())?;
         self.set_double("sub-outline-size", prefs.mpv_outline())?;
+        self.set_string("sub-outline-color", &prefs.mpv_outline_color())?;
         self.set_string("sub-back-color", &prefs.mpv_back_color())?;
         self.set_int("sub-margin-y", prefs.mpv_margin_y())?;
         self.set_string("sub-ass-override", prefs.mpv_ass_override())

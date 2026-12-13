@@ -129,11 +129,13 @@ impl RenderHandle {
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(offscreen.fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            // The mpv FBO is stored bottom-up relative to the window, so the
+            // blit flips it while copying (video and OSD together).
             gl.blit_framebuffer(
                 0,
-                0,
-                w,
                 h,
+                w,
+                0,
                 x,
                 y,
                 x + w,
@@ -230,7 +232,7 @@ fn render_context(
         w: width,
         h: height,
     };
-    let flip_y: i32 = 1;
+    let flip_y: i32 = 0;
     let mut params = render_params(&fbo, &flip_y);
     let result = unsafe { mpv::mpv_render_context_render(ctx, params.as_mut_ptr() as *mut c_void) };
     if result < 0 {
