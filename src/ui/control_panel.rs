@@ -53,18 +53,23 @@ pub fn control_panel_ui(
     advanced_visible: bool,
     ui_fn: impl FnOnce(&mut egui::Ui),
 ) {
+    // Anchor to the requested corner of the viewport and constrain the
+    // window to the viewport so it can never be clipped by the window edge.
+    // Also clear any stale default position from earlier frames.
+    let (align, offset) = match placement {
+        Placement::BottomLeft => (egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -12.0)),
+        Placement::BottomRight => (egui::Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -12.0)),
+        Placement::TopLeft => (egui::Align2::LEFT_TOP, Vec2::new(12.0, 12.0)),
+        Placement::TopRight => (egui::Align2::RIGHT_TOP, Vec2::new(-12.0, 12.0)),
+        Placement::Center => (egui::Align2::CENTER_TOP, Vec2::ZERO),
+    };
     egui::Window::new("control-panel")
         .title_bar(false)
         .resizable(false)
         .collapsible(false)
         .frame(egui::Frame::NONE)
-        .default_pos(match placement {
-            Placement::BottomLeft => Pos2::new(12.0, ctx.content_rect().max.y - 112.0),
-            Placement::BottomRight => Pos2::new(ctx.content_rect().max.x - 312.0, ctx.content_rect().max.y - 112.0),
-            Placement::TopLeft => Pos2::new(12.0, 12.0),
-            Placement::TopRight => Pos2::new(ctx.content_rect().max.x - 312.0, 12.0),
-            Placement::Center => ctx.content_rect().center(),
-        })
+        .anchor(align, offset)
+        .constrain_to(ctx.content_rect())
         .show(ctx, |ui| {
             ui.set_opacity(clamp_opacity(opacity));
             if advanced_visible {

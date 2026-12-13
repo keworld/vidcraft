@@ -154,9 +154,9 @@ pub fn paint_video(
     // Keep the GL proc-address loader alive for the lifetime of the callback.
     let _loader = get_proc_address;
     let Some(handle) = renderer else {
-        ui.centered_and_justified(|ui| {
-            ui.label("Video renderer not ready");
-        });
+        // Do NOT use centered_and_justified here: it consumes the whole Ui
+        // height and pushes the transport/control panels below the window.
+        ui.label("Video renderer not ready");
         return;
     };
     let rect = ui.max_rect();
