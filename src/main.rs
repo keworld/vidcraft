@@ -6,8 +6,13 @@
 //! `PV_DEBUG_ICONS`), run the fatal libmpv init check (stderr message +
 //! non-zero exit on failure), load/reset settings, and start the egui app.
 
+// Phase 1: the Player facade command surface (play/pause/seek/...) is
+// consumed by later phases (UI wiring in Phase 2+); targeted unit tests
+// cover it now. Re-evaluate before G-final.
+#![allow(dead_code)]
+
 mod app;
-mod libmpv;
+mod player;
 mod settings;
 
 
@@ -69,8 +74,8 @@ fn main() {
     let _debug_icons = env_flag_is_set("PV_DEBUG_ICONS");
 
     // Fatal libmpv init check: stderr message + non-zero exit.
-    if let Err(message) = libmpv::init() {
-        eprintln!("vidcraft: unable to initialize libmpv: {message}");
+    if let Err(status) = player::Player::new().initialize(false) {
+        eprintln!("vidcraft: unable to initialize libmpv: {}", status.message());
         std::process::exit(1);
     }
 
