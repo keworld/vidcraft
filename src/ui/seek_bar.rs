@@ -739,6 +739,14 @@ struct SeekTooltip<'a> {
     accent: Color32,
 }
 
+/// Golden-ratio corner radius: a fraction of the short side so the rounding
+/// always looks balanced at any size, clamped to half the short side.
+pub fn golden_radius(size: Vec2) -> f32 {
+    let phi = std::f32::consts::GOLDEN_RATIO;
+    let short = size.x.min(size.y).max(0.0);
+    (short / (phi * phi * phi)).clamp(0.0, short / 2.0)
+}
+
 /// Tooltip rect: a 1:5 miniature of the video surface, centered on
 /// `anchor_x`, with its bottom edge at `bottom`, kept inside `screen`.
 pub fn tooltip_rect(video_rect: Rect, anchor_x: f32, bottom: f32, screen: Rect) -> Rect {
@@ -791,31 +799,38 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
     // side bars for portrait video.
     let surface = video_rect.unwrap_or(screen);
     let rect = tooltip_rect(surface, anchor.x, bottom, screen);
-    painter.rect_filled(rect, 0.0, Color32::BLACK);
-    let fitted = crate::ui::video_surface::fit_contain(rect, texture.size_vec2());
-    painter.image(
-        texture.id(),
-        fitted,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
-    );
-    // 2 px border in the active theme accent (same as the seek fill).
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(2.0, accent),
-        egui::StrokeKind::Inside,
-    );
-    // Time (and chapter) over the image, bottom-left.
-    let font = egui::FontId::monospace(12.0);
-    let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
-    let text_pos = Pos2::new(rect.left() + 6.0, rect.bottom() - galley.size().y - 6.0);
-    painter.rect_filled(
-        Rect::from_min_size(text_pos, galley.size()).expand2(egui::vec2(4.0, 2.0)),
-        3.0,
-        Color32::from_black_alpha(180),
-    );
-    painter.galley(text_pos, galley, Color32::WHITE);
+    egui::Area::new(egui::Id::new("seek-bar-tooltip"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(rect.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(rect.size(), egui::Sense::hover());
+            let radius = golden_radius(rect.size());
+            ui.painter().rect_filled(rect, radius, Color32::BLACK);
+            let fitted = crate::ui::video_surface::fit_contain(rect, texture.size_vec2());
+            ui.put(
+                fitted,
+                egui::Image::from_texture(texture)
+                    .corner_radius(golden_radius(fitted.size())),
+            );
+            // 2 px border in the active theme accent (same as the seek fill).
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+            // Time (and chapter) over the image, bottom-left.
+            let font = egui::FontId::monospace(12.0);
+            let galley = ui.painter().layout_no_wrap(label, font, Color32::WHITE);
+            let text_pos = Pos2::new(rect.left() + 6.0, rect.bottom() - galley.size().y - 6.0);
+            ui.painter().rect_filled(
+                Rect::from_min_size(text_pos, galley.size()).expand2(egui::vec2(4.0, 2.0)),
+                3.0,
+                Color32::from_black_alpha(180),
+            );
+            ui.painter().galley(text_pos, galley, Color32::WHITE);
+        });
 }
 
 /// Draw the spec-compliant seek bar plus its time labels. Returns what the
@@ -1706,5 +1721,24 @@ mod tests {
         let portrait = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 800.0));
         let rect = tooltip_rect(portrait, 300.0, bottom, screen);
         assert_eq!(rect.size(), portrait.size() / 5.0);
+    }
+
+    #[test]
+    fn golden_radius_scales_with_the_thumbnail() {
+        // Proportional to the size...
+        let small = golden_radius(Vec2::new(200.0, 100.0));
+        let large = golden_radius(Vec2::new(400.0, 200.0));
+        assert!((large - 2.0 * small).abs() < 1e-3);
+        // ...uses the short side for portrait and landscape...
+        assert_eq!(
+            golden_radius(Vec2::new(300.0, 100.0)),
+            golden_radius(Vec2::new(100.0, 300.0))
+        );
+        // ...matches the golden-ratio formula for a known size...
+        let expected = 216.0 / std::f32::consts::GOLDEN_RATIO.powi(3);
+        assert!((golden_radius(Vec2::new(216.0, 216.0)) - expected).abs() < 1e-2);
+        // ...and never exceeds half the short side or goes negative.
+        assert_eq!(golden_radius(Vec2::ZERO), 0.0);
+        assert!(golden_radius(Vec2::new(1.0, 1.0)) <= 0.5);
     }
 }
