@@ -6,8 +6,8 @@
 //! at a stale position.
 
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
+use crate::file_id;
 use crate::settings::Settings;
 
 /// Master switch for the feature.
@@ -30,29 +30,8 @@ pub fn is_resumable(position: f64, duration: f64) -> bool {
         && position <= duration * MAX_FRACTION
 }
 
-/// Stable 64-bit FNV-1a key of a file: path + size + mtime.
-pub fn file_key(path: &Path) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8]| {
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    feed(path.to_string_lossy().as_bytes());
-    if let Ok(metadata) = std::fs::metadata(path) {
-        feed(&metadata.len().to_le_bytes());
-        if let Ok(modified) = metadata.modified() {
-            if let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) {
-                feed(&since_epoch.as_secs().to_le_bytes());
-            }
-        }
-    }
-    format!("{hash:016x}")
-}
-
 fn settings_key(path: &Path) -> String {
-    format!("{KEY_PREFIX}{}", file_key(path))
+    format!("{KEY_PREFIX}{}", file_id::key_for(path))
 }
 
 /// Saved position for a file, if it is still valid for this duration.
@@ -141,14 +120,5 @@ mod tests {
         assert_eq!(clear_all(&mut settings), 2);
         assert!(settings.get("resume/a").is_none());
         assert_eq!(settings.get("volume"), Some("50"));
-    }
-
-    #[test]
-    fn file_key_is_stable_and_path_specific() {
-        let a = path("resume-key-a.mkv");
-        let b = path("resume-key-b.mkv");
-        assert_eq!(file_key(&a), file_key(&a));
-        assert_ne!(file_key(&a), file_key(&b));
-        assert_eq!(file_key(&a).len(), 16);
     }
 }

@@ -22,6 +22,7 @@ use crate::settings::Settings;
 use crate::subtitle::{
     self, SavedChoice, SelectionInput, SubtitlePrefs, SubtitleTrack, VideoSubtitleState,
 };
+use crate::thumbnail;
 use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
 use crate::ui::context_menu::{self, ContextMenuState};
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
@@ -78,6 +79,9 @@ pub struct VidCraftApp {
     resume_offer: Option<f64>,
     resume_check_pending: bool,
     last_resume_save: Instant,
+    thumbnails: thumbnail::ThumbnailService,
+    /// Texture shown in the seek tooltip, with the time bucket it belongs to.
+    hover_thumbnail: Option<(u64, egui::TextureHandle)>,
     ab_loop: Option<crate::ui::seek_bar::AbLoop>,
     zoom: f64,
     title_bar_state: TitleBarState,
@@ -185,6 +189,12 @@ impl VidCraftApp {
             .default_save_extension("Playlist");
 
         let applied_mute = checkables.mute;
+        let thumbnail_cache_bytes = settings
+            .get_int("thumbnail/cacheMb")
+            .unwrap_or(thumbnail::DEFAULT_CACHE_MB as i64)
+            .max(16) as u64
+            * 1024
+            * 1024;
         // Subtitle style/language are global; track/delay/encoding are applied
         // per video once mpv reports FILE_LOADED.
         let subtitle_prefs = SubtitlePrefs::load(&settings);
@@ -213,6 +223,8 @@ impl VidCraftApp {
             resume_offer: None,
             resume_check_pending: false,
             last_resume_save: Instant::now(),
+            thumbnails: thumbnail::ThumbnailService::new(thumbnail_cache_bytes),
+            hover_thumbnail: None,
             ab_loop: None,
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
@@ -985,6 +997,7 @@ impl VidCraftApp {
                 enabled,
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
                 show_remaining,
+                thumbnail: self.hover_thumbnail.as_ref().map(|(_, texture)| texture),
                 now,
             },
         );
@@ -1021,6 +1034,25 @@ impl VidCraftApp {
             if output.drag_released && self.seek_drag_resume.take().unwrap_or(false) {
                 let _ = self.player.play();
             }
+        }
+        // Hover thumbnail for the tooltip (decoded off the playback path).
+        if let Some(time) = output.tooltip_time {
+            let bucket = thumbnail::bucket_for(time, duration);
+            if self.hover_thumbnail.as_ref().map(|(b, _)| *b) != Some(bucket) {
+                self.hover_thumbnail = None;
+            }
+            if self.hover_thumbnail.is_none() {
+                if let Some(path) = self.current_media_path() {
+                    if let Some(texture) =
+                        self.thumbnails
+                            .texture_for(ui.ctx(), Path::new(&path), time, duration)
+                    {
+                        self.hover_thumbnail = Some((bucket, texture));
+                    }
+                }
+            }
+        } else {
+            self.hover_thumbnail = None;
         }
         // Offer to start over when the file resumes at a remembered position.
         if let Some(position) = self.resume_offer {
@@ -1273,6 +1305,7 @@ impl VidCraftApp {
         self.resume_check_pending = true;
         self.last_resume_save = Instant::now();
         self.seek_drag_resume = None;
+        self.hover_thumbnail = None;
     }
 
     /// Apply the selection rules to the current track list.
@@ -1491,6 +1524,8 @@ impl eframe::App for VidCraftApp {
         if self.player.process_events() {
             ui.ctx().request_repaint();
         }
+        // Thumbnail decoder results arrive asynchronously.
+        self.thumbnails.poll(ui.ctx());
         let mut events_time = events_start.elapsed();
         // A new file was loaded: apply its saved subtitle choice, delay and
         // encoding, then resolve the default track.

@@ -27,6 +27,8 @@ mod ui;
 mod settings;
 mod subtitle;
 mod resume;
+mod thumbnail;
+mod file_id;
 
 
 /// Parsed command line.

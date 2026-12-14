@@ -22,6 +22,7 @@ pub type mpv_format = i32;
 pub const MPV_EVENT_NONE: mpv_event_id = 0;
 pub const MPV_EVENT_END_FILE: mpv_event_id = 7;
 pub const MPV_EVENT_FILE_LOADED: mpv_event_id = 8;
+pub const MPV_EVENT_PLAYBACK_RESTART: mpv_event_id = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: mpv_event_id = 22;
 
 // End-file reasons (client.h).

@@ -600,6 +600,8 @@ pub struct SeekBarInput<'a> {
     pub disabled_hint: Option<&'a str>,
     /// Show the remaining time instead of the elapsed time.
     pub show_remaining: bool,
+    /// Hover thumbnail for the tooltip, if one is cached.
+    pub thumbnail: Option<&'a egui::TextureHandle>,
     pub now: Instant,
 }
 
@@ -616,6 +618,8 @@ pub struct SeekBarOutput {
     pub toggle_remaining: bool,
     /// The slider currently holds keyboard focus (the panel must not hide).
     pub focused: bool,
+    /// Time under the tooltip this frame (thumbnail lookup for the app).
+    pub tooltip_time: Option<f64>,
     /// A drag just began: the app pauses and remembers the play state.
     pub drag_started: bool,
     /// The exact seek comes from releasing a drag: the app restores playback.
@@ -729,6 +733,7 @@ fn show_seek_tooltip(
     anchor: Pos2,
     time: f64,
     chapters: &[ChapterMark],
+    thumbnail: Option<&egui::TextureHandle>,
 ) {
     let time_text = format_time_fixed(time);
     let chapter = chapter_at(chapters, time).filter(|chapter| !chapter.title.is_empty());
@@ -749,8 +754,9 @@ fn show_seek_tooltip(
             .unwrap_or(0.0);
         (time_width, title_width)
     });
-    let width = (time_width.max(title_width) + 12.0).min(312.0);
-    let height = if chapter.is_some() { 34.0 } else { 20.0 };
+    let image_size = thumbnail.map(|texture| texture.size_vec2()).unwrap_or_default();
+    let width = (time_width.max(title_width).max(image_size.x) + 12.0).min(312.0);
+    let height = image_size.y + if chapter.is_some() { 34.0 } else { 20.0 };
     let screen = ctx.content_rect();
     let min_x = screen.left() + 4.0;
     let max_x = (screen.right() - width - 4.0).max(min_x);
@@ -766,6 +772,9 @@ fn show_seek_tooltip(
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
+                    if let Some(texture) = thumbnail {
+                        ui.add(egui::Image::from_texture(texture));
+                    }
                     ui.label(egui::RichText::new(time_text).monospace());
                     if let Some(chapter) = chapter {
                         ui.label(egui::RichText::new(&chapter.title).small());
@@ -1015,7 +1024,14 @@ pub fn seek_bar_ui_ex(
             };
             if seeking {
                 if let Some((x, time)) = tooltip {
-                    show_seek_tooltip(ui.ctx(), Pos2::new(x, rect.top()), time, input.chapters);
+                    output.tooltip_time = Some(time);
+                    show_seek_tooltip(
+                        ui.ctx(),
+                        Pos2::new(x, rect.top()),
+                        time,
+                        input.chapters,
+                        input.thumbnail,
+                    );
                 }
             }
         } else if let Some(hint) = input.disabled_hint {
@@ -1424,6 +1440,7 @@ mod tests {
                     enabled: true,
                     disabled_hint: None,
                     show_remaining: false,
+                    thumbnail: None,
                     now: Instant::now(),
                 },
             );

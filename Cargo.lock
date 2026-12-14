@@ -3369,6 +3369,7 @@ dependencies = [
  "egui-file-dialog",
  "egui_glow",
  "glow",
+ "image",
  "tiny-skia-path 0.12.0",
  "usvg",
 ]
