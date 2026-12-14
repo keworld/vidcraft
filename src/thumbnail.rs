@@ -1130,6 +1130,22 @@ mod tests {
             assert!(generated.thumbnail.is_some(), "decode {}", generated.key);
         }
         eprintln!("10 thumbnails in {:?}", start.elapsed());
+        // Per-image latency once the workers are warm.
+        for index in 10..15 {
+            push_probe_requests(
+                &shared,
+                vec![Request {
+                    key: format!("probe-{index}"),
+                    path: std::env::var("PV_THUMB_PROBE").unwrap(),
+                    time: 0.2 + index as f64 * 0.2,
+                    exact: false,
+                    bucket: index,
+                }],
+            );
+            let started = Instant::now();
+            let _ = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            eprintln!("single thumbnail in {:?}", started.elapsed());
+        }
         stop_probe_workers(&shared, &stop, handles);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1157,6 +1173,26 @@ mod tests {
         // Unknown keys are ignored.
         queue.boost(vec![request("zz")]);
         assert_eq!(queue.preload.len(), 5);
+    }
+
+    #[test]
+    #[ignore = "manual probe: prints PNG encode/decode cost"]
+    fn probe_png_cost() {
+        let rgba = image::RgbaImage::from_raw(THUMB_WIDTH, THUMB_WIDTH * 9 / 16, vec![128u8; (THUMB_WIDTH * THUMB_WIDTH * 9 / 16 * 4) as usize]).unwrap();
+        let mut bytes = Vec::new();
+        let start = Instant::now();
+        for _ in 0..100 {
+            bytes.clear();
+            image::DynamicImage::ImageRgba8(rgba.clone())
+                .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .unwrap();
+        }
+        eprintln!("png encode x100: {:?}", start.elapsed());
+        let start = Instant::now();
+        for _ in 0..100 {
+            let _ = image::load_from_memory(&bytes).unwrap();
+        }
+        eprintln!("png decode x100: {:?}", start.elapsed());
     }
 
     #[test]
