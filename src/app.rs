@@ -26,6 +26,7 @@ use crate::ui::context_menu::{self, ContextMenuState};
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
 use crate::ui::dialogs::{self, DialogsState};
 use crate::ui::playlist_panel::{self, PlaylistPanelState, PlaylistRequest};
+use crate::ui::seek_bar;
 use crate::ui::title_bar::TitleBarState;
 use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
 use crate::ui_state::{self, UiState, UiValue};
@@ -67,7 +68,8 @@ pub struct VidCraftApp {
     gl: Option<Arc<glow::Context>>,
     proc_address: Option<ProcAddress>,
     gesture: ClickGestureRecognizer,
-    last_seek_emit: Option<Instant>,
+    seek_bar: seek_bar::SeekBarState,
+    seek_queue: seek_bar::SeekQueue,
     ab_loop: Option<crate::ui::seek_bar::AbLoop>,
     zoom: f64,
     title_bar_state: TitleBarState,
@@ -107,6 +109,17 @@ pub struct VidCraftApp {
 const ZOOM_STEP: f64 = 1.25;
 /// Bounds of the zoom factor (1.0 = fit).
 const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
+
+/// Seek actions handled by the keyboard shortcut layer. The ids are bound in
+/// the action table, so every key is rebindable through `shortcuts/<id>`.
+const SEEK_ACTION_IDS: &[&str] = &[
+    "playback.seekBack5",
+    "playback.seekForward5",
+    "playback.seekBack1",
+    "playback.seekForward1",
+    "playback.seekStart",
+    "playback.seekEnd",
+];
 
 fn shuffle_seed() -> u32 {
     std::time::SystemTime::now()
@@ -179,7 +192,8 @@ impl VidCraftApp {
             gl: None,
             proc_address: None,
             gesture: ClickGestureRecognizer::new(),
-            last_seek_emit: None,
+            seek_bar: seek_bar::SeekBarState::default(),
+            seek_queue: seek_bar::SeekQueue::default(),
             ab_loop: None,
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
@@ -520,6 +534,12 @@ impl VidCraftApp {
                 "playback.seekPlus10" => {
                     let _ = self.player.seek_relative(10.0, false);
                 }
+                "playback.seekBack5" => self.seek_by(-5.0),
+                "playback.seekForward5" => self.seek_by(5.0),
+                "playback.seekBack1" => self.seek_by(-1.0),
+                "playback.seekForward1" => self.seek_by(1.0),
+                "playback.seekStart" => self.seek_to_exact(0.0),
+                "playback.seekEnd" => self.seek_to_exact(self.player.duration()),
                 "audio.volumeUp" => self.step_volume(1),
                 "audio.volumeDown" => self.step_volume(-1),
                 "subtitle.next" => {
@@ -895,21 +915,56 @@ impl VidCraftApp {
     /// Contents shared by the stacked panel and the overlay area: the seek bar
     /// above the transport row, then volume/mute handling.
     fn control_panel_contents(&mut self, ui: &mut egui::Ui, now: Instant) {
-        let seek_step = self.settings.get_f64("playback/seekStep").unwrap_or(10.0);
-        if let Some(request) = crate::ui::seek_bar::seek_bar_ui(
+        let duration = self.player.duration();
+        let known = duration.is_finite() && duration > 0.0;
+        let seekable = self.player.is_seekable();
+        let enabled = known && seekable;
+        let disabled_hint = if !known {
+            "Unknown duration"
+        } else if !seekable {
+            "This file cannot be seeked"
+        } else {
+            ""
+        };
+        let config = self.seek_config();
+        // While dragging the thumb follows the pointer and engine updates are
+        // ignored (spec C2); pending shortcuts show their target too.
+        let display_position = self
+            .seek_bar
+            .preview()
+            .or_else(|| self.seek_queue.target())
+            .unwrap_or_else(|| self.player.position());
+        let show_remaining = self.ui_state.bool(ui_state::SHOW_REMAINING);
+        let output = seek_bar::seek_bar_ui_ex(
             ui,
-            self.player.position(),
-            self.player.duration(),
-            self.ab_loop,
-            seek_step,
-        ) {
-            let throttle = std::time::Duration::from_millis(250);
-            if request.immediate
-                || crate::ui::seek_bar::should_emit(self.last_seek_emit, now, throttle)
-            {
-                self.last_seek_emit = Some(now);
-                let _ = self.player.seek_absolute(request.target, false);
-            }
+            &mut self.seek_bar,
+            seek_bar::SeekBarInput {
+                position: display_position,
+                duration,
+                ab: self.ab_loop,
+                chapters: &[],
+                config,
+                enabled,
+                disabled_hint: if enabled { None } else { Some(disabled_hint) },
+                show_remaining,
+                now,
+            },
+        );
+        if output.toggle_remaining {
+            let next = !show_remaining;
+            self.ui_state
+                .set(ui_state::SHOW_REMAINING, UiValue::Bool(next));
+        }
+        if let Some(origin) = output.cancel_restore {
+            self.seek_queue.cancel();
+            let _ = self.player.seek_absolute(origin, false);
+        }
+        if let Some(target) = output.preview {
+            self.seek_queue.request(target);
+        }
+        if let Some(target) = output.commit {
+            self.seek_queue.cancel();
+            self.seek_to_exact(target);
         }
         let playing = self.player.state() == PlaybackState::Playing;
         let changes = crate::ui::transport_panel::transport_panel(
@@ -931,6 +986,63 @@ impl VidCraftApp {
             self.settings.set("mute", mute);
             let _ = self.settings.save();
         }
+    }
+
+    /// Seek bar thresholds: wheel step and drag throttle from settings, the
+    /// rest from the spec defaults (single source: SeekBarConfig).
+    fn seek_config(&self) -> seek_bar::SeekBarConfig {
+        seek_bar::SeekBarConfig {
+            wheel_step: self.settings.get_f64("playback/seekStep").unwrap_or(5.0),
+            drag_throttle: Duration::from_millis(
+                self.settings
+                    .get_int("playback/seekThrottleMs")
+                    .unwrap_or(250)
+                    .max(0) as u64,
+            ),
+            ..seek_bar::SeekBarConfig::default()
+        }
+    }
+
+    /// One pending seek at a time: while a seek runs, only the newest target
+    /// is kept; intermediates are dropped (spec 4.3).
+    fn pump_seek_queue(&mut self, now: Instant) {
+        let throttle = if self.seek_bar.is_dragging() {
+            self.seek_config().drag_throttle
+        } else {
+            Duration::ZERO
+        };
+        if let Some(target) = self
+            .seek_queue
+            .poll(self.player.position(), now, throttle)
+        {
+            let keyframes = self.seek_bar.is_dragging();
+            if self.player.seek_absolute(target, keyframes).is_err() {
+                self.notify_error("Seek failed");
+            }
+        }
+    }
+
+    /// Exact seek with the spec's end guard; a failed command restores the
+    /// engine position and reports concisely.
+    fn seek_to_exact(&mut self, target: f64) {
+        let duration = self.player.duration();
+        let target = seek_bar::clamp_seek_target(target, duration);
+        let previous = self.player.position();
+        if self.player.seek_absolute(target, false).is_err() {
+            let _ = self.player.seek_absolute(previous, false);
+            self.notify_error("Seek failed");
+        }
+    }
+
+    /// Relative seek accumulated from the newest pending target, so quick
+    /// repeated presses add up instead of restarting from the display.
+    fn seek_by(&mut self, delta: f64) {
+        let duration = self.player.duration();
+        if !duration.is_finite() || duration <= 0.0 {
+            return;
+        }
+        self.seek_queue
+            .request_step(self.player.position(), delta, duration);
     }
 
     // ----- subtitles ----------------------------------------------------------
@@ -1118,10 +1230,9 @@ impl VidCraftApp {
         }
     }
 
-    /// Dispatch the subtitle actions bound in the shortcut table. Only
-    /// subtitle ids are handled here, so the pre-existing unwired shortcuts of
-    /// other actions are untouched.
-    fn handle_subtitle_shortcuts(&mut self, ctx: &egui::Context) {
+    /// Dispatch the subtitle and seek actions bound in the shortcut table
+    /// (all rebindable through `shortcuts/<id>` settings).
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input()
             || self.dialogs.any_open()
             || self.dialog_purpose.is_some()
@@ -1130,7 +1241,7 @@ impl VidCraftApp {
         }
         let mut candidates = Vec::new();
         for (id, specs) in crate::shortcuts::bindings_with_overrides(&self.settings) {
-            if !id.starts_with("subtitle.") {
+            if !(id.starts_with("subtitle.") || SEEK_ACTION_IDS.contains(&id.as_str())) {
                 continue;
             }
             for spec in specs {
@@ -1202,7 +1313,7 @@ impl eframe::App for VidCraftApp {
             self.subtitle_refresh = false;
             self.refresh_subtitle_ui();
         }
-        self.handle_subtitle_shortcuts(ui.ctx());
+        self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
         // request_repaint from their threads); autohide schedules its own
         // deadline. Notifications are kept in the model but never displayed.
@@ -1563,6 +1674,7 @@ impl eframe::App for VidCraftApp {
         self.pump_jobs();
         events_time += jobs_start.elapsed();
         self.run_commands(ui.ctx());
+        self.pump_seek_queue(now);
         self.sync_checkable_effects(ui.ctx());
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());

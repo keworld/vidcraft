@@ -1,5 +1,9 @@
 //! VLC-style seek bar: pure math + egui drawing (port of SeekSlider).
 //! Groove 4/6 px, handle 12 px, drag throttle ~250 ms, hover bubble, A-B markers.
+//!
+//! `seek_bar_ui_ex` is the spec-compliant widget (track 4/8 px, 26 px hit area,
+//! drag state machine, time labels, chapter ticks, A-B region, keyboard and
+//! accessibility). The original helpers stay untouched for API compatibility.
 
 use std::time::{Duration, Instant};
 
@@ -157,6 +161,627 @@ pub fn seek_bar_ui(
     request
 }
 
+// ----- spec-compliant seek bar (SB-01..SB-15) ------------------------------
+
+/// Track height at rest (spec SB-01).
+pub const TRACK_HEIGHT: f32 = 4.0;
+/// Track height while hovered or dragged.
+pub const TRACK_HOVER_HEIGHT: f32 = 8.0;
+/// Minimum pointer hit area (spec: at least 24 px).
+pub const HIT_HEIGHT: f32 = 26.0;
+/// Thumb radius at rest and while hovered/dragged.
+pub const THUMB_RADIUS: f32 = 6.0;
+pub const THUMB_RADIUS_ACTIVE: f32 = 8.0;
+/// Distance kept from the end so seeking to the end stops on the last frame
+/// instead of ending the file (spec §5: "Tua đến cuối").
+pub const END_GUARD_SECONDS: f64 = 0.05;
+/// Chapter ticks closer than this on screen are merged (spec §5).
+pub const CHAPTER_MERGE_PX: f32 = 4.0;
+
+/// Configurable thresholds of the seek bar. The app fills them from settings;
+/// the defaults match the specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeekBarConfig {
+    pub wheel_step: f64,
+    pub drag_throttle: Duration,
+    pub page_step: f64,
+    pub track_height: f32,
+    pub track_hover_height: f32,
+}
+
+impl Default for SeekBarConfig {
+    fn default() -> Self {
+        Self {
+            wheel_step: 5.0,
+            drag_throttle: Duration::from_millis(250),
+            page_step: 60.0,
+            track_height: TRACK_HEIGHT,
+            track_hover_height: TRACK_HOVER_HEIGHT,
+        }
+    }
+}
+
+/// One chapter marker on the bar. `time` is in seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterMark {
+    pub time: f64,
+    pub title: String,
+}
+
+/// Pointer x -> [0, 1] fraction over the track (spec 4.1).
+pub fn pointer_fraction(x: f32, left: f32, width: f32) -> f32 {
+    if !width.is_finite() || width <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    ((x - left) / width).clamp(0.0, 1.0)
+}
+
+/// Pointer x -> target time inside `rect`.
+pub fn target_from_pointer(x: f32, rect: Rect, duration: f64) -> f64 {
+    position_from_fraction(pointer_fraction(x, rect.min.x, rect.width()), duration)
+}
+
+/// Clamp a seek target so the end of the file stays the last frame instead of
+/// closing the file.
+pub fn clamp_seek_target(target: f64, duration: f64) -> f64 {
+    if !target.is_finite() {
+        return 0.0;
+    }
+    if !duration.is_finite() || duration <= 0.0 {
+        return target.max(0.0);
+    }
+    target.clamp(0.0, (duration - END_GUARD_SECONDS).max(0.0))
+}
+
+/// Fixed-width time label: `MM:SS` under an hour, `H:MM:SS` from an hour.
+pub fn format_time_fixed(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "00:00".to_string();
+    }
+    let total = seconds as u64;
+    let secs = total % 60;
+    let minutes = (total / 60) % 60;
+    let hours = total / 3600;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
+    }
+}
+
+/// Time left, as the toggled label shows it (`-MM:SS`).
+pub fn format_remaining(position: f64, duration: f64) -> String {
+    let remaining = (duration - position).max(0.0);
+    format!("-{}", format_time_fixed(remaining))
+}
+
+/// Target after a relative step, clamped to the media and to the end guard.
+pub fn step_target(base: f64, delta: f64, duration: f64) -> f64 {
+    clamp_seek_target(base + delta, duration)
+}
+
+/// Target for a digit key (0 = 0 %, 9 = 90 %) or None without a duration.
+pub fn percent_target(digit: u32, duration: f64) -> Option<f64> {
+    if digit > 9 || !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    Some(clamp_seek_target(duration * f64::from(digit) / 10.0, duration))
+}
+
+/// Vertical drag precision factor: 1 at the bar, smaller farther away, never
+/// below 5 % (spec SB-15, bounded).
+pub fn precision_factor(vertical_distance: f32) -> f32 {
+    let distance = if vertical_distance.is_finite() {
+        vertical_distance.abs()
+    } else {
+        0.0
+    };
+    (1.0 / (1.0 + distance / 40.0)).clamp(0.05, 1.0)
+}
+
+/// Merge marker fractions closer than `min_px` on a track `width` px wide.
+pub fn group_markers(fractions: &[f32], width: f32, min_px: f32) -> Vec<f32> {
+    let mut sorted: Vec<f32> = fractions
+        .iter()
+        .copied()
+        .filter(|f| f.is_finite())
+        .map(|f| f.clamp(0.0, 1.0))
+        .collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<f32> = Vec::new();
+    let mut last_seen: Option<f32> = None;
+    for fraction in sorted {
+        let close = last_seen.is_some_and(|last| (fraction - last) * width < min_px);
+        last_seen = Some(fraction);
+        if !close {
+            out.push(fraction);
+        }
+    }
+    out
+}
+
+/// Chapter containing `time` (the last chapter starting at or before it).
+pub fn chapter_at(chapters: &[ChapterMark], time: f64) -> Option<&ChapterMark> {
+    chapters
+        .iter()
+        .filter(|chapter| chapter.time <= time + f64::EPSILON)
+        .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// Drag state machine (Idle/Dragging, spec 4.2). Owned by the app; the widget
+/// updates it and returns throttled previews plus the exact target on release.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Drag {
+    origin: f64,
+    last_fraction: f32,
+    preview: f64,
+    last_emit: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SeekBarState {
+    drag: Option<Drag>,
+}
+
+impl SeekBarState {
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Thumb position while dragging (overrides engine updates, spec C2).
+    pub fn preview(&self) -> Option<f64> {
+        self.drag.map(|drag| drag.preview)
+    }
+
+    /// Position before the drag, for Esc cancellation.
+    pub fn origin(&self) -> Option<f64> {
+        self.drag.map(|drag| drag.origin)
+    }
+
+    pub fn begin(&mut self, origin: f64, press_fraction: f32) {
+        self.drag = Some(Drag {
+            origin,
+            last_fraction: press_fraction,
+            preview: origin,
+            last_emit: None,
+        });
+    }
+
+    /// Move the drag: incremental, scaled down the farther the pointer is from
+    /// the bar. Returns a throttled keyframe preview target.
+    pub fn update(
+        &mut self,
+        pointer_fraction: f32,
+        vertical_distance: f32,
+        duration: f64,
+        now: Instant,
+        throttle: Duration,
+    ) -> Option<f64> {
+        let drag = self.drag.as_mut()?;
+        let factor = precision_factor(vertical_distance);
+        let delta = (pointer_fraction - drag.last_fraction) * factor;
+        drag.last_fraction = pointer_fraction;
+        let duration = duration.max(0.0);
+        drag.preview = (drag.preview + f64::from(delta) * duration).clamp(0.0, duration);
+        if should_emit(drag.last_emit, now, throttle) {
+            drag.last_emit = Some(now);
+            Some(clamp_seek_target(drag.preview, duration))
+        } else {
+            None
+        }
+    }
+
+    /// Release: the exact target of a finished drag.
+    pub fn finish(&mut self) -> Option<f64> {
+        self.drag.take().map(|drag| drag.preview)
+    }
+
+    /// Esc: drop the drag and return the position to restore.
+    pub fn cancel(&mut self) -> Option<f64> {
+        self.drag.take().map(|drag| drag.origin)
+    }
+}
+
+/// One in-flight seek plus the latest target; intermediate targets are
+/// dropped so the engine queue cannot fill up (spec 4.3).
+#[derive(Debug, Clone, Default)]
+pub struct SeekQueue {
+    pending: Option<f64>,
+    in_flight: Option<(f64, Instant)>,
+    last_emit: Option<Instant>,
+}
+
+impl SeekQueue {
+    pub fn request(&mut self, target: f64) {
+        self.pending = Some(target);
+    }
+
+    /// Accumulate a relative step from the newest target (pending or running),
+    /// falling back to `position`. Returns the new target. Repeated presses
+    /// therefore add up even while a seek is still running.
+    pub fn request_step(&mut self, position: f64, delta: f64, duration: f64) -> f64 {
+        let base = self.target().unwrap_or(position);
+        let target = step_target(base, delta, duration);
+        self.request(target);
+        target
+    }
+
+    /// Newest known target: pending, else the one already running, else None.
+    /// Repeated key presses accumulate from this, not from the display.
+    pub fn target(&self) -> Option<f64> {
+        self.pending.or(self.in_flight.map(|(target, _)| target))
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        self.in_flight = None;
+    }
+
+    pub fn take_pending(&mut self) -> Option<f64> {
+        self.pending.take()
+    }
+
+    /// The next seek to send, if any: at most one in flight.
+    pub fn poll(&mut self, position: f64, now: Instant, throttle: Duration) -> Option<f64> {
+        if let Some((target, sent)) = self.in_flight {
+            let settled = (position - target).abs() <= 0.5
+                || now.duration_since(sent) >= Duration::from_millis(500);
+            if !settled {
+                return None;
+            }
+            self.in_flight = None;
+        }
+        let target = self.pending?;
+        if should_emit(self.last_emit, now, throttle) {
+            self.pending = None;
+            self.last_emit = Some(now);
+            self.in_flight = Some((target, now));
+            Some(target)
+        } else {
+            None
+        }
+    }
+}
+
+/// Everything the extended widget reads this frame.
+pub struct SeekBarInput<'a> {
+    pub position: f64,
+    pub duration: f64,
+    pub ab: Option<AbLoop>,
+    pub chapters: &'a [ChapterMark],
+    pub config: SeekBarConfig,
+    /// Known duration and a seekable file.
+    pub enabled: bool,
+    /// Why the bar is disabled (shown as a tooltip).
+    pub disabled_hint: Option<&'a str>,
+    /// Show the remaining time instead of the elapsed time.
+    pub show_remaining: bool,
+    pub now: Instant,
+}
+
+/// What the user did on the bar this frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SeekBarOutput {
+    /// Throttled keyframe preview while dragging.
+    pub preview: Option<f64>,
+    /// Exact seek (click, release, wheel).
+    pub commit: Option<f64>,
+    /// Drag cancelled with Esc: seek back to this position.
+    pub cancel_restore: Option<f64>,
+    /// The time label was clicked.
+    pub toggle_remaining: bool,
+}
+
+fn paint_seek_track(
+    painter: &egui::Painter,
+    rect: Rect,
+    value: f32,
+    height: f32,
+    visuals: &egui::Visuals,
+    enabled: bool,
+    input: &SeekBarInput<'_>,
+) {
+    let ab = input.ab;
+    let chapters = input.chapters;
+    let duration = input.duration;
+    let height = height.clamp(2.0, rect.height());
+    let y = rect.center().y - height / 2.0..=rect.center().y + height / 2.0;
+    let track = Rect::from_x_y_ranges(rect.x_range(), y.clone());
+    painter.rect_filled(track, height / 2.0, Color32::from_gray(if enabled { 60 } else { 45 }));
+
+    if let Some(ab) = ab {
+        let (a, b) = ab_markers(ab, duration);
+        for mark in [a, b].into_iter().flatten() {
+            let x = rect.min.x + rect.width() * mark;
+            painter.line_segment(
+                [
+                    Pos2::new(x, rect.min.y),
+                    Pos2::new(x, rect.max.y),
+                ],
+                Stroke::new(2.0, Color32::YELLOW),
+            );
+        }
+    }
+
+    let elapsed = Rect::from_x_y_ranges(
+        rect.min.x..=rect.min.x + rect.width() * value.clamp(0.0, 1.0),
+        y,
+    );
+    painter.rect_filled(
+        elapsed,
+        height / 2.0,
+        if enabled {
+            visuals.selection.bg_fill
+        } else {
+            Color32::from_gray(75)
+        },
+    );
+
+    let fractions: Vec<f32> = chapters
+        .iter()
+        .map(|chapter| fraction(chapter.time, duration))
+        .collect();
+    for marker in group_markers(&fractions, rect.width(), CHAPTER_MERGE_PX) {
+        let x = rect.min.x + rect.width() * marker;
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.center().y - 7.0),
+                Pos2::new(x, rect.center().y + 7.0),
+            ],
+            Stroke::new(1.0, visuals.weak_text_color()),
+        );
+    }
+}
+
+/// Draw the spec-compliant seek bar plus its time labels. Returns what the
+/// user did; the caller owns seeking, throttling and pending targets.
+pub fn seek_bar_ui_ex(
+    ui: &mut egui::Ui,
+    state: &mut SeekBarState,
+    input: SeekBarInput<'_>,
+) -> SeekBarOutput {
+    let mut output = SeekBarOutput::default();
+    let duration = if input.duration.is_finite() && input.duration > 0.0 {
+        input.duration
+    } else {
+        0.0
+    };
+    let known = duration > 0.0;
+    let enabled = input.enabled && known;
+    let visuals = ui.visuals().clone();
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let font = egui::FontId::monospace(12.0);
+        let text_color = visuals.text_color();
+        // Reserve the widest label so the track never shifts.
+        let label_width = ui
+            .painter()
+            .layout_no_wrap("-00:00:00".to_owned(), font.clone(), text_color)
+            .size()
+            .x
+            + 2.0;
+        let total_text = if known {
+            format_time_fixed(duration)
+        } else {
+            "--:--".to_string()
+        };
+        let total_width = ui
+            .painter()
+            .layout_no_wrap(total_text.clone(), font.clone(), text_color)
+            .size()
+            .x;
+        let current_text = if input.show_remaining && known {
+            format_remaining(input.position, duration)
+        } else {
+            format_time_fixed(input.position)
+        };
+
+        let label_sense = if known {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (current_rect, current_response) =
+            ui.allocate_exact_size(egui::vec2(label_width, HIT_HEIGHT), label_sense);
+        ui.painter().text(
+            current_rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            &current_text,
+            font.clone(),
+            text_color,
+        );
+        if current_response.clicked() {
+            output.toggle_remaining = true;
+        }
+        if known {
+            current_response.on_hover_text("Click to switch elapsed/remaining");
+        }
+
+        let track_width =
+            (ui.available_width() - total_width - ui.spacing().item_spacing.x).max(1.0);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(track_width, HIT_HEIGHT),
+            if enabled {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+
+        if enabled {
+            if response.clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    output.commit =
+                        Some(clamp_seek_target(target_from_pointer(pos.x, rect, duration), duration));
+                }
+            }
+            if response.drag_started() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let origin = state.preview().unwrap_or(input.position);
+                    // The drag may start after the pointer moved: use where the
+                    // press happened so the first delta is not lost.
+                    let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    state.begin(origin, pointer_fraction(press.x, rect.min.x, rect.width()));
+                    response.request_focus();
+                }
+            }
+            if response.dragged() && !state.is_dragging() {
+                // A press that became a drag without a start frame.
+                if let Some(pos) = response.interact_pointer_pos() {
+                    state.begin(input.position, pointer_fraction(pos.x, rect.min.x, rect.width()));
+                }
+            }
+            if response.dragged() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let vertical = (pos.y - rect.center().y).abs();
+                    if let Some(preview) = state.update(
+                        pointer_fraction(pos.x, rect.min.x, rect.width()),
+                        vertical,
+                        duration,
+                        input.now,
+                        input.config.drag_throttle,
+                    ) {
+                        output.preview = Some(preview);
+                    }
+                }
+            }
+            if state.is_dragging()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                output.cancel_restore = state.cancel();
+            }
+            if response.drag_stopped() {
+                if let Some(target) = state.finish() {
+                    output.commit = Some(clamp_seek_target(target, duration));
+                }
+            }
+            if !state.is_dragging() && response.hovered() {
+                let notches = crate::ui::wheel::notches(ui, response.id);
+                if notches != 0 {
+                    output.commit = Some(step_target(
+                        input.position,
+                        f64::from(notches) * input.config.wheel_step,
+                        duration,
+                    ));
+                }
+            }
+            if response.has_focus() && !state.is_dragging() {
+                let pressed = |ui: &mut egui::Ui, key: egui::Key| {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
+                };
+                if pressed(ui, egui::Key::ArrowUp) {
+                    output.commit = Some(step_target(input.position, input.config.page_step, duration));
+                } else if pressed(ui, egui::Key::ArrowDown) {
+                    output.commit = Some(step_target(input.position, -input.config.page_step, duration));
+                } else {
+                    let digits = [
+                        (0, egui::Key::Num0),
+                        (1, egui::Key::Num1),
+                        (2, egui::Key::Num2),
+                        (3, egui::Key::Num3),
+                        (4, egui::Key::Num4),
+                        (5, egui::Key::Num5),
+                        (6, egui::Key::Num6),
+                        (7, egui::Key::Num7),
+                        (8, egui::Key::Num8),
+                        (9, egui::Key::Num9),
+                    ];
+                    for (digit, key) in digits {
+                        if pressed(ui, key) {
+                            output.commit = percent_target(digit, duration);
+                            break;
+                        }
+                    }
+                }
+            }
+            if response.clicked() || response.drag_started() {
+                response.request_focus();
+            }
+        }
+
+        let hovered_or_dragging = response.hovered() || state.is_dragging();
+        let track_height = if hovered_or_dragging {
+            input.config.track_hover_height
+        } else {
+            input.config.track_height
+        };
+        let display = state.preview().unwrap_or(input.position);
+        let value = fraction(display, duration);
+        paint_seek_track(
+            ui.painter(),
+            rect,
+            value,
+            track_height,
+            &visuals,
+            enabled,
+            &input,
+        );
+        if enabled {
+            let radius = if hovered_or_dragging {
+                THUMB_RADIUS_ACTIVE
+            } else {
+                THUMB_RADIUS
+            };
+            ui.painter().circle_filled(
+                Pos2::new(rect.min.x + rect.width() * value, rect.center().y),
+                radius,
+                Color32::WHITE,
+            );
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(1.0),
+                3.0,
+                Stroke::new(1.5, visuals.selection.stroke.color),
+                egui::StrokeKind::Outside,
+            );
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::slider(
+                enabled,
+                f64::from(value),
+                format!(
+                    "{} / {}",
+                    format_time_fixed(input.position),
+                    format_time_fixed(duration)
+                ),
+            )
+        });
+        if enabled {
+            let hover_target = response
+                .hover_pos()
+                .map(|pos| target_from_pointer(pos.x, rect, duration));
+            response.on_hover_ui(|ui| {
+                if let Some(target) = hover_target {
+                    ui.label(format_time_fixed(target));
+                    if let Some(chapter) = chapter_at(input.chapters, target) {
+                        if !chapter.title.is_empty() {
+                            ui.label(&chapter.title);
+                        }
+                    }
+                }
+            });
+        } else if let Some(hint) = input.disabled_hint {
+            response.on_hover_text(hint);
+        }
+
+        let (total_rect, _) = ui.allocate_exact_size(
+            egui::vec2(total_width, HIT_HEIGHT),
+            egui::Sense::hover(),
+        );
+        ui.painter().text(
+            total_rect.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            &total_text,
+            font,
+            text_color,
+        );
+    });
+
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +839,290 @@ mod tests {
         let (a, b) = ab_markers(AbLoop { a: 8.0, b: Some(5.0) }, 10.0);
         assert_eq!((a, b), (Some(0.8), None));
         assert_eq!(ab_markers(AbLoop { a: 2.0, b: Some(8.0) }, 0.0), (None, None));
+    }
+
+    #[test]
+    fn fixed_time_formatting_is_zero_padded_and_stable() {
+        assert_eq!(format_time_fixed(0.0), "00:00");
+        assert_eq!(format_time_fixed(9.9), "00:09");
+        assert_eq!(format_time_fixed(65.0), "01:05");
+        assert_eq!(format_time_fixed(3599.0), "59:59");
+        assert_eq!(format_time_fixed(3661.0), "1:01:01");
+        assert_eq!(format_time_fixed(-1.0), "00:00");
+        assert_eq!(format_time_fixed(f64::NAN), "00:00");
+        // The label keeps its width between the two forms.
+        assert_eq!(format_time_fixed(59.5).len(), format_time_fixed(60.0).len());
+        assert_eq!(format_remaining(10.0, 60.0), "-00:50");
+        assert_eq!(format_remaining(70.0, 60.0), "-00:00");
+    }
+
+    #[test]
+    fn pointer_mapping_is_clamped_and_one_pixel_tolerant() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 26.0));
+        // Middle of the bar -> 50 % of a 100 s file, within one frame/one px.
+        let middle = target_from_pointer(500.0, rect, 100.0);
+        assert!((middle - 50.0).abs() <= 100.0 / 1000.0);
+        let one_px = target_from_pointer(501.0, rect, 100.0);
+        assert!((one_px - middle).abs() <= 0.1 + f64::EPSILON);
+        // Out-of-bounds pointers clamp to the ends.
+        assert_eq!(target_from_pointer(-50.0, rect, 100.0), 0.0);
+        assert_eq!(target_from_pointer(2000.0, rect, 100.0), 100.0);
+        assert_eq!(pointer_fraction(500.0, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn thumb_position_survives_a_resize() {
+        // The same time maps to the same fraction at any track width.
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 26.0));
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 26.0));
+        let at = |rect: Rect, seconds: f64| fraction(seconds, 300.0) * rect.width();
+        assert_eq!(at(narrow, 150.0), 100.0);
+        assert_eq!(at(wide, 150.0), 600.0);
+        assert_eq!(
+            target_from_pointer(600.0, wide, 300.0),
+            target_from_pointer(100.0, narrow, 300.0)
+        );
+    }
+
+    #[test]
+    fn seeking_to_the_end_keeps_the_last_frame() {
+        assert_eq!(clamp_seek_target(60.0, 60.0), 60.0 - END_GUARD_SECONDS);
+        assert_eq!(clamp_seek_target(100.0, 60.0), 60.0 - END_GUARD_SECONDS);
+        assert_eq!(clamp_seek_target(10.0, 60.0), 10.0);
+        assert_eq!(clamp_seek_target(-4.0, 60.0), 0.0);
+        // Unknown duration: only the lower bound applies.
+        assert_eq!(clamp_seek_target(10.0, 0.0), 10.0);
+        assert_eq!(clamp_seek_target(f64::NAN, 60.0), 0.0);
+    }
+
+    #[test]
+    fn five_quick_arrow_steps_advance_25_seconds() {
+        let mut queue = SeekQueue::default();
+        let mut last = 0.0;
+        for _ in 0..5 {
+            last = queue.request_step(0.0, 5.0, 1000.0);
+        }
+        assert_eq!(last, 25.0);
+        assert_eq!(queue.target(), Some(25.0));
+        // A running seek counts as the base too: the presses add up from it.
+        let now = Instant::now();
+        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some(25.0));
+        assert_eq!(queue.request_step(0.0, 5.0, 1000.0), 30.0);
+    }
+
+    #[test]
+    fn seek_queue_keeps_one_target_and_drops_intermediates() {
+        let mut queue = SeekQueue::default();
+        let now = Instant::now();
+        queue.request(5.0);
+        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some(5.0));
+        queue.request(10.0);
+        queue.request(15.0);
+        assert_eq!(queue.target(), Some(15.0));
+        // Still busy with 5 s: nothing is sent, the older 10 s is gone.
+        assert_eq!(queue.poll(0.0, now, Duration::ZERO), None);
+        assert_eq!(
+            queue.poll(5.0, now + Duration::from_millis(1), Duration::ZERO),
+            Some(15.0)
+        );
+        queue.cancel();
+        assert_eq!(queue.target(), None);
+    }
+
+    #[test]
+    fn ten_second_drag_is_throttled_and_stops_on_release() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        state.begin(10.0, 0.5);
+        assert!(state.is_dragging());
+        assert_eq!(state.preview(), Some(10.0));
+        let mut previews = 0;
+        for i in 1..=100 {
+            let now = start + Duration::from_millis(100 * i);
+            let pointer = 0.5 + i as f32 / 1000.0;
+            if state
+                .update(pointer, 0.0, 100.0, now, Duration::from_millis(250))
+                .is_some()
+            {
+                previews += 1;
+            }
+        }
+        // 10 s of dragging at a 250 ms throttle: about 40 seeks, not 100.
+        assert!((30..=41).contains(&previews), "previews = {previews}");
+        let target = state.finish().unwrap();
+        assert!((target - 20.0).abs() < 1e-3);
+        assert!(!state.is_dragging());
+        // After release no further seek is produced.
+        assert_eq!(
+            state.update(0.9, 0.0, 100.0, start, Duration::from_millis(250)),
+            None
+        );
+    }
+
+    #[test]
+    fn escape_cancels_the_drag_back_to_its_origin() {
+        let mut state = SeekBarState::default();
+        state.begin(42.0, 0.4);
+        let _ = state.update(0.6, 0.0, 100.0, Instant::now(), Duration::ZERO);
+        assert_ne!(state.preview(), Some(42.0));
+        assert_eq!(state.cancel(), Some(42.0));
+        assert!(!state.is_dragging());
+        assert_eq!(state.finish(), None);
+    }
+
+    #[test]
+    fn vertical_distance_reduces_sensitivity_with_a_bound() {
+        assert_eq!(precision_factor(0.0), 1.0);
+        assert!(precision_factor(40.0) < 0.6);
+        assert!(precision_factor(80.0) < precision_factor(40.0));
+        assert!(precision_factor(1_000_000.0) >= 0.05);
+        assert_eq!(precision_factor(-40.0), precision_factor(40.0));
+    }
+
+    #[test]
+    fn vertical_drag_is_finer_than_horizontal() {
+        let now = Instant::now();
+        let mut flat = SeekBarState::default();
+        let mut away = SeekBarState::default();
+        flat.begin(0.0, 0.5);
+        away.begin(0.0, 0.5);
+        let flat_target = flat.update(0.6, 0.0, 100.0, now, Duration::ZERO).unwrap();
+        let away_target = away.update(0.6, 120.0, 100.0, now, Duration::ZERO).unwrap();
+        assert!(away_target < flat_target);
+        assert!(away_target >= 0.0);
+    }
+
+    #[test]
+    fn chapter_markers_merge_below_four_pixels() {
+        // On a 1000 px bar 0.002 is 2 px apart, 0.01 is 10 px.
+        let merged = group_markers(&[0.10, 0.102, 0.104, 0.20], 1000.0, 4.0);
+        assert_eq!(merged, vec![0.10, 0.20]);
+        let kept = group_markers(&[0.10, 0.12], 1000.0, 4.0);
+        assert_eq!(kept, vec![0.10, 0.12]);
+        assert!(group_markers(&[], 1000.0, 4.0).is_empty());
+    }
+
+    #[test]
+    fn chapter_lookup_and_percent_jumps() {
+        let chapters = vec![
+            ChapterMark { time: 0.0, title: "Intro".into() },
+            ChapterMark { time: 30.0, title: "Main".into() },
+        ];
+        assert_eq!(chapter_at(&chapters, 12.0).map(|c| c.title.as_str()), Some("Intro"));
+        assert_eq!(chapter_at(&chapters, 45.0).map(|c| c.title.as_str()), Some("Main"));
+        assert_eq!(percent_target(0, 100.0), Some(0.0));
+        assert_eq!(percent_target(5, 100.0), Some(50.0));
+        assert_eq!(percent_target(9, 100.0), Some(90.0));
+        assert_eq!(percent_target(9, 0.0), None);
+        assert_eq!(percent_target(10, 100.0), None);
+    }
+
+    fn drive(
+        ctx: &egui::Context,
+        state: &mut SeekBarState,
+        events: Vec<egui::Event>,
+        duration: f64,
+    ) -> SeekBarOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 200.0))),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut output = SeekBarOutput::default();
+        let mut full = ctx.run_ui(raw, |ui| {
+            output = seek_bar_ui_ex(
+                ui,
+                state,
+                SeekBarInput {
+                    position: 0.0,
+                    duration,
+                    ab: None,
+                    chapters: &[],
+                    config: SeekBarConfig::default(),
+                    enabled: true,
+                    disabled_hint: None,
+                    show_remaining: false,
+                    now: Instant::now(),
+                },
+            );
+        });
+        full.textures_delta.clear();
+        output
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn widget_click_commits_exact_and_stops_after_release() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 100.0);
+        drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(600.0)), button(at(600.0), true)], 100.0);
+        let output = drive(&ctx, &mut state, vec![button(at(600.0), false)], 100.0);
+        let target = output.commit.expect("a click commits an exact seek");
+        assert!(target > 50.0 && target <= 100.0, "target = {target}");
+        // No further seek after the release.
+        assert_eq!(drive(&ctx, &mut state, vec![], 100.0), SeekBarOutput::default());
+    }
+
+    #[test]
+    fn widget_drag_previews_then_commits_once() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 100.0);
+        drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(300.0)), button(at(300.0), true)], 100.0);
+        let output = drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(500.0))], 100.0);
+        assert!(state.is_dragging(), "moving with the button down drags");
+        assert!(output.preview.is_some(), "dragging previews a keyframe seek");
+        let output = drive(&ctx, &mut state, vec![button(at(500.0), false)], 100.0);
+        assert!(output.commit.is_some(), "release commits the exact seek");
+        assert!(!state.is_dragging());
+        assert_eq!(drive(&ctx, &mut state, vec![], 100.0), SeekBarOutput::default());
+    }
+
+    #[test]
+    fn widget_escape_cancels_a_drag() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 100.0);
+        drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(300.0)), button(at(300.0), true)], 100.0);
+        drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(500.0))], 100.0);
+        let output = drive(
+            &ctx,
+            &mut state,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            100.0,
+        );
+        assert_eq!(output.cancel_restore, Some(0.0));
+        assert_eq!(output.commit, None);
+        assert!(!state.is_dragging());
+    }
+
+    #[test]
+    fn widget_with_unknown_duration_emits_nothing() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 0.0);
+        drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(600.0)), button(at(600.0), true)], 0.0);
+        let output = drive(&ctx, &mut state, vec![button(at(600.0), false)], 0.0);
+        assert_eq!(output, SeekBarOutput::default());
+        assert!(!state.is_dragging());
     }
 }

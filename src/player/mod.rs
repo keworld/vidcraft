@@ -43,6 +43,17 @@ pub fn build_load_args(path: &str, audio_url: &str) -> Vec<String> {
     ]
 }
 
+/// Normalize an engine timestamp for display and mapping: non-finite or
+/// negative values become 0, everything else is kept. mpv already reports
+/// file-relative times starting at 0, so nothing is subtracted here.
+fn normalize_position(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Whether a play/pause toggle pauses: yes while playing (`pause` flag 0),
 /// no while paused. Single source of truth for the toggle direction.
 fn should_pause(paused: i32) -> bool {
@@ -61,6 +72,7 @@ pub struct Player {
     speed: f64,
     title: String,
     idle: bool,
+    seekable: bool,
     observed: HashMap<u64, String>,
     next_userdata: u64,
     last_position_signal: Instant,
@@ -81,6 +93,7 @@ impl Player {
             speed: 1.0,
             title: String::new(),
             idle: true,
+            seekable: true,
             observed: HashMap::new(),
             next_userdata: 1,
             last_position_signal: Instant::now(),
@@ -153,6 +166,7 @@ impl Player {
             "speed",
             "media-title",
             "idle-active",
+            "seekable",
         ];
         for name in props {
             let format = if name == "time-pos" {
@@ -213,6 +227,10 @@ impl Player {
         let mut flag = 1;
         if mpv::get_property_flag(self.handle, "idle-active", &mut flag) >= 0 {
             self.idle = flag != 0;
+        }
+        let mut flag = 1;
+        if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
+            self.seekable = flag != 0;
         }
         if self.idle {
             self.state = PlaybackStateT::Idle;
@@ -731,6 +749,11 @@ impl Player {
         self.duration
     }
 
+    /// Whether the loaded file can be seeked (mpv `seekable`).
+    pub fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+
     pub fn volume(&self) -> i32 {
         self.volume
     }
@@ -806,6 +829,10 @@ impl Player {
                 self.idle = false;
                 self.state = PlaybackStateT::Playing;
                 self.file_generation = self.file_generation.wrapping_add(1);
+                let mut flag = 1;
+                if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
+                    self.seekable = flag != 0;
+                }
             }
             MPV_EVENT_PROPERTY_CHANGE => {
                 if ev.data.is_null() {
@@ -840,7 +867,7 @@ impl Player {
                             let mut v = 0.0;
                             if mpv::get_property_double(self.handle, "time-pos", &mut v) >= 0 {
                                 self.last_position_signal = now;
-                                self.position = v;
+                                self.position = normalize_position(v);
                             }
                         }
                     }
@@ -874,6 +901,12 @@ impl Player {
                             if self.idle {
                                 self.state = PlaybackStateT::Idle;
                             }
+                        }
+                    }
+                    "seekable" => {
+                        let mut flag = 1;
+                        if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
+                            self.seekable = flag != 0;
                         }
                     }
                     _ => {}
@@ -946,5 +979,16 @@ mod tests {
         assert!(player.idle_active());
         assert_eq!(player.volume(), 100);
         assert_eq!(player.speed(), 1.0);
+    }
+
+    #[test]
+    fn position_is_normalized_for_display() {
+        assert_eq!(normalize_position(12.5), 12.5);
+        assert_eq!(normalize_position(0.0), 0.0);
+        // A timestamp that does not start at 0 is never made negative, and an
+        // already-normalized 0 stays 0 (nothing is subtracted).
+        assert_eq!(normalize_position(-1.0), 0.0);
+        assert_eq!(normalize_position(f64::NAN), 0.0);
+        assert_eq!(normalize_position(f64::INFINITY), 0.0);
     }
 }
