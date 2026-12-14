@@ -14,4 +14,5 @@ pub mod control_panel;
 pub mod video_surface;
 pub mod wheel;
 pub mod seek_bar;
+pub mod seek_pointer;
 pub mod toolbar;
