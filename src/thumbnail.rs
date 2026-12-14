@@ -291,6 +291,29 @@ fn boost_preload(preload: &mut VecDeque<Request>, list: Vec<Request>) {
 
 /// Newest numbered image (`NNNNNNNN.png|jpg`) in `dir` with an index above
 /// `after`.
+/// Cheap fingerprint of a frame (length + sampled bytes) used to detect that
+/// the video output has produced a new frame: `time-pos` updates before the
+/// rendered frame does, so an immediate screenshot can be the previous one.
+pub fn frame_signature(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ data.len() as u64;
+    let mut feed = |slice: &[u8]| {
+        for byte in slice {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    const CHUNK: usize = 4096;
+    if data.len() <= CHUNK * 3 {
+        feed(data);
+    } else {
+        feed(&data[..CHUNK]);
+        let middle = data.len() / 2 - CHUNK / 2;
+        feed(&data[middle..middle + CHUNK]);
+        feed(&data[data.len() - CHUNK..]);
+    }
+    hash
+}
+
 /// Convert mpv `screenshot-raw` pixel data (`bgr0`, `bgra`, `rgba`, `rgb0`,
 /// `argb`) to RGBA, honoring the row stride.
 pub fn raw_to_rgba(
@@ -816,6 +839,9 @@ fn worker(
     let _ = mpv::request_event(handle, mpv::MPV_EVENT_PLAYBACK_RESTART, 1);
     let mut loaded: Option<String> = None;
     let mut scaled = true;
+    // Time and signature of the last frame this worker produced, to know when
+    // the video output has really rendered the new frame after a seek.
+    let mut last_frame: Option<(f64, u64)> = None;
 
     'work: loop {
         if stop.load(Ordering::Relaxed) {
@@ -889,6 +915,7 @@ fn worker(
                 continue;
             }
             loaded = Some(request.path.clone());
+            last_frame = None;
         }
         let time = format!("{:.3}", request.time);
         // Keyframe for the fast background preload, exact for the interactive
@@ -907,17 +934,45 @@ fn worker(
             mpv::MPV_EVENT_PLAYBACK_RESTART,
             Duration::from_secs(2),
         );
-        // Raw pixels of the displayed frame; retried until a frame exists.
+        // time-pos updates before the video output renders the new frame, so
+        // an immediate screenshot can still be the PREVIOUS frame. Only accept
+        // a frame that differs from the one before the seek (a cheap signature
+        // comparison), with a bounded wait for genuinely identical frames.
+        let reference = last_frame.or_else(|| {
+            mpv::command_node(handle, &["screenshot-raw"])
+                .and_then(|node| thumbnail_from_node(&node, handle, request.time))
+                .map(|thumbnail| {
+                    (
+                        thumbnail.time.unwrap_or(f64::NAN),
+                        frame_signature(&thumbnail.rgba),
+                    )
+                })
+        });
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut generated = None;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             if let Some(node) = mpv::command_node(handle, &["screenshot-raw"]) {
-                generated = thumbnail_from_node(&node, handle, request.time);
-                if generated.is_some() {
-                    break;
+                if let Some(thumbnail) = thumbnail_from_node(&node, handle, request.time) {
+                    let time = thumbnail.time.unwrap_or(f64::NAN);
+                    let signature = frame_signature(&thumbnail.rgba);
+                    // Fresh when the position is the same (a keyframe seek may
+                    // land on the frame already shown) or the pixels changed.
+                    let fresh = reference.is_none_or(|(ref_time, ref_signature)| {
+                        (time - ref_time).abs() <= 1e-3 || signature != ref_signature
+                    });
+                    generated = Some(thumbnail);
+                    if fresh {
+                        break;
+                    }
                 }
             }
             thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(thumbnail) = &generated {
+            last_frame = Some((
+                thumbnail.time.unwrap_or(f64::NAN),
+                frame_signature(&thumbnail.rgba),
+            ));
         }
         if let Some(thumbnail) = &generated {
             if !request.hd {
@@ -1266,6 +1321,22 @@ mod tests {
     }
 
     #[test]
+    fn frame_signature_detects_a_new_frame() {
+        let first = vec![0u8; 160 * 90 * 4];
+        assert_eq!(frame_signature(&first), frame_signature(&first.clone()));
+        let mut changed = first.clone();
+        changed[100] = 1;
+        assert_ne!(frame_signature(&first), frame_signature(&changed));
+        // Length is part of it (scaled vs native frames).
+        assert_ne!(frame_signature(&first), frame_signature(&first[..100]));
+        // Large frames only sample, but a change in a sampled region counts.
+        let mut large = vec![7u8; 2_000_000];
+        let before = frame_signature(&large);
+        large[1_000_000] = 8;
+        assert_ne!(before, frame_signature(&large));
+    }
+
+    #[test]
     fn raw_pixels_convert_to_rgba_with_stride() {
         // 2x2 bgr0 with one padded pixel per row (stride 12 instead of 8).
         let data = [
@@ -1432,6 +1503,54 @@ mod tests {
             mpv::destroy(handle);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
+    fn probe_screenshot_freshness() {
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let handle = mpv::create();
+        for (name, value) in [("config", "no"), ("vo", "null"), ("audio", "no"), ("pause", "yes"), ("idle", "yes"), ("keep-open", "yes")] {
+            let _ = mpv::set_option_string(handle, name, value);
+        }
+        assert!(mpv::initialize(handle) >= 0);
+        let _ = mpv::request_event(handle, mpv::MPV_EVENT_FILE_LOADED, 1);
+        let _ = mpv::request_event(handle, mpv::MPV_EVENT_PLAYBACK_RESTART, 1);
+        let _ = mpv::command(handle, &["loadfile", path.as_str(), "replace"]);
+        let _ = wait_for_event(handle, mpv::MPV_EVENT_FILE_LOADED, Duration::from_secs(5));
+        let shot = |handle| -> Vec<u8> {
+            let node = mpv::command_node(handle, &["screenshot-raw"]).expect("screenshot");
+            node.get("data").and_then(mpv::NodeValue::as_bytes).unwrap().to_vec()
+        };
+        let block = |handle, time: f64| {
+            let _ = mpv::command(handle, &["seek", &format!("{time:.3}"), "absolute+keyframes"]);
+            let _ = wait_for_event(handle, mpv::MPV_EVENT_PLAYBACK_RESTART, Duration::from_secs(2));
+        };
+        block(handle, 0.0);
+        let first = shot(handle);
+        block(handle, 15.0);
+        let immediate = shot(handle);
+        thread::sleep(Duration::from_millis(250));
+        let later = shot(handle);
+        eprintln!(
+            "immediate==first: {}  immediate==later: {}  later==first: {}",
+            immediate == first,
+            immediate == later,
+            later == first
+        );
+        // How long the worker's freshness check would wait for the new frame.
+        let started = Instant::now();
+        let first_signature = frame_signature(&first);
+        let mut waited = None;
+        while started.elapsed() < Duration::from_millis(500) {
+            if frame_signature(&shot(handle)) != first_signature {
+                waited = Some(started.elapsed());
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!("fresh frame after {:?}", waited);
+        mpv::destroy(handle);
     }
 
     #[test]
