@@ -195,6 +195,73 @@ impl ControlPanelState {
     }
 }
 
+/// Everything the focus-follows-pointer policy reads this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct FocusInput {
+    /// The pointer is inside the control panel.
+    pub pointer_in_panel: bool,
+    /// The pointer is over the seek bar itself.
+    pub hovering_track: bool,
+    /// Tab was pressed: keyboard navigation owns the focus.
+    pub keyboard_navigation: bool,
+    /// A text edit wants the keyboard: never steal it.
+    pub text_input: bool,
+    /// Widget that currently owns the keyboard focus.
+    pub focused: Option<egui::Id>,
+    /// The seek bar's widget id (the panel's keyboard target).
+    pub track: Option<egui::Id>,
+}
+
+/// What the app should do with the keyboard focus this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelFocusAction {
+    None,
+    Focus(egui::Id),
+    Surrender(egui::Id),
+}
+
+/// Focus-follows-pointer policy for the control panel: hovering the panel
+/// takes the keyboard focus; leaving gives back only that hover focus, never a
+/// focus obtained with Tab or a click.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PanelFocus {
+    hover_focused: bool,
+}
+
+impl PanelFocus {
+    pub fn update(&mut self, input: FocusInput) -> PanelFocusAction {
+        if input.keyboard_navigation {
+            self.hover_focused = false;
+        }
+        let Some(track) = input.track else {
+            return PanelFocusAction::None;
+        };
+        // Hovering the panel is enough when nothing owns the focus; hovering
+        // the bar itself may also take it from another widget.
+        let can_take = input.pointer_in_panel
+            && input.focused != Some(track)
+            && !input.text_input
+            && (input.hovering_track || input.focused.is_none());
+        if can_take {
+            self.hover_focused = true;
+            return PanelFocusAction::Focus(track);
+        }
+        if !input.pointer_in_panel && self.hover_focused {
+            self.hover_focused = false;
+            if input.focused == Some(track) {
+                return PanelFocusAction::Surrender(track);
+            }
+        }
+        PanelFocusAction::None
+    }
+
+    /// Forget the hover focus (the pointer state was reset, e.g. after a
+    /// native window move).
+    pub fn reset(&mut self) {
+        self.hover_focused = false;
+    }
+}
+
 /// Draw the control panel contents. `background` already carries the mode's
 /// alpha (overlay) or is fully opaque (stacked). The seek bar is composed first
 /// (above), then transport controls.
@@ -486,5 +553,90 @@ mod tests {
         assert!(!state.update(no_pointer).hidden);
         no_pointer.now = start + Duration::from_secs(5);
         assert!(state.update(no_pointer).hidden);
+    }
+
+    fn focus_id(n: u64) -> egui::Id {
+        egui::Id::new(("focus-test", n))
+    }
+
+    fn focus_input(track: egui::Id) -> FocusInput {
+        FocusInput {
+            pointer_in_panel: true,
+            hovering_track: false,
+            keyboard_navigation: false,
+            text_input: false,
+            focused: None,
+            track: Some(track),
+        }
+    }
+
+    #[test]
+    fn focus_follows_pointer_into_and_out_of_the_panel() {
+        let mut focus = PanelFocus::default();
+        let track = focus_id(1);
+        let inside = focus_input(track);
+        assert_eq!(focus.update(inside), PanelFocusAction::Focus(track));
+        // While it stays focused nothing more happens.
+        assert_eq!(
+            focus.update(FocusInput {
+                focused: Some(track),
+                ..inside
+            }),
+            PanelFocusAction::None
+        );
+        // Leaving gives only the hover focus back.
+        assert_eq!(
+            focus.update(FocusInput {
+                pointer_in_panel: false,
+                focused: Some(track),
+                ..inside
+            }),
+            PanelFocusAction::Surrender(track)
+        );
+    }
+
+    #[test]
+    fn tab_focus_is_never_given_back() {
+        let mut focus = PanelFocus::default();
+        let track = focus_id(1);
+        let other = focus_id(2);
+        let inside = focus_input(track);
+        focus.update(inside);
+        // Tab moves the focus elsewhere: leaving the panel must not steal it.
+        focus.update(FocusInput {
+            keyboard_navigation: true,
+            focused: Some(other),
+            ..inside
+        });
+        assert_eq!(
+            focus.update(FocusInput {
+                pointer_in_panel: false,
+                focused: Some(other),
+                ..inside
+            }),
+            PanelFocusAction::None
+        );
+    }
+
+    #[test]
+    fn text_input_is_respected_but_hovering_the_bar_takes_focus() {
+        let mut focus = PanelFocus::default();
+        let track = focus_id(1);
+        let other = focus_id(2);
+        let typing = FocusInput {
+            text_input: true,
+            focused: Some(other),
+            ..focus_input(track)
+        };
+        assert_eq!(focus.update(typing), PanelFocusAction::None);
+        // Hovering the bar itself may take focus from another widget.
+        assert_eq!(
+            focus.update(FocusInput {
+                text_input: false,
+                hovering_track: true,
+                ..typing
+            }),
+            PanelFocusAction::Focus(track)
+        );
     }
 }

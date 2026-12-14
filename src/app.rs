@@ -142,6 +142,8 @@ pub struct VidCraftApp {
     pause_at_startup: bool,
     context_menu: Option<ContextMenuState>,
     control_panel_state: ControlPanelState,
+    /// Focus-follows-pointer policy of the control panel.
+    panel_focus: control_panel::PanelFocus,
     perf: Option<crate::perf::PerfRecorder>,
     subtitle_prefs: SubtitlePrefs,
     subtitle_tracks: Vec<SubtitleTrack>,
@@ -288,6 +290,7 @@ impl VidCraftApp {
             pause_at_startup: false,
             context_menu: None,
             control_panel_state: ControlPanelState::default(),
+            panel_focus: control_panel::PanelFocus::default(),
             perf: crate::perf::PerfRecorder::from_env(),
             subtitle_prefs,
             subtitle_tracks: Vec::new(),
@@ -1075,12 +1078,33 @@ impl VidCraftApp {
                     }
                 }),
                 video_rect: self.last_video_rect,
-                pointer_in_panel,
-                keyboard_navigation,
                 tooltip_bottom: panel_rect.map(|rect| rect.top() - 10.0),
                 now,
             },
         );
+        // Focus-follows-pointer policy lives in control_panel; the app only
+        // feeds it the frame's facts and applies the resulting action.
+        let hovering_track = output
+            .track_id
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|response| response.hovered());
+        let focus_action = self.panel_focus.update(control_panel::FocusInput {
+            pointer_in_panel,
+            hovering_track,
+            keyboard_navigation,
+            text_input: ui.ctx().egui_wants_keyboard_input(),
+            focused: ui.ctx().memory(|memory| memory.focused()),
+            track: output.track_id,
+        });
+        match focus_action {
+            control_panel::PanelFocusAction::Focus(id) => {
+                ui.ctx().memory_mut(|memory| memory.request_focus(id));
+            }
+            control_panel::PanelFocusAction::Surrender(id) => {
+                ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
+            }
+            control_panel::PanelFocusAction::None => {}
+        }
         if output.toggle_remaining {
             let next = !show_remaining;
             self.ui_state
@@ -1664,7 +1688,7 @@ impl eframe::App for VidCraftApp {
         {
             ui.ctx()
                 .input_mut(|input| input.pointer = egui::PointerState::default());
-            self.seek_bar.clear_hover_focus();
+            self.panel_focus.reset();
         }
         if let Some(perf) = &mut self.perf {
             perf.begin_frame(ui.ctx().cumulative_pass_nr());
