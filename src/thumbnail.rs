@@ -21,7 +21,7 @@ use crate::player::mpv;
 pub const BUCKETS_PER_VIDEO: u64 = 200;
 /// Thumbnail width in pixels; the height keeps the aspect ratio. Small on
 /// purpose: 200 preloaded textures stay cheap to upload to the GPU.
-pub const THUMB_WIDTH: u32 = 240;
+pub const THUMB_WIDTH: u32 = 160;
 /// Default disk cache size in megabytes (spec 4.4).
 pub const DEFAULT_CACHE_MB: u64 = 500;
 /// egui textures kept in memory: a whole preloaded video plus recent
@@ -245,6 +245,18 @@ fn scan_total(root: &Path) -> u64 {
         .sum()
 }
 
+/// Move the given keys to the front of the preload backlog, keeping the
+/// requested priority order. Unknown keys are ignored.
+fn boost_preload(preload: &mut VecDeque<Request>, list: Vec<Request>) {
+    for request in list.into_iter().rev() {
+        if let Some(position) = preload.iter().position(|queued| queued.key == request.key) {
+            if let Some(queued) = preload.remove(position) {
+                preload.push_front(queued);
+            }
+        }
+    }
+}
+
 /// Newest `NNNNNNNN.png` in `dir` with an index above `after`.
 fn newest_png(dir: &Path, after: u64) -> Option<(u64, PathBuf)> {
     let mut best: Option<(u64, PathBuf)> = None;
@@ -283,6 +295,8 @@ enum Command {
     Request(Request),
     /// Replace the background preload backlog (sparse-to-dense order).
     Preload(Vec<Request>),
+    /// Move these keys to the front of the preload backlog (hover area).
+    Boost(Vec<Request>),
     Shutdown,
 }
 
@@ -396,6 +410,27 @@ impl ThumbnailService {
         if self.worker.is_some() {
             let _ = self.commands.send(Command::Preload(Vec::new()));
         }
+    }
+
+    /// Move the neighborhood of `bucket` to the front of the preload backlog
+    /// so the area being hovered gets its images first.
+    pub fn boost_around(&mut self, path: &Path, duration: f64, bucket: u64, radius: u64) {
+        if self.worker.is_none() || !duration.is_finite() || duration <= 0.0 {
+            return;
+        }
+        let path_text = path.to_string_lossy().into_owned();
+        let low = bucket.saturating_sub(radius);
+        let high = (bucket + radius).min(BUCKETS_PER_VIDEO - 1);
+        let requests: Vec<Request> = (low..=high)
+            .map(|index| Request {
+                key: cache_key(path, index),
+                path: path_text.clone(),
+                time: bucket_time(index, duration),
+                exact: false,
+                bucket: index,
+            })
+            .collect();
+        let _ = self.commands.send(Command::Boost(requests));
     }
 
     /// Texture for the thumbnail covering `time`.
@@ -604,6 +639,10 @@ fn worker(
                 preload = list.into();
                 continue;
             }
+            Ok(Command::Boost(list)) => {
+                boost_preload(&mut preload, list);
+                continue;
+            }
             Ok(Command::Request(request)) => {
                 // Latest wins: stale interactive requests behind this one go.
                 let mut request = request;
@@ -611,6 +650,7 @@ fn worker(
                     match commands.try_recv() {
                         Ok(Command::Request(newer)) => request = newer,
                         Ok(Command::Preload(list)) => preload = list.into(),
+                        Ok(Command::Boost(list)) => boost_preload(&mut preload, list),
                         Ok(Command::Shutdown) => stop.store(true, Ordering::Relaxed),
                         Err(_) => break,
                     }
@@ -626,6 +666,10 @@ fn worker(
                     Ok(Command::Shutdown) | Err(_) => break,
                     Ok(Command::Preload(list)) => {
                         preload = list.into();
+                        continue;
+                    }
+                    Ok(Command::Boost(list)) => {
+                        boost_preload(&mut preload, list);
                         continue;
                     }
                     Ok(Command::Request(request)) => request,
@@ -676,16 +720,25 @@ fn worker(
         let mut image_path = None;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             if let Some((index, path)) = newest_png(&frame_dir, after) {
-                // The image output writes the file as it goes: only take it
-                // once its size has stopped changing.
-                let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                if size > 0 {
-                    thread::sleep(Duration::from_millis(20));
-                    if fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) == size {
-                        last_image = index;
-                        image_path = Some(path);
-                        break;
+                // The image output writes the file as it goes: wait until the
+                // size is stable (two equal reads 2 ms apart) instead of a
+                // fixed 20 ms sleep.
+                let mut size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                let mut stable = 0;
+                while stable < 2 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                    let next = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    if next > 0 && next == size {
+                        stable += 1;
+                    } else {
+                        size = next;
+                        stable = 0;
                     }
+                }
+                if size > 0 {
+                    last_image = index;
+                    image_path = Some(path);
+                    break;
                 }
             }
             let _ = mpv::wait_event(handle, 0.01);
@@ -932,5 +985,66 @@ mod tests {
         let _ = command_tx.send(Command::Shutdown);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
+    fn probe_worker_throughput() {
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let dir = temp_dir("throughput");
+        let (command_tx, command_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let cache = dir.clone();
+        let handle = thread::spawn(move || {
+            worker(
+                egui::Context::default(),
+                cache,
+                50 * 1024 * 1024,
+                command_rx,
+                result_tx,
+                stop_worker,
+            )
+        });
+        let requests: Vec<Request> = (0..10)
+            .map(|index| Request {
+                key: format!("probe-{index}"),
+                path: path.clone(),
+                time: 0.3 + index as f64 * 0.3,
+                exact: false,
+                bucket: index,
+            })
+            .collect();
+        command_tx.send(Command::Preload(requests)).unwrap();
+        let start = Instant::now();
+        for _ in 0..10 {
+            let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(generated.thumbnail.is_some(), "decode {}", generated.key);
+        }
+        eprintln!("10 thumbnails in {:?}", start.elapsed());
+        stop.store(true, Ordering::Relaxed);
+        let _ = command_tx.send(Command::Shutdown);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boosting_moves_the_hover_neighborhood_first() {
+        let request = |key: &str| Request {
+            key: key.to_string(),
+            path: String::new(),
+            time: 0.0,
+            exact: false,
+            bucket: 0,
+        };
+        let mut preload: VecDeque<Request> =
+            ["a", "b", "c", "d", "e"].into_iter().map(request).collect();
+        boost_preload(&mut preload, vec![request("c"), request("d")]);
+        let keys: Vec<&str> = preload.iter().map(|queued| queued.key.as_str()).collect();
+        assert_eq!(keys, ["c", "d", "a", "b", "e"]);
+        // Unknown keys are ignored.
+        boost_preload(&mut preload, vec![request("zz")]);
+        assert_eq!(preload.len(), 5);
     }
 }

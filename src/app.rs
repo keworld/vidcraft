@@ -137,6 +137,8 @@ pub struct VidCraftApp {
     /// Last hover time and when it last changed (exact images wait for rest).
     cursor_preview_time: Option<f64>,
     cursor_moved_at: Instant,
+    /// Last hovered bucket (its neighborhood is preloaded first).
+    hover_bucket: Option<u64>,
     /// A preload for the current file is waiting for its duration.
     preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
@@ -276,6 +278,7 @@ impl VidCraftApp {
             overlay_thumbnail: None,
             cursor_preview_time: None,
             cursor_moved_at: Instant::now(),
+            hover_bucket: None,
             preload_pending: false,
             seek_handoff: None,
             pending_seek_after_load: None,
@@ -1131,6 +1134,15 @@ impl VidCraftApp {
                 self.cursor_preview_time = Some(cursor);
                 self.cursor_moved_at = now;
             }
+            // Decode the neighborhood of the hovered area first.
+            let bucket = thumbnail::bucket_for(cursor, duration);
+            if !self.seek_bar.is_scrubbing() && self.hover_bucket != Some(bucket) {
+                self.hover_bucket = Some(bucket);
+                if let Some(path) = self.current_media_path() {
+                    self.thumbnails
+                        .boost_around(Path::new(&path), duration, bucket, 2);
+                }
+            }
             let idle = now.saturating_duration_since(self.cursor_moved_at);
             if idle < THUMBNAIL_SETTLE {
                 ui.ctx().request_repaint_after(THUMBNAIL_SETTLE - idle);
@@ -1493,6 +1505,7 @@ impl VidCraftApp {
         self.scrub_resume = None;
         self.hover_thumbnail = None;
         self.overlay_thumbnail = None;
+        self.hover_bucket = None;
         self.seek_handoff = None;
         // Thumbnails of the previous file are useless now: stop its preload
         // and start the new one once the duration is known.
