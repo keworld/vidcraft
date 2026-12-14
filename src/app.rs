@@ -1113,16 +1113,16 @@ impl VidCraftApp {
 
     /// `L` cycles A, then B, then clears the A-B loop.
     fn cycle_ab(&mut self) {
-        match self.ab_loop {
-            None => {
+        match seek_bar::ab_cycle_step(self.ab_loop) {
+            seek_bar::AbCycleStep::SetA => {
                 let a = self.seek_base();
                 self.set_ab_a(a);
             }
-            Some(ab) if ab.b.is_none() => {
+            seek_bar::AbCycleStep::SetB => {
                 let b = self.seek_base();
                 self.set_ab_b(b);
             }
-            Some(_) => {
+            seek_bar::AbCycleStep::Clear => {
                 self.ab_loop = None;
                 let _ = self.player.set_ab_loop(0.0, 0.0, true);
                 self.notify_info("A-B loop cleared");

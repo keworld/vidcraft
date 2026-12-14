@@ -308,6 +308,32 @@ pub fn chapter_at(chapters: &[ChapterMark], time: f64) -> Option<&ChapterMark> {
         .max_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal))
 }
 
+/// A-B region as fractions (only when the loop is complete and valid).
+pub fn ab_region(ab: AbLoop, duration: f64) -> Option<(f32, f32)> {
+    let (a, b) = ab_markers(ab, duration);
+    match (a, b) {
+        (Some(a), Some(b)) if b > a => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// What the next press of the A-B loop key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbCycleStep {
+    SetA,
+    SetB,
+    Clear,
+}
+
+/// `L` cycles: set A, then B, then clear.
+pub fn ab_cycle_step(ab: Option<AbLoop>) -> AbCycleStep {
+    match ab {
+        None => AbCycleStep::SetA,
+        Some(loop_marks) if loop_marks.b.is_none() => AbCycleStep::SetB,
+        Some(_) => AbCycleStep::Clear,
+    }
+}
+
 /// Drag state machine (Idle/Dragging, spec 4.2). Owned by the app; the widget
 /// updates it and returns throttled previews plus the exact target on release.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -492,6 +518,13 @@ fn paint_seek_track(
     painter.rect_filled(track, height / 2.0, Color32::from_gray(if enabled { 60 } else { 45 }));
 
     if let Some(ab) = ab {
+        if let Some((a, b)) = ab_region(ab, duration) {
+            let region = Rect::from_x_y_ranges(
+                rect.min.x + rect.width() * a..=rect.min.x + rect.width() * b,
+                y.clone(),
+            );
+            painter.rect_filled(region, 0.0, Color32::from_rgba_unmultiplied(255, 235, 59, 48));
+        }
         let (a, b) = ab_markers(ab, duration);
         for mark in [a, b].into_iter().flatten() {
             let x = rect.min.x + rect.width() * mark;
@@ -1129,5 +1162,37 @@ mod tests {
         let output = drive(&ctx, &mut state, vec![button(at(600.0), false)], 0.0);
         assert_eq!(output, SeekBarOutput::default());
         assert!(!state.is_dragging());
+    }
+
+    #[test]
+    fn ab_region_needs_both_valid_marks() {
+        assert_eq!(ab_region(AbLoop { a: 2.0, b: None }, 10.0), None);
+        assert_eq!(ab_region(AbLoop { a: 2.0, b: Some(8.0) }, 10.0), Some((0.2, 0.8)));
+        // B before A is not a region.
+        assert_eq!(ab_region(AbLoop { a: 8.0, b: Some(2.0) }, 10.0), None);
+        assert_eq!(ab_region(AbLoop { a: 2.0, b: Some(8.0) }, 0.0), None);
+    }
+
+    #[test]
+    fn ab_key_cycles_a_then_b_then_clear() {
+        assert_eq!(ab_cycle_step(None), AbCycleStep::SetA);
+        assert_eq!(ab_cycle_step(Some(AbLoop { a: 2.0, b: None })), AbCycleStep::SetB);
+        assert_eq!(ab_cycle_step(Some(AbLoop { a: 2.0, b: Some(8.0) })), AbCycleStep::Clear);
+    }
+
+    #[test]
+    fn vertical_precision_stays_bounded_while_seeking() {
+        let now = Instant::now();
+        let mut state = SeekBarState::default();
+        state.begin(0.0, 0.2);
+        // Far away, a big horizontal move still advances a little and never
+        // overshoots the un-precisioned drag.
+        let mut flat = SeekBarState::default();
+        flat.begin(0.0, 0.2);
+        let fine = state.update(0.9, 10_000.0, 100.0, now, Duration::ZERO).unwrap();
+        let coarse = flat.update(0.9, 0.0, 100.0, now, Duration::ZERO).unwrap();
+        assert!(fine > 0.0);
+        assert!(fine < coarse);
+        assert!(fine <= 100.0);
     }
 }
