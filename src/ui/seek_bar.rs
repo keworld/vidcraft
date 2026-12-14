@@ -595,6 +595,11 @@ pub struct SeekBarInput<'a> {
     pub show_remaining: bool,
     /// Hover thumbnail for the tooltip, if one is cached.
     pub thumbnail: Option<&'a egui::TextureHandle>,
+    /// Rect of the video display surface: the tooltip is a 1:5 miniature of
+    /// it (so portrait video keeps its side bars).
+    pub video_rect: Option<egui::Rect>,
+    /// Bottom edge of the tooltip (10 px above the control panel when known).
+    pub tooltip_bottom: Option<f32>,
     pub now: Instant,
 }
 
@@ -720,58 +725,107 @@ fn paint_seek_track(
 /// Floating time (and chapter) tooltip anchored to the thumb. It lives in its
 /// own tooltip layer so the control panel cannot clip it, and its labels are
 /// laid out horizontally (short strings never wrap).
-fn show_seek_tooltip(
-    ctx: &egui::Context,
+/// Everything the floating seek tooltip needs for one frame.
+struct SeekTooltip<'a> {
     anchor: Pos2,
     time: f64,
-    chapters: &[ChapterMark],
-    thumbnail: Option<&egui::TextureHandle>,
-) {
+    chapters: &'a [ChapterMark],
+    thumbnail: Option<&'a egui::TextureHandle>,
+    video_rect: Option<egui::Rect>,
+    /// Bottom edge of the tooltip.
+    bottom: f32,
+    accent: Color32,
+}
+
+/// Tooltip rect: a 1:5 miniature of the video surface, centered on
+/// `anchor_x`, with its bottom edge at `bottom`, kept inside `screen`.
+pub fn tooltip_rect(video_rect: Rect, anchor_x: f32, bottom: f32, screen: Rect) -> Rect {
+    let size = (video_rect.size() / 5.0).max(egui::vec2(48.0, 27.0));
+    let min_x = screen.left() + 4.0;
+    let max_x = (screen.right() - size.x - 4.0).max(min_x);
+    let x = (anchor_x - size.x / 2.0).clamp(min_x, max_x);
+    Rect::from_min_size(Pos2::new(x, bottom - size.y), size)
+}
+
+fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
+    let SeekTooltip {
+        anchor,
+        time,
+        chapters,
+        thumbnail,
+        video_rect,
+        bottom,
+        accent,
+    } = tooltip;
     let time_text = format_time_fixed(time);
     let chapter = chapter_at(chapters, time).filter(|chapter| !chapter.title.is_empty());
-    let time_font = egui::FontId::monospace(12.0);
-    let title_font = egui::FontId::proportional(10.0);
-    let (time_width, title_width) = ctx.fonts_mut(|fonts| {
-        let time_width = fonts
-            .layout_no_wrap(time_text.clone(), time_font, Color32::WHITE)
-            .size()
-            .x;
-        let title_width = chapter
-            .map(|chapter| {
-                fonts
-                    .layout_no_wrap(chapter.title.clone(), title_font.clone(), Color32::WHITE)
-                    .size()
-                    .x
-            })
-            .unwrap_or(0.0);
-        (time_width, title_width)
-    });
-    let image_size = thumbnail.map(|texture| texture.size_vec2()).unwrap_or_default();
-    let width = (time_width.max(title_width).max(image_size.x) + 12.0).min(312.0);
-    let height = image_size.y + if chapter.is_some() { 34.0 } else { 20.0 };
+    let label = match chapter {
+        Some(chapter) => format!("{time_text}  {}", chapter.title),
+        None => time_text,
+    };
     let screen = ctx.content_rect();
-    let min_x = screen.left() + 4.0;
-    let max_x = (screen.right() - width - 4.0).max(min_x);
-    let x = (anchor.x - width / 2.0).clamp(min_x, max_x);
+    let Some(texture) = thumbnail else {
+        // No image yet: only the time, never an empty frame (spec 4.4).
+        let font = egui::FontId::monospace(12.0);
+        let galley = ctx.fonts_mut(|fonts| {
+            fonts.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE)
+        });
+        let size = galley.size() + egui::vec2(12.0, 6.0);
+        let min_x = screen.left() + 4.0;
+        let max_x = (screen.right() - size.x - 4.0).max(min_x);
+        let x = (anchor.x - size.x / 2.0).clamp(min_x, max_x);
+        egui::Area::new(egui::Id::new("seek-bar-tooltip"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(Pos2::new(x, bottom - size.y))
+            .interactable(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 4.0, Color32::from_black_alpha(210));
+                painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, Color32::WHITE);
+            });
+        return;
+    };
+    // 1:5 miniature of the video display surface: same aspect, same black
+    // side bars for portrait video.
+    let surface = video_rect.unwrap_or(screen);
+    let rect = tooltip_rect(surface, anchor.x, bottom, screen);
+    let size = rect.size();
     egui::Area::new(egui::Id::new("seek-bar-tooltip"))
         .order(egui::Order::Tooltip)
-        .fixed_pos(Pos2::new(x, anchor.y - height - 4.0))
+        .fixed_pos(rect.min)
         .interactable(false)
         .show(ctx, |ui| {
-            ui.set_max_width(300.0);
-            egui::Frame::NONE
-                .fill(Color32::from_black_alpha(210))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(6, 3))
-                .show(ui, |ui| {
-                    if let Some(texture) = thumbnail {
-                        ui.add(egui::Image::from_texture(texture).max_width(240.0));
-                    }
-                    ui.label(egui::RichText::new(time_text).monospace());
-                    if let Some(chapter) = chapter {
-                        ui.label(egui::RichText::new(&chapter.title).small());
-                    }
-                });
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 0.0, Color32::BLACK);
+            let fitted = crate::ui::video_surface::fit_contain(rect, texture.size_vec2());
+            painter.image(
+                texture.id(),
+                fitted,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            // 2 px border in the active theme accent (same as the seek fill).
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+            // Time (and chapter) over the image, bottom-left.
+            let font = egui::FontId::monospace(12.0);
+            let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
+            let text_pos = Pos2::new(
+                rect.left() + 6.0,
+                rect.bottom() - galley.size().y - 6.0,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(text_pos, galley.size()).expand2(egui::vec2(4.0, 2.0)),
+                3.0,
+                Color32::from_black_alpha(180),
+            );
+            painter.galley(text_pos, galley, Color32::WHITE);
         });
 }
 
@@ -1024,10 +1078,15 @@ pub fn seek_bar_ui_ex(
                     }
                     show_seek_tooltip(
                         ui.ctx(),
-                        Pos2::new(x, rect.top()),
-                        time,
-                        input.chapters,
-                        input.thumbnail,
+                        SeekTooltip {
+                            anchor: Pos2::new(x, rect.top()),
+                            time,
+                            chapters: input.chapters,
+                            thumbnail: input.thumbnail,
+                            video_rect: input.video_rect,
+                            bottom: input.tooltip_bottom.unwrap_or(rect.top() - 4.0),
+                            accent: visuals.selection.bg_fill,
+                        },
                     );
                 }
             }
@@ -1464,6 +1523,8 @@ mod tests {
                     disabled_hint: None,
                     show_remaining: false,
                     thumbnail: None,
+                    video_rect: None,
+                    tooltip_bottom: None,
                     now: Instant::now(),
                 },
             );
@@ -1566,5 +1627,24 @@ mod tests {
         assert_eq!(ab_cycle_step(None), AbCycleStep::SetA);
         assert_eq!(ab_cycle_step(Some(AbLoop { a: 2.0, b: None })), AbCycleStep::SetB);
         assert_eq!(ab_cycle_step(Some(AbLoop { a: 2.0, b: Some(8.0) })), AbCycleStep::Clear);
+    }
+
+    #[test]
+    fn tooltip_is_a_fifth_of_the_video_surface_above_the_panel() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let video = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1000.0, 500.0));
+        let bottom = 700.0;
+        let rect = tooltip_rect(video, 500.0, bottom, screen);
+        assert_eq!(rect.size(), video.size() / 5.0);
+        assert_eq!(rect.bottom(), bottom);
+        assert_eq!(rect.center().x, 500.0);
+        // Near the right edge it stays inside the screen.
+        let rect = tooltip_rect(video, 1199.0, bottom, screen);
+        assert!(screen.contains_rect(rect));
+        // Portrait video: the tooltip keeps the SURFACE aspect; the side bars
+        // come from fitting the portrait frame inside it (video_surface).
+        let portrait = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 800.0));
+        let rect = tooltip_rect(portrait, 300.0, bottom, screen);
+        assert_eq!(rect.size(), portrait.size() / 5.0);
     }
 }

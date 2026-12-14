@@ -101,6 +101,8 @@ pub struct VidCraftApp {
     seek_bar: seek_bar::SeekBarState,
     seek_queue: seek_bar::SeekQueue,
     seek_focused: bool,
+    /// Video surface rect of the last frame (tooltip miniature sizing).
+    last_video_rect: Option<egui::Rect>,
     /// Play state before a cursor drag paused the file (`Some` while dragging).
     seek_drag_resume: Option<bool>,
     chapters: Vec<Chapter>,
@@ -248,6 +250,7 @@ impl VidCraftApp {
             seek_bar: seek_bar::SeekBarState::default(),
             seek_queue: seek_bar::SeekQueue::default(),
             seek_focused: false,
+            last_video_rect: None,
             seek_drag_resume: None,
             chapters: Vec::new(),
             resume_offer: None,
@@ -1029,6 +1032,11 @@ impl VidCraftApp {
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
                 show_remaining,
                 thumbnail: self.hover_thumbnail.as_ref(),
+                video_rect: self.last_video_rect,
+                tooltip_bottom: self
+                    .control_panel_state
+                    .last_panel_rect()
+                    .map(|rect| rect.top() - 10.0),
                 now,
             },
         );
@@ -1769,6 +1777,7 @@ impl eframe::App for VidCraftApp {
                     response,
                 });
             });
+        self.last_video_rect = Some(central.response.rect);
 
         // Overlay control panel: an Area above the video, anchored to the
         // bottom of the video area (above the status bar when visible). Middle
