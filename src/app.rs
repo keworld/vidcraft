@@ -1024,6 +1024,9 @@ impl VidCraftApp {
             .seek_bar
             .preview()
             .or_else(|| self.seek_queue.target())
+            .or_else(|| {
+                pending_seek_target(self.pending_seek_after_load, self.playlist.current_index())
+            })
             .unwrap_or_else(|| self.player.position());
         let show_remaining = self.ui_state.bool(ui_state::SHOW_REMAINING);
         let output = seek_bar::seek_bar_ui_ex(
@@ -1334,10 +1337,12 @@ impl VidCraftApp {
             return;
         }
         self.resume_check_pending = false;
-        // An explicit seek after the end wins over the resume offer.
+        // An explicit seek after the end wins over the resume offer. It goes
+        // through the queue so the thumb shows the target immediately instead
+        // of falling back to 0 while the reloaded file seeks.
         if let Some((index, target)) = self.pending_seek_after_load.take() {
             if self.playlist.current_index() == Some(index) {
-                self.seek_to_exact(target);
+                self.seek_queue.request_exact(target);
             }
             return;
         }
@@ -1349,7 +1354,8 @@ impl VidCraftApp {
         };
         if let Some(position) = resume::load(&self.settings, Path::new(&path), duration) {
             self.resume_offer = Some(position);
-            self.seek_to_exact(position);
+            // Same reason: show the resume target on the thumb right away.
+            self.seek_queue.request_exact(position);
         }
     }
 
@@ -2104,6 +2110,15 @@ fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Opt
     current.or((playlist_len > 0).then_some(0))
 }
 
+/// Target to paint while a reloaded file still owes an explicit seek: only
+/// for the entry it was requested on.
+fn pending_seek_target(pending: Option<(usize, f64)>, current: Option<usize>) -> Option<f64> {
+    match pending {
+        Some((index, target)) if Some(index) == current => Some(target),
+        _ => None,
+    }
+}
+
 /// Convert a parsed shortcut into egui modifiers.
 fn modifiers_from_spec(spec: &crate::shortcuts::KeySpec) -> egui::Modifiers {
     let mut modifiers = egui::Modifiers::NONE;
@@ -2234,5 +2249,12 @@ mod tests {
         assert_eq!(reload_target(true, Some(2), 5), Some(2));
         assert_eq!(reload_target(true, None, 5), Some(0));
         assert_eq!(reload_target(true, None, 0), None);
+    }
+
+    #[test]
+    fn pending_seek_is_painted_only_for_its_entry() {
+        assert_eq!(pending_seek_target(Some((2, 42.0)), Some(2)), Some(42.0));
+        assert_eq!(pending_seek_target(Some((2, 42.0)), Some(3)), None);
+        assert_eq!(pending_seek_target(None, Some(2)), None);
     }
 }
