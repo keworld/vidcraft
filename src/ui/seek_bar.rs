@@ -545,8 +545,8 @@ impl SeekBarState {
         };
 
         let moved = match self.last_fraction {
-            // One pixel of real movement: hand jitter must not reset the hold.
-            Some(last) => (last - target_fraction).abs() * geometry.width.max(1.0) > 1.0,
+            // Two pixels of real movement: hand jitter must not reset a hold.
+            Some(last) => (last - target_fraction).abs() * geometry.width.max(1.0) > 2.0,
             None => true,
         };
         if moved {

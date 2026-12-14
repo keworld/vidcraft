@@ -386,6 +386,10 @@ struct WorkQueue {
     preload: VecDeque<Request>,
     /// Newest interactive request (latest wins).
     interactive: Option<Request>,
+    /// Newest native-resolution request: highest priority (the user is
+    /// holding still waiting for it), kept apart so a hover request cannot
+    /// overwrite it.
+    hd: Option<Request>,
     /// Keys currently being decoded.
     claimed: HashSet<String>,
     /// Keys already decoded in this session.
@@ -400,8 +404,9 @@ impl WorkQueue {
     fn claim(&mut self) -> Option<Request> {
         loop {
             let request = self
-                .interactive
+                .hd
                 .take()
+                .or_else(|| self.interactive.take())
                 .or_else(|| self.preload.pop_front())?;
             if self.done.contains(&request.key) || self.claimed.contains(&request.key) {
                 continue;
@@ -653,7 +658,13 @@ impl ThumbnailService {
             hd,
             bucket,
         };
-        self.push(|work| work.interactive = Some(request));
+        self.push(|work| {
+            if hd {
+                work.hd = Some(request);
+            } else {
+                work.interactive = Some(request);
+            }
+        });
         self.inflight.insert(key, now);
     }
 
@@ -1453,6 +1464,28 @@ mod tests {
         // A key already decoded is never decoded again.
         queue.complete("a", true);
         queue.preload.push_back(request("a"));
+        assert_eq!(queue.claim(), None);
+    }
+
+    #[test]
+    fn native_resolution_requests_outrank_hover_and_preload() {
+        let request = |key: &str| Request {
+            key: key.to_string(),
+            path: String::new(),
+            time: 0.0,
+            exact: false,
+            hd: false,
+            bucket: 0,
+        };
+        let mut queue = WorkQueue {
+            preload: [request("p")].into(),
+            interactive: Some(request("i")),
+            hd: Some(request("h")),
+            ..WorkQueue::default()
+        };
+        assert_eq!(queue.claim().unwrap().key, "h");
+        assert_eq!(queue.claim().unwrap().key, "i");
+        assert_eq!(queue.claim().unwrap().key, "p");
         assert_eq!(queue.claim(), None);
     }
 }
