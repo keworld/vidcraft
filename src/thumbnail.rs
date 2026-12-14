@@ -19,8 +19,10 @@ use crate::player::mpv;
 
 /// Approximate number of thumbnails per video (spec: 100-200).
 pub const BUCKETS_PER_VIDEO: u64 = 150;
-/// Thumbnail width in pixels; the height keeps the aspect ratio.
-pub const THUMB_WIDTH: u32 = 240;
+/// Thumbnail width in pixels; the height keeps the aspect ratio. Wider than
+/// the 240 px tooltip display because the same image is upscaled over the
+/// whole video surface while scrubbing.
+pub const THUMB_WIDTH: u32 = 480;
 /// Default disk cache size in megabytes (spec 4.4).
 pub const DEFAULT_CACHE_MB: u64 = 500;
 /// egui textures kept in memory.
@@ -304,7 +306,7 @@ impl ThumbnailService {
         // worker) must not block this bucket forever.
         let now = Instant::now();
         if let Some(sent) = self.inflight.get(&key) {
-            if now.duration_since(*sent) < Duration::from_secs(3) {
+            if now.duration_since(*sent) < Duration::from_millis(500) {
                 return None;
             }
             self.inflight.remove(&key);
@@ -406,12 +408,13 @@ fn worker(
     if handle.is_null() {
         return;
     }
+    let scale = format!("scale={THUMB_WIDTH}:-2");
     let options = [
         ("config", "no"),
         ("vo", "image"),
         ("vo-image-outdir", outdir.as_str()),
         ("vo-image-format", "png"),
-        ("vf", "scale=240:-2"),
+        ("vf", scale.as_str()),
         ("audio", "no"),
         ("sub", "no"),
         ("osc", "no"),
@@ -487,7 +490,9 @@ fn worker(
             .map(|(index, _)| index)
             .unwrap_or(0)
             .max(last_image);
-        if mpv::command(handle, &["seek", time.as_str(), "absolute"]) < 0 {
+        // Keyframe seek: this is a preview, immediacy beats the exact frame
+        // (the final seek on release is exact).
+        if mpv::command(handle, &["seek", time.as_str(), "absolute+keyframes"]) < 0 {
             continue;
         }
         let deadline = Instant::now() + Duration::from_secs(2);

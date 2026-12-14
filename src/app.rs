@@ -35,6 +35,34 @@ use crate::ui_state::{self, UiState, UiValue};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
+/// After releasing a scrub, the thumbnail overlay stays until the exact seek
+/// is on screen (or a short timeout), then the video is shown again and
+/// playback resumes if it was playing before.
+#[derive(Debug, Clone, Copy)]
+struct SeekHandoff {
+    target: f64,
+    deadline: Instant,
+    resume: bool,
+}
+
+impl SeekHandoff {
+    /// How long to wait for the exact seek before showing the video anyway.
+    const TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn new(target: f64, now: Instant, resume: bool) -> Self {
+        Self {
+            target,
+            deadline: now + Self::TIMEOUT,
+            resume,
+        }
+    }
+
+    /// The overlay can be removed: the engine is at the target or time is up.
+    fn ready(&self, now: Instant, position: f64) -> bool {
+        now >= self.deadline || (position - self.target).abs() <= 0.5
+    }
+}
+
 /// What an open file dialog is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogPurpose {
@@ -80,8 +108,10 @@ pub struct VidCraftApp {
     resume_check_pending: bool,
     last_resume_save: Instant,
     thumbnails: thumbnail::ThumbnailService,
-    /// Texture shown in the seek tooltip, with the time bucket it belongs to.
-    hover_thumbnail: Option<(u64, egui::TextureHandle)>,
+    /// Last decoded thumbnail (tooltip and full-video overlay share it).
+    hover_thumbnail: Option<egui::TextureHandle>,
+    /// Waiting for the exact seek before handing the screen back to the video.
+    seek_handoff: Option<SeekHandoff>,
     ab_loop: Option<crate::ui::seek_bar::AbLoop>,
     zoom: f64,
     title_bar_state: TitleBarState,
@@ -225,6 +255,7 @@ impl VidCraftApp {
             last_resume_save: Instant::now(),
             thumbnails: thumbnail::ThumbnailService::new(thumbnail_cache_bytes),
             hover_thumbnail: None,
+            seek_handoff: None,
             ab_loop: None,
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
@@ -997,7 +1028,7 @@ impl VidCraftApp {
                 enabled,
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
                 show_remaining,
-                thumbnail: self.hover_thumbnail.as_ref().map(|(_, texture)| texture),
+                thumbnail: self.hover_thumbnail.as_ref(),
                 now,
             },
         );
@@ -1010,51 +1041,45 @@ impl VidCraftApp {
         // A cursor drag freezes the picture: pause once, remember whether it
         // was playing, and resume only on release (YouTube-style scrubbing).
         if output.drag_started && self.seek_drag_resume.is_none() {
-            let playing = self.player.state() == PlaybackState::Playing;
+            // A previous release may still be waiting to hand the screen back:
+            // keep its resume intent.
+            let pending_resume = self.seek_handoff.take().map(|handoff| handoff.resume);
+            let playing =
+                pending_resume.unwrap_or(self.player.state() == PlaybackState::Playing);
             self.seek_drag_resume = Some(playing);
             let _ = self.player.pause();
         }
         if let Some(origin) = output.cancel_restore {
             self.seek_queue.cancel();
+            self.seek_handoff = None;
             let _ = self.player.seek_absolute(origin, false);
             if self.seek_drag_resume.take().unwrap_or(false) {
                 let _ = self.player.play();
             }
         }
         if let Some(preview) = output.preview {
-            // One preview value feeds both features: the video seek queue...
-            if preview.seek {
-                if preview.exact {
-                    self.seek_queue.request_exact(preview.time);
-                } else {
-                    self.seek_queue.request(preview.time);
+            // One preview value drives the thumbnail shown by the tooltip and
+            // by the full-video overlay. No player seek happens while dragging:
+            // the overlay hides the video, so the only seek is the exact one
+            // on release.
+            if let Some(path) = self.current_media_path() {
+                if let Some(texture) = self.thumbnails.texture_for(
+                    ui.ctx(),
+                    Path::new(&path),
+                    preview.time,
+                    duration,
+                ) {
+                    self.hover_thumbnail = Some(texture);
                 }
             }
-            // ...and the tooltip thumbnail, for exactly the same time.
-            let bucket = thumbnail::bucket_for(preview.time, duration);
-            if self.hover_thumbnail.as_ref().map(|(b, _)| *b) != Some(bucket) {
-                self.hover_thumbnail = None;
-            }
-            if self.hover_thumbnail.is_none() {
-                if let Some(path) = self.current_media_path() {
-                    if let Some(texture) = self.thumbnails.texture_for(
-                        ui.ctx(),
-                        Path::new(&path),
-                        preview.time,
-                        duration,
-                    ) {
-                        self.hover_thumbnail = Some((bucket, texture));
-                    }
-                }
-            }
-        } else {
-            self.hover_thumbnail = None;
         }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             self.seek_to_exact(target);
-            if output.drag_released && self.seek_drag_resume.take().unwrap_or(false) {
-                let _ = self.player.play();
+            if output.drag_released {
+                let resume = self.seek_drag_resume.take().unwrap_or(false);
+                // Keep the thumbnail overlay until the exact frame is on screen.
+                self.seek_handoff = Some(SeekHandoff::new(target, now, resume));
             }
         }
         // Offer to start over when the file resumes at a remembered position.
@@ -1312,6 +1337,7 @@ impl VidCraftApp {
         self.last_resume_save = Instant::now();
         self.seek_drag_resume = None;
         self.hover_thumbnail = None;
+        self.seek_handoff = None;
     }
 
     /// Apply the selection rules to the current track list.
@@ -1709,14 +1735,24 @@ impl eframe::App for VidCraftApp {
 
         // No frame padding: the video surface sits flush against the edges.
         let mut video_input = None;
+        // While scrubbing (and until the exact frame is ready) the thumbnail
+        // takes the video's place, covering exactly the same rect.
+        let overlay_texture = if self.seek_bar.is_dragging() || self.seek_handoff.is_some() {
+            self.hover_thumbnail.clone()
+        } else {
+            None
+        };
         let central = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.tokens.canvas))
             .show(ui, |ui| {
-                crate::ui::video_surface::paint_video(
-                    ui,
-                    self.renderer.as_ref().map(|r| r.handle()),
-                    self.perf.as_ref().map(|perf| perf.video_timer()),
-                );
+                match &overlay_texture {
+                    Some(texture) => crate::ui::video_surface::paint_thumbnail(ui, texture),
+                    None => crate::ui::video_surface::paint_video(
+                        ui,
+                        self.renderer.as_ref().map(|r| r.handle()),
+                        self.perf.as_ref().map(|perf| perf.video_timer()),
+                    ),
+                }
                 // Capture input now; the gesture filter needs the final
                 // control-panel rect, known only after every panel is drawn.
                 let response = ui.interact(
@@ -1911,6 +1947,17 @@ impl eframe::App for VidCraftApp {
         events_time += jobs_start.elapsed();
         self.run_commands(ui.ctx());
         self.pump_seek_queue(now);
+        // Hand the screen back to the video once the exact frame is ready.
+        if let Some(handoff) = self.seek_handoff {
+            self.player.refresh_position();
+            if handoff.ready(now, self.player.position()) {
+                self.seek_handoff = None;
+                self.hover_thumbnail = None;
+                if handoff.resume {
+                    let _ = self.player.play();
+                }
+            }
+        }
         self.sync_checkable_effects(ui.ctx());
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());
@@ -2079,5 +2126,18 @@ mod tests {
         assert_eq!(parse_geometry("1,2,3"), None);
         assert_eq!(parse_geometry("1,2,0,4"), None);
         assert_eq!(parse_geometry("a,b,c,d"), None);
+    }
+
+    #[test]
+    fn seek_handoff_waits_for_the_exact_frame_or_the_timeout() {
+        let now = Instant::now();
+        let handoff = SeekHandoff::new(120.0, now, true);
+        // Still on the old frame: keep the overlay.
+        assert!(!handoff.ready(now, 60.0));
+        // The exact seek landed.
+        assert!(handoff.ready(now + Duration::from_millis(100), 120.2));
+        // Or the timeout wins and the overlay must still go away.
+        assert!(!handoff.ready(now + Duration::from_millis(100), 60.0));
+        assert!(handoff.ready(now + SeekHandoff::TIMEOUT, 60.0));
     }
 }

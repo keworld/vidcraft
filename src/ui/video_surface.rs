@@ -198,6 +198,29 @@ pub fn paint_video(
     });
 }
 
+/// Letterbox a texture of `size` inside `area`, keeping its aspect ratio.
+pub fn fit_contain(area: egui::Rect, size: Vec2) -> egui::Rect {
+    if size.x <= 0.0 || size.y <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
+        return area;
+    }
+    let scale = (area.width() / size.x).min(area.height() / size.y);
+    egui::Rect::from_center_size(area.center(), size * scale)
+}
+
+/// Paint a thumbnail over the whole video surface (shown while scrubbing in
+/// place of the video, exactly on the video's rect).
+pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+    let fitted = fit_contain(rect, texture.size_vec2());
+    ui.painter().image(
+        texture.id(),
+        fitted,
+        egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +338,26 @@ mod tests {
             gesture.press(MouseButton::Right, Pos2::ZERO),
             Some(Gesture::ContextMenu)
         );
+    }
+
+    #[test]
+    fn thumbnail_is_letterboxed_inside_the_video_rect() {
+        let area = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 500.0));
+        // 16:9 inside a 2:1 area: limited by the height, centered horizontally.
+        let fitted = fit_contain(area, Vec2::new(480.0, 270.0));
+        assert!((fitted.height() - 500.0).abs() < 1e-3);
+        assert!((fitted.width() - 888.888_9).abs() < 0.01);
+        assert_eq!(fitted.center(), area.center());
+        // A portrait image is limited by the height too.
+        let tall = fit_contain(area, Vec2::new(270.0, 480.0));
+        assert!((tall.height() - 500.0).abs() < 1e-3);
+        // A tiny area keeps the image inside it.
+        let small = fit_contain(
+            egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0)),
+            Vec2::new(480.0, 270.0),
+        );
+        assert!(small.width() <= 100.0 && small.height() <= 100.0);
+        // Degenerate input falls back to the whole area.
+        assert_eq!(fit_contain(area, Vec2::ZERO), area);
     }
 }

@@ -348,7 +348,6 @@ struct Drag {
     target: f64,
     /// Last position painted/sent as a preview.
     preview: f64,
-    last_emit: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -361,10 +360,9 @@ pub struct SeekBarState {
     shown_velocity: f32,
     last_frame: Option<Instant>,
     /// Cursor fraction of the last update and when it last moved, to know when
-    /// the hand has settled (then one exact seek refines the preview).
+    /// the hand has settled (then the thumb snaps exactly to the cursor).
     last_fraction: Option<f32>,
     last_move: Option<Instant>,
-    last_exact: Option<f32>,
 }
 
 impl SeekBarState {
@@ -398,14 +396,12 @@ impl SeekBarState {
             origin,
             target: origin,
             preview: origin,
-            last_emit: None,
         });
         // Snap on the first frame, then glide.
         self.last_frame = None;
         self.shown_velocity = 0.0;
         self.last_fraction = None;
         self.last_move = None;
-        self.last_exact = None;
     }
 
     /// Critically damped spring towards the absolute cursor fraction: it
@@ -439,9 +435,8 @@ impl SeekBarState {
         self.shown_fraction
     }
 
-    /// Move the drag to the absolute cursor position. Returns the one preview
-    /// value shared by the video seek (`seek`) and the tooltip/thumbnail
-    /// (`time`): keyframe while the hand moves, one exact seek once it settles.
+    /// Move the drag to the absolute cursor position. Returns the preview
+    /// time shared by the tooltip, the thumbnail and the seek overlay.
     pub fn update(
         &mut self,
         pointer: Option<Pos2>,
@@ -462,41 +457,26 @@ impl SeekBarState {
         if moved {
             self.last_fraction = Some(location.fraction);
             self.last_move = Some(now);
-            self.last_exact = None;
         }
         let settled = self
             .last_move
             .is_some_and(|last| now.saturating_duration_since(last) >= PREVIEW_SETTLE);
         if settled {
-            // The cursor stopped: snap the painted thumb too, so the exact
-            // frame and the thumb agree exactly.
+            // The cursor stopped: snap the painted thumb too.
             self.shown_fraction = location.fraction;
             self.shown_velocity = 0.0;
         }
-
         let drag = self.drag.as_mut()?;
         drag.target = location.target;
-        let mut preview = SeekPreview {
-            time: if settled {
-                location.target
-            } else {
-                position_from_fraction(shown, duration)
-            },
-            seek: false,
-            exact: settled,
+        let time = if settled {
+            location.target
+        } else {
+            position_from_fraction(shown, duration)
         };
-        drag.preview = preview.time;
-        if settled {
-            // Refine the frame exactly once per settled position.
-            if self.last_exact != Some(location.fraction) {
-                self.last_exact = Some(location.fraction);
-                preview.seek = true;
-            }
-        } else if should_emit(drag.last_emit, now, throttle) {
-            drag.last_emit = Some(now);
-            preview.seek = true;
-        }
-        Some(preview)
+        drag.preview = time;
+        // The throttle only limits engine work queued through the queue.
+        let _ = throttle;
+        Some(SeekPreview { time })
     }
 
     /// Release: the exact target of a finished drag.
@@ -512,17 +492,13 @@ impl SeekBarState {
     }
 }
 
-/// A preview position produced once per frame and consumed by BOTH preview
-/// features: the video seek queue and the tooltip/thumbnail. Single source of
-/// truth for "what time is being previewed".
+/// The preview position of one frame: the single value consumed by the
+/// tooltip, the thumbnail and the seek overlay. Single source of truth for
+/// "what time is being previewed".
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeekPreview {
     /// Time under the painted thumb (smoothed while dragging, exact on hover).
     pub time: f64,
-    /// The video player should seek to `time` (drag only, never on hover).
-    pub seek: bool,
-    /// The seek must be exact (settled refinement).
-    pub exact: bool,
 }
 
 /// One in-flight seek plus the latest target; intermediate targets are
@@ -789,7 +765,7 @@ fn show_seek_tooltip(
                 .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
                     if let Some(texture) = thumbnail {
-                        ui.add(egui::Image::from_texture(texture));
+                        ui.add(egui::Image::from_texture(texture).max_width(240.0));
                     }
                     ui.label(egui::RichText::new(time_text).monospace());
                     if let Some(chapter) = chapter {
@@ -1044,11 +1020,7 @@ pub fn seek_bar_ui_ex(
                     // video is never seeked just because the pointer is over
                     // the bar. Dragging publishes its preview in `update`.
                     if !state.is_dragging() {
-                        output.preview = Some(SeekPreview {
-                            time,
-                            seek: false,
-                            exact: false,
-                        });
+                        output.preview = Some(SeekPreview { time });
                     }
                     show_seek_tooltip(
                         ui.ctx(),
@@ -1227,44 +1199,40 @@ mod tests {
     }
 
     #[test]
-    fn settled_preview_refines_exactly_once() {
+    fn settled_preview_snaps_to_the_cursor() {
         let start = Instant::now();
         let mut state = SeekBarState::default();
         state.begin(0.0);
-        let first = state
+        state.update(
+            Some(Pos2::new(400.0, 13.0)),
+            geometry(),
+            100.0,
+            start,
+            Duration::ZERO,
+        );
+        // A jump is glided, not teleported.
+        let jumped = state
             .update(
-                Some(Pos2::new(400.0, 13.0)),
+                Some(Pos2::new(800.0, 13.0)),
                 geometry(),
                 100.0,
-                start,
+                start + Duration::from_millis(16),
                 Duration::ZERO,
             )
             .unwrap();
-        assert!(!first.exact, "a moving hand previews by keyframe");
-        // The cursor stops: after PREVIEW_SETTLE one exact seek refines the frame.
-        let later = start + PREVIEW_SETTLE + Duration::from_millis(1);
+        assert!(jumped.time > 40.0 && jumped.time < 80.0, "gliding: {}", jumped.time);
+        // The cursor stops: after PREVIEW_SETTLE the thumb snaps exactly.
         let settled = state
             .update(
-                Some(Pos2::new(400.0, 13.0)),
+                Some(Pos2::new(800.0, 13.0)),
                 geometry(),
                 100.0,
-                later,
+                start + Duration::from_millis(16) + PREVIEW_SETTLE + Duration::from_millis(1),
                 Duration::ZERO,
             )
             .unwrap();
-        assert!(settled.exact);
-        assert!((settled.time - 40.0).abs() < 1e-3);
-        // The refinement is not repeated while the cursor stays.
-        let next = state
-            .update(
-                Some(Pos2::new(400.0, 13.0)),
-                geometry(),
-                100.0,
-                later + Duration::from_millis(16),
-                Duration::ZERO,
-            )
-            .unwrap();
-        assert!(!next.seek);
+        assert!((settled.time - 80.0).abs() < 1e-3);
+        assert_eq!(state.shown(), Some(0.8));
     }
 
     fn geometry() -> TrackGeometry {
@@ -1275,37 +1243,31 @@ mod tests {
     }
 
     #[test]
-    fn ten_second_drag_is_throttled_and_stops_on_release() {
+    fn ten_second_drag_follows_the_cursor_and_stops_on_release() {
         let start = Instant::now();
         let mut state = SeekBarState::default();
         state.begin(10.0);
         assert!(state.is_dragging());
         assert_eq!(state.preview(), Some(10.0));
-        let mut previews = 0;
+        let mut last = None;
         for i in 1..=100 {
             let now = start + Duration::from_millis(100 * i);
             let pointer = Some(Pos2::new(500.0 + i as f32, 13.0));
-            if state
-                .update(pointer, geometry(), 100.0, now, Duration::from_millis(250))
-                .is_some_and(|preview| preview.seek)
-            {
-                previews += 1;
-            }
+            last = state.update(pointer, geometry(), 100.0, now, Duration::ZERO);
         }
-        // 10 s of dragging at a 250 ms throttle: about 40 seeks, not 100.
-        assert!((30..=41).contains(&previews), "previews = {previews}");
+        assert!(last.is_some(), "every drag frame publishes a preview");
         let target = state.finish().unwrap();
         // Absolute mapping: 600 px on a 1000 px track is exactly 60 s.
         assert!((target - 60.0).abs() < 1e-3);
         assert!(!state.is_dragging());
-        // After release no further seek is produced.
+        // After release nothing is previewed anymore.
         assert_eq!(
             state.update(
                 Some(Pos2::new(900.0, 13.0)),
                 geometry(),
                 100.0,
                 start,
-                Duration::from_millis(250)
+                Duration::ZERO
             ),
             None
         );
@@ -1359,8 +1321,6 @@ mod tests {
                 Duration::ZERO,
             )
             .unwrap();
-        assert!(moving.seek);
-        assert!(!moving.exact);
         let painted = position_from_fraction(state.shown().unwrap(), 100.0);
         assert!((moving.time - painted).abs() < 1e-4);
         // Once settled, both snap to the absolute cursor target.
@@ -1373,7 +1333,6 @@ mod tests {
                 Duration::ZERO,
             )
             .unwrap();
-        assert!(settled.exact);
         assert_eq!(settled.time, 50.0);
         assert_eq!(state.shown().unwrap(), 0.5);
     }
@@ -1534,7 +1493,6 @@ mod tests {
         assert!(target > 50.0 && target <= 100.0, "target = {target}");
         // No further seek after the release (hover may still show a tooltip).
         let idle = drive(&ctx, &mut state, vec![], 100.0);
-        assert!(idle.preview.is_none_or(|preview| !preview.seek));
         assert_eq!((idle.commit, idle.cancel_restore), (None, None));
     }
 
@@ -1554,7 +1512,6 @@ mod tests {
         assert!(output.drag_released, "the release is reported so playback can resume");
         assert!(!state.is_dragging());
         let idle = drive(&ctx, &mut state, vec![], 100.0);
-        assert!(idle.preview.is_none_or(|preview| !preview.seek));
         assert_eq!((idle.commit, idle.cancel_restore), (None, None));
     }
 
