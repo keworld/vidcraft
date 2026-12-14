@@ -1303,6 +1303,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual probe: needs PV_THUMB_PROBE_HD=<1080p media file>"]
+    fn probe_hd_latency() {
+        let path = std::env::var("PV_THUMB_PROBE_HD").expect("set PV_THUMB_PROBE_HD");
+        let dir = temp_dir("hdlatency");
+        let (shared, result_rx, handles, stop) = spawn_probe_workers(&dir, 1);
+        // Warm the worker/file load first.
+        push_probe_requests(
+            &shared,
+            vec![Request {
+                key: "warm".to_string(),
+                path: path.clone(),
+                time: 1.0,
+                exact: false,
+                hd: false,
+                bucket: 0,
+            }],
+        );
+        let _ = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        for time in [2.0, 8.0, 15.0] {
+            push_probe_requests(
+                &shared,
+                vec![Request {
+                    key: format!("hd-{time}"),
+                    path: path.clone(),
+                    time,
+                    exact: true,
+                    hd: true,
+                    bucket: 0,
+                }],
+            );
+            let started = Instant::now();
+            let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            eprintln!(
+                "HD at {time}: {:?} -> {:?}",
+                started.elapsed(),
+                generated.thumbnail.map(|thumb| (thumb.width, thumb.height, thumb.time))
+            );
+        }
+        stop_probe_workers(&shared, &stop, handles);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn boosting_moves_the_hover_neighborhood_first() {
         let request = |key: &str| Request {
             key: key.to_string(),
