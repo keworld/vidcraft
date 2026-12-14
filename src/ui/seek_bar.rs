@@ -412,7 +412,9 @@ impl SeekBarState {
 #[derive(Debug, Clone, Default)]
 pub struct SeekQueue {
     pending: Option<f64>,
-    in_flight: Option<(f64, Instant)>,
+    /// Target, send time and engine position at send time (to detect that the
+    /// seek produced a new position).
+    in_flight: Option<(f64, Instant, f64)>,
     last_emit: Option<Instant>,
 }
 
@@ -434,7 +436,7 @@ impl SeekQueue {
     /// Newest known target: pending, else the one already running, else None.
     /// Repeated key presses accumulate from this, not from the display.
     pub fn target(&self) -> Option<f64> {
-        self.pending.or(self.in_flight.map(|(target, _)| target))
+        self.pending.or(self.in_flight.map(|(target, _, _)| target))
     }
 
     pub fn cancel(&mut self) {
@@ -448,9 +450,12 @@ impl SeekQueue {
 
     /// The next seek to send, if any: at most one in flight.
     pub fn poll(&mut self, position: f64, now: Instant, throttle: Duration) -> Option<f64> {
-        if let Some((target, sent)) = self.in_flight {
-            let settled = (position - target).abs() <= 0.5
-                || now.duration_since(sent) >= Duration::from_millis(500);
+        if let Some((target, sent, position_at_send)) = self.in_flight {
+            // Done as soon as the engine reports a new position (a keyframe seek
+            // may land before the exact target), or on the short fallback.
+            let settled = position != position_at_send
+                || (position - target).abs() <= 0.5
+                || now.duration_since(sent) >= Duration::from_millis(250);
             if !settled {
                 return None;
             }
@@ -460,7 +465,7 @@ impl SeekQueue {
         if should_emit(self.last_emit, now, throttle) {
             self.pending = None;
             self.last_emit = Some(now);
-            self.in_flight = Some((target, now));
+            self.in_flight = Some((target, now, position));
             Some(target)
         } else {
             None
@@ -497,6 +502,10 @@ pub struct SeekBarOutput {
     pub toggle_remaining: bool,
     /// The slider currently holds keyboard focus (the panel must not hide).
     pub focused: bool,
+    /// A drag just began: the app pauses and remembers the play state.
+    pub drag_started: bool,
+    /// The exact seek comes from releasing a drag: the app restores playback.
+    pub drag_released: bool,
 }
 
 fn paint_seek_track(
@@ -709,6 +718,7 @@ pub fn seek_bar_ui_ex(
             if response.drag_started() {
                 let origin = state.preview().unwrap_or(input.position);
                 state.begin(origin);
+                output.drag_started = true;
                 response.request_focus();
             }
             if response.dragged() && !state.is_dragging() {
@@ -735,6 +745,7 @@ pub fn seek_bar_ui_ex(
             if response.drag_stopped() {
                 if let Some(target) = state.finish() {
                     output.commit = Some(clamp_seek_target(target, duration));
+                    output.drag_released = true;
                 }
             }
             if !state.is_dragging() && response.hovered() {
@@ -1210,9 +1221,11 @@ mod tests {
         drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(300.0)), button(at(300.0), true)], 100.0);
         let output = drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(500.0))], 100.0);
         assert!(state.is_dragging(), "moving with the button down drags");
+        assert!(output.drag_started, "the drag start is reported so the app can pause");
         assert!(output.preview.is_some(), "dragging previews a keyframe seek");
         let output = drive(&ctx, &mut state, vec![button(at(500.0), false)], 100.0);
         assert!(output.commit.is_some(), "release commits the exact seek");
+        assert!(output.drag_released, "the release is reported so playback can resume");
         assert!(!state.is_dragging());
         let idle = drive(&ctx, &mut state, vec![], 100.0);
         assert_eq!((idle.preview, idle.commit, idle.cancel_restore), (None, None, None));

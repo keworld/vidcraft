@@ -72,6 +72,8 @@ pub struct VidCraftApp {
     seek_bar: seek_bar::SeekBarState,
     seek_queue: seek_bar::SeekQueue,
     seek_focused: bool,
+    /// Play state before a cursor drag paused the file (`Some` while dragging).
+    seek_drag_resume: Option<bool>,
     chapters: Vec<Chapter>,
     resume_offer: Option<f64>,
     resume_check_pending: bool,
@@ -206,6 +208,7 @@ impl VidCraftApp {
             seek_bar: seek_bar::SeekBarState::default(),
             seek_queue: seek_bar::SeekQueue::default(),
             seek_focused: false,
+            seek_drag_resume: None,
             chapters: Vec::new(),
             resume_offer: None,
             resume_check_pending: false,
@@ -991,9 +994,19 @@ impl VidCraftApp {
                 .set(ui_state::SHOW_REMAINING, UiValue::Bool(next));
         }
         self.seek_focused = output.focused;
+        // A cursor drag freezes the picture: pause once, remember whether it
+        // was playing, and resume only on release (YouTube-style scrubbing).
+        if output.drag_started && self.seek_drag_resume.is_none() {
+            let playing = self.player.state() == PlaybackState::Playing;
+            self.seek_drag_resume = Some(playing);
+            let _ = self.player.pause();
+        }
         if let Some(origin) = output.cancel_restore {
             self.seek_queue.cancel();
             let _ = self.player.seek_absolute(origin, false);
+            if self.seek_drag_resume.take().unwrap_or(false) {
+                let _ = self.player.play();
+            }
         }
         if let Some(target) = output.preview {
             self.seek_queue.request(target);
@@ -1001,6 +1014,9 @@ impl VidCraftApp {
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             self.seek_to_exact(target);
+            if output.drag_released && self.seek_drag_resume.take().unwrap_or(false) {
+                let _ = self.player.play();
+            }
         }
         // Offer to start over when the file resumes at a remembered position.
         if let Some(position) = self.resume_offer {
@@ -1046,7 +1062,7 @@ impl VidCraftApp {
             drag_throttle: Duration::from_millis(
                 self.settings
                     .get_int("playback/seekThrottleMs")
-                    .unwrap_or(250)
+                    .unwrap_or(100)
                     .max(0) as u64,
             ),
             ..seek_bar::SeekBarConfig::default()
@@ -1249,6 +1265,7 @@ impl VidCraftApp {
         self.resume_offer = None;
         self.resume_check_pending = true;
         self.last_resume_save = Instant::now();
+        self.seek_drag_resume = None;
     }
 
     /// Apply the selection rules to the current track list.
