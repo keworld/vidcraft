@@ -1230,7 +1230,12 @@ impl VidCraftApp {
         let Some(path) = self.current_media_path() else {
             return;
         };
-        self.thumbnails.preload(ctx, Path::new(&path), duration);
+        self.thumbnails.preload(
+            ctx,
+            Path::new(&path),
+            duration,
+            self.player.position(),
+        );
         self.preload_pending = false;
     }
 

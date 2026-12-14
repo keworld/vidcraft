@@ -92,6 +92,22 @@ pub fn sparse_order(count: usize) -> Vec<usize> {
     order
 }
 
+/// Preload order that serves the user first: a dense window around `focus`
+/// (the playback position) is decoded before the sparse-to-dense rest, so
+/// hovering near where the user is gives cache hits immediately.
+pub fn preload_order(count: usize, focus: Option<usize>, local: usize) -> Vec<usize> {
+    let sparse = sparse_order(count);
+    let Some(focus) = focus.filter(|focus| *focus < count) else {
+        return sparse;
+    };
+    let half = local / 2;
+    let low = focus.saturating_sub(half);
+    let high = (focus + (local.saturating_sub(1 + half))).min(count - 1);
+    let mut order: Vec<usize> = (low..=high).collect();
+    order.extend(sparse.into_iter().filter(|index| *index < low || *index > high));
+    order
+}
+
 /// Cache root: `$XDG_CACHE_HOME/VidCraft/thumbnails` or `~/.cache/...`.
 pub fn cache_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
@@ -459,16 +475,24 @@ impl ThumbnailService {
         }
     }
 
-    /// Queue the whole video for preloading in sparse-to-dense order, so a
-    /// rough image of any position exists early. Replaces any previous
-    /// backlog (a new file cancels the old one).
-    pub fn preload(&mut self, ctx: &egui::Context, path: &Path, duration: f64) {
+    /// Queue the whole video for preloading: first a dense window around the
+    /// playback position, then sparse-to-dense, so a rough image of any
+    /// position exists early and hovering near the user hits the cache.
+    /// Replaces any previous backlog (a new file cancels the old one).
+    pub fn preload(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        duration: f64,
+        position: f64,
+    ) {
         if !duration.is_finite() || duration <= 0.0 {
             return;
         }
         self.ensure_workers(ctx);
         let path_text = path.to_string_lossy().into_owned();
-        let requests: Vec<Request> = sparse_order(BUCKETS_PER_VIDEO as usize)
+        let focus = Some(bucket_for(position, duration) as usize);
+        let requests: Vec<Request> = preload_order(BUCKETS_PER_VIDEO as usize, focus, 24)
             .into_iter()
             .map(|index| {
                 let bucket = index as u64;
@@ -774,49 +798,45 @@ fn worker(
             complete(&shared, &request.key, false);
             continue;
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut image_path = None;
+        // The seek is finished when mpv says playback restarted; the image
+        // output may still be flushing, so decoding is retried until the PNG
+        // is complete (no fixed stability sleep).
+        let _ = wait_for_event(
+            handle,
+            mpv::MPV_EVENT_PLAYBACK_RESTART,
+            Duration::from_secs(2),
+        );
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut decoded = None;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             if let Some((index, path)) = newest_png(&frame_dir, after) {
-                // The image output writes the file as it goes: wait until the
-                // size is stable (two equal reads 2 ms apart) instead of a
-                // fixed 20 ms sleep.
-                let mut size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                let mut stable = 0;
-                while stable < 2 && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(2));
-                    let next = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                    if next > 0 && next == size {
-                        stable += 1;
-                    } else {
-                        size = next;
-                        stable = 0;
+                match image::open(&path) {
+                    Ok(image) => {
+                        last_image = index;
+                        decoded = Some((path, image));
+                        break;
                     }
+                    // Partially written: retry shortly.
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
                 }
-                if size > 0 {
-                    last_image = index;
-                    image_path = Some(path);
-                    break;
-                }
+            } else {
+                thread::sleep(Duration::from_millis(2));
             }
-            let _ = mpv::wait_event(handle, 0.01);
+            let _ = mpv::wait_event(handle, 0.0);
         }
-        let generated = image_path.and_then(|path| {
-            let decoded = image::open(&path).ok().map(|image| {
-                let rgba = image.to_rgba8();
-                // The frame really shown: a keyframe seek lands before the
-                // requested time, and the tooltip must claim the real one.
-                let mut actual = request.time;
-                let _ = mpv::get_property_double(handle, "time-pos", &mut actual);
-                Thumbnail {
-                    width: rgba.width(),
-                    height: rgba.height(),
-                    rgba: rgba.into_raw(),
-                    time: Some(if actual.is_finite() { actual } else { request.time }),
-                }
-            });
+        let generated = decoded.map(|(path, image)| {
             let _ = fs::remove_file(&path);
-            decoded
+            let rgba = image.to_rgba8();
+            // The frame really shown: a keyframe seek lands before the
+            // requested time, and the tooltip must claim the real one.
+            let mut actual = request.time;
+            let _ = mpv::get_property_double(handle, "time-pos", &mut actual);
+            Thumbnail {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+                time: Some(if actual.is_finite() { actual } else { request.time }),
+            }
         });
         if let Some(thumbnail) = &generated {
             if let Ok(mut cache) = cache.lock() {
@@ -929,6 +949,20 @@ mod tests {
         // ...and the first entries already span the whole video.
         assert_eq!(&order[..4], &[0, 100, 50, 150]);
         assert!(order[..8].iter().max().unwrap() - order[..8].iter().min().unwrap() >= 175);
+    }
+
+    #[test]
+    fn preload_order_serves_the_playback_position_first() {
+        let order = preload_order(100, Some(50), 10);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..100).collect::<Vec<_>>(), "every bucket once");
+        assert_eq!(&order[..10], &(45..=54).collect::<Vec<_>>()[..]);
+        // Without a focus it is the plain sparse order.
+        assert_eq!(preload_order(100, None, 10), sparse_order(100));
+        // Edges neither panic nor duplicate.
+        assert_eq!(preload_order(10, Some(0), 6).len(), 10);
+        assert_eq!(preload_order(10, Some(9), 6).len(), 10);
     }
 
     #[test]
