@@ -1654,6 +1654,18 @@ impl VidCraftApp {
 impl eframe::App for VidCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let now = Instant::now();
+        // A native window move (title bar / Alt+drag) is owned by the window
+        // manager, which consumes the pointer release: egui would keep the
+        // button pressed forever, disabling hover and autohide until the next
+        // click. Detect the move and restart from a clean pointer state.
+        let outer_rect = ui.input(|input| input.viewport().outer_rect);
+        if window_position_changed(self.last_window_rect, outer_rect)
+            && ui.input(|input| input.pointer.any_down())
+        {
+            ui.ctx()
+                .input_mut(|input| input.pointer = egui::PointerState::default());
+            self.seek_bar.clear_hover_focus();
+        }
         if let Some(perf) = &mut self.perf {
             perf.begin_frame(ui.ctx().cumulative_pass_nr());
         }
@@ -2126,6 +2138,15 @@ impl eframe::App for VidCraftApp {
     }
 }
 
+/// Whether the window actually moved between two frames (position only,
+/// tolerant to sub-pixel noise). A resize does not count.
+fn window_position_changed(previous: Option<egui::Rect>, current: Option<egui::Rect>) -> bool {
+    match (previous, current) {
+        (Some(previous), Some(current)) => (current.min - previous.min).length() > 0.5,
+        _ => false,
+    }
+}
+
 /// Playlist entry to reload when an action needs a loaded file again
 /// (`current`, else the first entry), or None when idle with nothing to play.
 fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Option<usize> {
@@ -2293,6 +2314,17 @@ mod tests {
         assert_eq!(pending_seek_target(Some((2, 42.0)), Some(2)), Some(42.0));
         assert_eq!(pending_seek_target(Some((2, 42.0)), Some(3)), None);
         assert_eq!(pending_seek_target(None, Some(2)), None);
+    }
+
+    #[test]
+    fn window_move_detection_compares_positions() {
+        let a = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
+        let moved = egui::Rect::from_min_size(egui::pos2(110.0, 25.0), egui::vec2(800.0, 600.0));
+        let resized = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(900.0, 600.0));
+        assert!(window_position_changed(Some(a), Some(moved)));
+        assert!(!window_position_changed(Some(a), Some(resized)));
+        assert!(!window_position_changed(Some(a), Some(a)));
+        assert!(!window_position_changed(None, Some(a)));
     }
 
     #[test]

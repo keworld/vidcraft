@@ -394,6 +394,12 @@ impl SeekBarState {
         self.hover_focused
     }
 
+    /// Forget a hover-acquired focus (e.g. after the pointer state was reset
+    /// by a native window move).
+    pub fn clear_hover_focus(&mut self) {
+        self.hover_focused = false;
+    }
+
     /// Position before the drag, for Esc cancellation.
     pub fn origin(&self) -> Option<f64> {
         self.drag.map(|drag| drag.origin)
@@ -935,10 +941,15 @@ pub fn seek_bar_ui_ex(
             if input.keyboard_navigation {
                 state.hover_focused = false;
             }
-            if input.pointer_in_panel
-                && !response.has_focus()
-                && ui.memory(|memory| memory.focused().is_none())
-            {
+            // Hovering the panel takes focus while nothing owns it; hovering
+            // the bar itself may take it from another widget. A text edit is
+            // never robbed.
+            let can_take = !response.has_focus()
+                && !ui.ctx().egui_wants_keyboard_input()
+                && (response.hovered()
+                    || (input.pointer_in_panel
+                        && ui.memory(|memory| memory.focused().is_none())));
+            if input.pointer_in_panel && can_take {
                 response.request_focus();
                 state.hover_focused = true;
             }
