@@ -363,6 +363,8 @@ pub struct SeekBarState {
     /// the hand has settled (then the thumb snaps exactly to the cursor).
     last_fraction: Option<f32>,
     last_move: Option<Instant>,
+    /// Focus was taken by hovering the panel, so leaving it gives focus back.
+    hover_focused: bool,
 }
 
 impl SeekBarState {
@@ -384,6 +386,12 @@ impl SeekBarState {
     /// Last known cursor x, kept even when the pointer leaves the window.
     pub fn cursor_x(&self) -> Option<f32> {
         self.cursor.last().map(|cursor| cursor.x)
+    }
+
+    /// Whether the keyboard focus currently comes from hovering the panel
+    /// (and is therefore given back when the pointer leaves).
+    pub fn hover_focused(&self) -> bool {
+        self.hover_focused
     }
 
     /// Position before the drag, for Esc cancellation.
@@ -598,6 +606,10 @@ pub struct SeekBarInput<'a> {
     /// Rect of the video display surface: the tooltip is a 1:5 miniature of
     /// it (so portrait video keeps its side bars).
     pub video_rect: Option<egui::Rect>,
+    /// The pointer is inside the control panel: take keyboard focus.
+    pub pointer_in_panel: bool,
+    /// The user navigated with Tab: never give that focus back on pointer leave.
+    pub keyboard_navigation: bool,
     /// Bottom edge of the tooltip (10 px above the control panel when known).
     pub tooltip_bottom: Option<f32>,
     pub now: Instant,
@@ -917,6 +929,25 @@ pub fn seek_bar_ui_ex(
         );
 
         if enabled {
+            // Focus follows the pointer over the panel: hovering takes the
+            // keyboard focus and leaving gives it back. Only the focus taken
+            // by hovering is given back; a focus from Tab or a click stays.
+            if input.keyboard_navigation {
+                state.hover_focused = false;
+            }
+            if input.pointer_in_panel
+                && !response.has_focus()
+                && ui.memory(|memory| memory.focused().is_none())
+            {
+                response.request_focus();
+                state.hover_focused = true;
+            }
+            if !input.pointer_in_panel && state.hover_focused {
+                state.hover_focused = false;
+                if response.has_focus() {
+                    response.surrender_focus();
+                }
+            }
             let pointer = response
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|i| i.pointer.latest_pos()));
@@ -1522,7 +1553,7 @@ mod tests {
         events: Vec<egui::Event>,
         duration: f64,
     ) -> SeekBarOutput {
-        drive_with(ctx, state, events, duration, None)
+        drive_with(ctx, state, events, duration, None, false)
     }
 
     fn drive_with(
@@ -1531,6 +1562,7 @@ mod tests {
         events: Vec<egui::Event>,
         duration: f64,
         preview_image: Option<TooltipImage<'_>>,
+        pointer_in_panel: bool,
     ) -> SeekBarOutput {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 200.0))),
@@ -1553,6 +1585,8 @@ mod tests {
                     show_remaining: false,
                     preview_image,
                     video_rect: None,
+                    pointer_in_panel,
+                    keyboard_navigation: false,
                     tooltip_bottom: None,
                     now: Instant::now(),
                 },
@@ -1638,6 +1672,7 @@ mod tests {
                 tolerance: 1.0,
                 texture: &texture,
             }),
+            false,
         );
         assert_eq!(output.commit, Some(76.5));
     }
@@ -1667,9 +1702,28 @@ mod tests {
                 tolerance: 1.0,
                 texture: &texture,
             }),
+            false,
         );
         let target = output.commit.unwrap();
         assert!(target > 50.0, "target = {target}");
+    }
+
+    #[test]
+    fn hovering_the_panel_takes_focus_and_leaving_gives_it_back() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        // Focus request takes effect on the next pass.
+        drive_with(&ctx, &mut state, vec![], 100.0, None, true);
+        drive_with(&ctx, &mut state, vec![], 100.0, None, true);
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_some(),
+            "hovering the panel takes keyboard focus"
+        );
+        drive_with(&ctx, &mut state, vec![], 100.0, None, false);
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_none(),
+            "leaving the panel gives the hover focus back"
+        );
     }
 
     #[test]

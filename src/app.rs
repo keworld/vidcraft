@@ -1008,6 +1008,27 @@ impl VidCraftApp {
             ""
         };
         let config = self.seek_config();
+        // Focus-follows-pointer policy inputs: only while the panel is really
+        // under the pointer and no dialog/menu owns the interaction.
+        let panel_rect = self.control_panel_state.last_panel_rect();
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let pointer_in_panel = pointer
+            .is_some_and(|pos| panel_rect.is_some_and(|rect| rect.contains(pos)))
+            && !self.dialogs.any_open()
+            && self.dialog_purpose.is_none()
+            && self.context_menu.is_none();
+        let keyboard_navigation = ui.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
         let chapters: Vec<seek_bar::ChapterMark> = self
             .chapters
             .iter()
@@ -1054,10 +1075,9 @@ impl VidCraftApp {
                     }
                 }),
                 video_rect: self.last_video_rect,
-                tooltip_bottom: self
-                    .control_panel_state
-                    .last_panel_rect()
-                    .map(|rect| rect.top() - 10.0),
+                pointer_in_panel,
+                keyboard_navigation,
+                tooltip_bottom: panel_rect.map(|rect| rect.top() - 10.0),
                 now,
             },
         );
