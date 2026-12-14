@@ -36,6 +36,26 @@ use crate::ui_state::{self, UiState, UiValue};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
+/// Whether a cached thumbnail still represents the cursor position: exact
+/// images are quarter-second precise, bucket images belong to the cursor's
+/// bucket. A stale image is never shown (so it is never clicked either).
+fn thumbnail_is_current(
+    time: f64,
+    precise: bool,
+    bucket: u64,
+    cursor: f64,
+    duration: f64,
+) -> bool {
+    if precise {
+        (time - cursor).abs() <= 1.0
+    } else {
+        bucket == thumbnail::bucket_for(cursor, duration)
+    }
+}
+
+/// How long the cursor must rest before an exact thumbnail is requested.
+const THUMBNAIL_SETTLE: Duration = Duration::from_millis(120);
+
 /// After releasing a scrub, the thumbnail overlay stays until the exact seek
 /// is on screen (or a short timeout), then the video is shown again and
 /// playback resumes if it was playing before.
@@ -114,6 +134,9 @@ pub struct VidCraftApp {
     hover_thumbnail: Option<thumbnail::ThumbnailHit>,
     /// Thumbnail painted over the whole video surface while scrubbing.
     overlay_thumbnail: Option<thumbnail::ThumbnailHit>,
+    /// Last hover time and when it last changed (exact images wait for rest).
+    cursor_preview_time: Option<f64>,
+    cursor_moved_at: Instant,
     /// A preload for the current file is waiting for its duration.
     preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
@@ -251,6 +274,8 @@ impl VidCraftApp {
             thumbnails: thumbnail::ThumbnailService::new(thumbnail_cache_bytes),
             hover_thumbnail: None,
             overlay_thumbnail: None,
+            cursor_preview_time: None,
+            cursor_moved_at: Instant::now(),
             preload_pending: false,
             seek_handoff: None,
             pending_seek_after_load: None,
@@ -1019,6 +1044,26 @@ impl VidCraftApp {
             })
             .unwrap_or_else(|| self.player.position());
         let show_remaining = self.ui_state.bool(ui_state::SHOW_REMAINING);
+        // Only a current image may be shown (and clicked): the app validates
+        // it against the last cursor time, so the widget never has to guess.
+        let tooltip_image = {
+            let hit = self.hover_thumbnail.as_ref();
+            let cursor = self.cursor_preview_time;
+            hit.zip(cursor)
+                .filter(|(hit, cursor)| {
+                    thumbnail_is_current(
+                        hit.time,
+                        hit.precise,
+                        hit.bucket,
+                        *cursor,
+                        duration,
+                    )
+                })
+                .map(|(hit, _)| seek_bar::TooltipImage {
+                    time: hit.time,
+                    texture: &hit.texture,
+                })
+        };
         let output = seek_bar::seek_bar_ui_ex(
             ui,
             &mut self.seek_bar,
@@ -1031,20 +1076,7 @@ impl VidCraftApp {
                 enabled,
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
                 show_remaining,
-                preview_image: self.hover_thumbnail.as_ref().map(|hit| {
-                    seek_bar::TooltipImage {
-                        time: hit.time,
-                        // A precise image is exact within a quarter second;
-                        // the keyframe bucket fallback can sit a whole bucket
-                        // before its request time.
-                        tolerance: if hit.precise {
-                            1.0
-                        } else {
-                            duration / thumbnail::BUCKETS_PER_VIDEO as f64
-                        },
-                        texture: &hit.texture,
-                    }
-                }),
+                preview_image: tooltip_image,
                 video_rect: self.last_video_rect,
                 tooltip_bottom: panel_rect.map(|rect| rect.top() - 10.0),
                 now,
@@ -1085,13 +1117,36 @@ impl VidCraftApp {
         }
         // One preview value per source: the overlay follows the painted thumb,
         // the tooltip follows the pointer (they are the same while dragging).
+        //
+        // Exact images are only requested once the cursor rests: requesting
+        // one per movement would keep superseding them in the worker and
+        // starve the preload, so nothing would ever finish.
+        let settled = if let Some(cursor) = output.cursor_time {
+            let moved = self
+                .cursor_preview_time
+                .is_none_or(|last| (last - cursor).abs() > 0.01);
+            if moved {
+                self.cursor_preview_time = Some(cursor);
+                self.cursor_moved_at = now;
+            }
+            let idle = now.saturating_duration_since(self.cursor_moved_at);
+            if idle < THUMBNAIL_SETTLE {
+                ui.ctx().request_repaint_after(THUMBNAIL_SETTLE - idle);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         if let Some(preview) = output.preview {
-            if let Some(hit) = self.thumbnail_for(ui.ctx(), preview.time, duration) {
+            let want_precise = settled && self.seek_bar.is_dragging();
+            if let Some(hit) = self.thumbnail_for(ui.ctx(), preview.time, duration, want_precise) {
                 self.overlay_thumbnail = Some(hit);
             }
         }
         if let Some(time) = output.cursor_time {
-            if let Some(hit) = self.thumbnail_for(ui.ctx(), time, duration) {
+            if let Some(hit) = self.thumbnail_for(ui.ctx(), time, duration, settled) {
                 self.hover_thumbnail = Some(hit);
             }
         }
@@ -1172,10 +1227,11 @@ impl VidCraftApp {
         ctx: &egui::Context,
         time: f64,
         duration: f64,
+        want_precise: bool,
     ) -> Option<thumbnail::ThumbnailHit> {
         let path = self.current_media_path()?;
         self.thumbnails
-            .texture_for(ctx, Path::new(&path), time, duration)
+            .texture_for(ctx, Path::new(&path), time, duration, want_precise)
     }
 
     /// Seek bar thresholds: wheel step and drag throttle from settings, the
@@ -2246,6 +2302,18 @@ mod tests {
         assert_eq!(pending_seek_target(Some((2, 42.0)), Some(2)), Some(42.0));
         assert_eq!(pending_seek_target(Some((2, 42.0)), Some(3)), None);
         assert_eq!(pending_seek_target(None, Some(2)), None);
+    }
+
+    #[test]
+    fn stale_thumbnails_are_rejected() {
+        // Exact images are valid within a second of the cursor...
+        assert!(thumbnail_is_current(10.0, true, 0, 10.4, 100.0));
+        assert!(!thumbnail_is_current(10.0, true, 0, 12.0, 100.0));
+        // ...bucket images only for the cursor's own bucket.
+        let cursor = 50.0;
+        let bucket = thumbnail::bucket_for(cursor, 100.0);
+        assert!(thumbnail_is_current(0.0, false, bucket, cursor, 100.0));
+        assert!(!thumbnail_is_current(0.0, false, bucket + 1, cursor, 100.0));
     }
 
 }

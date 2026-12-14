@@ -275,6 +275,8 @@ struct Request {
     time: f64,
     /// Exact decode (interactive hover) vs keyframe (background preload).
     exact: bool,
+    /// Time bucket the image belongs to (cache key).
+    bucket: u64,
 }
 
 enum Command {
@@ -286,8 +288,9 @@ enum Command {
 
 struct Generated {
     key: String,
-    /// Time the image was requested at (what the tooltip can claim).
+    /// Actual time of the decoded frame (what the tooltip can claim).
     time: f64,
+    bucket: u64,
     thumbnail: Option<Thumbnail>,
 }
 
@@ -295,6 +298,8 @@ struct Generated {
 #[derive(Clone)]
 pub struct ThumbnailHit {
     pub time: f64,
+    /// Time bucket of the image (for validity checks against the cursor).
+    pub bucket: u64,
     /// True for a quarter-second exact image, false for the bucket fallback.
     pub precise: bool,
     pub texture: egui::TextureHandle,
@@ -304,6 +309,7 @@ pub struct ThumbnailHit {
 #[derive(Clone)]
 struct CachedTexture {
     time: f64,
+    bucket: u64,
     texture: egui::TextureHandle,
 }
 
@@ -378,6 +384,7 @@ impl ThumbnailService {
                     path: path_text.clone(),
                     time: bucket_time(bucket, duration),
                     exact: false,
+                    bucket,
                 }
             })
             .collect();
@@ -391,20 +398,25 @@ impl ThumbnailService {
         }
     }
 
-    /// Texture for the thumbnail covering `time`. The preloaded bucket image is
-    /// returned immediately as a rough fallback; an exact image at the cursor
-    /// is requested in the background and replaces it once decoded.
+    /// Texture for the thumbnail covering `time`.
+    ///
+    /// The preloaded bucket image is returned immediately when present; an
+    /// exact image is only requested when `want_precise` is set (the cursor has
+    /// settled), so continuous movement never starves the preload or the
+    /// decoder. A missing bucket image is requested at keyframe speed.
     pub fn texture_for(
         &mut self,
         ctx: &egui::Context,
         path: &Path,
         time: f64,
         duration: f64,
+        want_precise: bool,
     ) -> Option<ThumbnailHit> {
         let precise = precise_cache_key(path, time);
         if let Some(cached) = self.textures.get(&precise) {
             let hit = ThumbnailHit {
                 time: cached.time,
+                bucket: cached.bucket,
                 precise: true,
                 texture: cached.texture.clone(),
             };
@@ -415,13 +427,19 @@ impl ThumbnailService {
         let bucket_key = cache_key(path, bucket);
         let fallback = self.textures.get(&bucket_key).map(|cached| ThumbnailHit {
             time: cached.time,
+            bucket,
             precise: false,
             texture: cached.texture.clone(),
         });
         if fallback.is_some() {
             self.touch(&bucket_key);
+        } else {
+            // Not preloaded yet: one fast keyframe request for this bucket.
+            self.request_thumbnail(ctx, bucket_key, path, time, false, bucket);
         }
-        self.request_thumbnail(ctx, precise, path, time, true);
+        if want_precise {
+            self.request_thumbnail(ctx, precise, path, time, true, bucket);
+        }
         fallback
     }
 
@@ -433,6 +451,7 @@ impl ThumbnailService {
         path: &Path,
         time: f64,
         exact: bool,
+        bucket: u64,
     ) {
         let now = Instant::now();
         // A request that never answered (its target was superseded in the
@@ -452,6 +471,7 @@ impl ThumbnailService {
             path: path.to_string_lossy().into_owned(),
             time: if time.is_finite() { time } else { 0.0 },
             exact,
+            bucket,
         };
         if self.commands.send(Command::Request(request)).is_ok() {
             self.inflight.insert(key, now);
@@ -484,6 +504,7 @@ impl ThumbnailService {
             );
             let cached = CachedTexture {
                 time: result.time,
+                bucket: result.bucket,
                 texture,
             };
             if self.textures.insert(result.key.clone(), cached).is_none() {
@@ -617,6 +638,7 @@ fn worker(
             let _ = results.send(Generated {
                 key: request.key,
                 time,
+                bucket: request.bucket,
                 thumbnail: Some(thumbnail),
             });
             ctx.request_repaint();
@@ -695,6 +717,7 @@ fn worker(
         let _ = results.send(Generated {
             key: request.key,
             time,
+            bucket: request.bucket,
             thumbnail: generated,
         });
         ctx.request_repaint();
@@ -869,6 +892,7 @@ mod tests {
                 path: path.clone(),
                 time: 2.0,
                 exact: true,
+                bucket: 0,
             }))
             .unwrap();
         let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -886,12 +910,14 @@ mod tests {
                     path: path.clone(),
                     time: 0.5,
                     exact: false,
+                    bucket: 1,
                 },
                 Request {
                     key: "probe-pre-2".to_string(),
                     path,
                     time: 1.5,
                     exact: false,
+                    bucket: 2,
                 },
             ]))
             .unwrap();

@@ -724,14 +724,11 @@ pub struct SeekBarOutput {
     pub track_id: Option<egui::Id>,
 }
 
-/// A thumbnail the tooltip may show, with the time it represents and how far
-/// from the cursor it is still considered current. The image is only shown
-/// (and only used for a click) while `|time - position| <= tolerance`, so what
-/// you see is always what you get.
+/// A thumbnail the tooltip may show, with the time it represents. The app only
+/// provides it while it is current, so what you see is what a click gets.
 #[derive(Clone, Copy)]
 pub struct TooltipImage<'a> {
     pub time: f64,
-    pub tolerance: f64,
     pub texture: &'a egui::TextureHandle,
 }
 
@@ -1031,7 +1028,6 @@ pub fn seek_bar_ui_ex(
                     let cursor = target_from_pointer(pos.x, rect, duration);
                     let target = input
                         .preview_image
-                        .filter(|image| (image.time - cursor).abs() <= image.tolerance)
                         .map(|image| image.time)
                         .unwrap_or(cursor);
                     output.commit = Some(clamp_seek_target(target, duration));
@@ -1193,9 +1189,7 @@ pub fn seek_bar_ui_ex(
                     }
                     // Only a current image is shown, and its time is what the
                     // label claims: what you see is what a click gets.
-                    let image = input
-                        .preview_image
-                        .filter(|image| (image.time - time).abs() <= image.tolerance);
+                    let image = input.preview_image;
                     let label_time = image.map(|image| image.time).unwrap_or(time);
                     output.cursor_time = Some(label_time);
                     show_seek_tooltip(
@@ -1764,42 +1758,12 @@ mod tests {
             100.0,
             Some(TooltipImage {
                 time: 76.5,
-                tolerance: 1.0,
                 texture: &texture,
             }),
         );
         assert_eq!(output.commit, Some(76.5));
     }
 
-    #[test]
-    fn widget_click_ignores_a_stale_image_time() {
-        let ctx = egui::Context::default();
-        let texture = test_texture(&ctx);
-        let mut state = SeekBarState::default();
-        let at = |x: f32| Pos2::new(x, 13.0);
-        drive(&ctx, &mut state, vec![], 100.0);
-        drive(
-            &ctx,
-            &mut state,
-            vec![egui::Event::PointerMoved(at(600.0)), button(at(600.0), true)],
-            100.0,
-        );
-        // The cached image belongs to a far-away position: it is not shown,
-        // and the cursor wins.
-        let output = drive_with(
-            &ctx,
-            &mut state,
-            vec![button(at(600.0), false)],
-            100.0,
-            Some(TooltipImage {
-                time: 5.0,
-                tolerance: 1.0,
-                texture: &texture,
-            }),
-        );
-        let target = output.commit.unwrap();
-        assert!(target > 50.0, "target = {target}");
-    }
 
     #[test]
     fn widget_wheel_moves_the_overlay_away_from_the_tooltip() {
