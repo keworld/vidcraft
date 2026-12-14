@@ -67,6 +67,19 @@ pub fn precise_cache_key(path: &Path, time: f64) -> String {
     format!("{}-q{quarter:06}", file_id::key_for(path))
 }
 
+/// Marker of the native-resolution (held) overlay images.
+pub const HD_KEY_MARKER: &str = "-hd-q";
+
+/// Cache key of a native-resolution overlay image (memory only).
+pub fn hd_cache_key(path: &Path, time: f64) -> String {
+    let quarter = if time.is_finite() {
+        (time.max(0.0) * 4.0).floor() as u64
+    } else {
+        0
+    };
+    format!("{}{HD_KEY_MARKER}{quarter:06}", file_id::key_for(path))
+}
+
 /// Sparse-to-dense bucket order for preloading: 0, N-1, N/2, N/4, 3N/4, ...
 /// so a rough image of the whole video is available early and it gets denser
 /// as the preload continues.
@@ -306,6 +319,8 @@ struct Request {
     time: f64,
     /// Exact decode (interactive hover) vs keyframe (background preload).
     exact: bool,
+    /// Native-resolution overlay image (held drag): memory only, no scaling.
+    hd: bool,
     /// Time bucket the image belongs to (cache key).
     bucket: u64,
 }
@@ -501,6 +516,7 @@ impl ThumbnailService {
                     path: path_text.clone(),
                     time: bucket_time(bucket, duration),
                     exact: false,
+                    hd: false,
                     bucket,
                 }
             })
@@ -530,6 +546,7 @@ impl ThumbnailService {
                 path: path_text.clone(),
                 time: bucket_time(index, duration),
                 exact: false,
+                hd: false,
                 bucket: index,
             })
             .collect();
@@ -572,15 +589,16 @@ impl ThumbnailService {
         if fallback.is_some() {
             self.touch(&bucket_key);
         } else {
-            self.request_thumbnail(ctx, bucket_key, path, time, false, bucket);
+            self.request_thumbnail(ctx, bucket_key, path, time, false, false, bucket);
         }
         if want_precise {
-            self.request_thumbnail(ctx, precise, path, time, true, bucket);
+            self.request_thumbnail(ctx, precise, path, time, true, false, bucket);
         }
         fallback
     }
 
     /// Queue one decode request unless it is already running or failed.
+    #[allow(clippy::too_many_arguments)]
     fn request_thumbnail(
         &mut self,
         ctx: &egui::Context,
@@ -588,6 +606,7 @@ impl ThumbnailService {
         path: &Path,
         time: f64,
         exact: bool,
+        hd: bool,
         bucket: u64,
     ) {
         let now = Instant::now();
@@ -608,10 +627,44 @@ impl ThumbnailService {
             path: path.to_string_lossy().into_owned(),
             time: if time.is_finite() { time } else { 0.0 },
             exact,
+            hd,
             bucket,
         };
         self.push(|work| work.interactive = Some(request));
         self.inflight.insert(key, now);
+    }
+
+    /// Native-resolution image for a held drag (memory only, never preloaded,
+    /// only the newest one kept).
+    pub fn hd_texture_for(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        time: f64,
+    ) -> Option<egui::TextureHandle> {
+        let key = hd_cache_key(path, time);
+        if let Some(cached) = self.textures.get(&key) {
+            let texture = cached.texture.clone();
+            self.touch(&key);
+            return Some(texture);
+        }
+        self.drop_other_hd(&key);
+        self.request_thumbnail(ctx, key, path, time, true, true, 0);
+        None
+    }
+
+    /// Forget previous native-resolution textures (only one is useful).
+    fn drop_other_hd(&mut self, keep: &str) {
+        let stale: Vec<String> = self
+            .textures
+            .keys()
+            .filter(|key| key.contains(HD_KEY_MARKER) && key.as_str() != keep)
+            .cloned()
+            .collect();
+        for key in stale {
+            self.textures.remove(&key);
+            self.order.retain(|entry| entry != &key);
+        }
     }
 
     fn touch(&mut self, key: &str) {
@@ -725,6 +778,7 @@ fn worker(
     let _ = mpv::request_event(handle, mpv::MPV_EVENT_PLAYBACK_RESTART, 1);
     let mut loaded: Option<String> = None;
     let mut last_image = 0u64;
+    let mut scaled = true;
 
     'work: loop {
         if stop.load(Ordering::Relaxed) {
@@ -753,8 +807,26 @@ fn worker(
         let Some(request) = request else {
             break;
         };
+        // Native-resolution requests clear the scale filter; normal ones
+        // restore it. Set before the seek so the frame is produced at the
+        // right size. Only on transitions (the chain is reinitialized).
+        if request.hd == scaled {
+            let switched = if request.hd {
+                mpv::command(handle, &["vf", "clr"])
+            } else {
+                mpv::command(handle, &["vf", "set", scale.as_str()])
+            };
+            if switched >= 0 {
+                scaled = !request.hd;
+            }
+        }
         // Disk cache first: no decode when the frame is already stored.
-        let cached = cache.lock().ok().and_then(|mut cache| cache.load(&request.key));
+        // Native-resolution images are memory-only.
+        let cached = if request.hd {
+            None
+        } else {
+            cache.lock().ok().and_then(|mut cache| cache.load(&request.key))
+        };
         if let Some(thumbnail) = cached {
             let time = thumbnail.time.unwrap_or(request.time);
             let _ = results.send(Generated {
@@ -839,11 +911,15 @@ fn worker(
             }
         });
         if let Some(thumbnail) = &generated {
-            if let Ok(mut cache) = cache.lock() {
-                cache.store(&request.key, thumbnail);
+            if !request.hd {
+                if let Ok(mut cache) = cache.lock() {
+                    cache.store(&request.key, thumbnail);
+                }
             }
         }
-        complete(&shared, &request.key, generated.is_some());
+        // Native-resolution images are not marked done: they may be evicted
+        // and requested again.
+        complete(&shared, &request.key, generated.is_some() && !request.hd);
         let time = generated
             .as_ref()
             .and_then(|thumbnail| thumbnail.time)
@@ -1097,6 +1173,7 @@ mod tests {
                 path: path.clone(),
                 time: 2.0,
                 exact: true,
+                hd: false,
                 bucket: 0,
             }],
         );
@@ -1116,6 +1193,7 @@ mod tests {
                     path: path.clone(),
                     time: 0.5,
                     exact: false,
+                hd: false,
                     bucket: 1,
                 },
                 Request {
@@ -1123,6 +1201,7 @@ mod tests {
                     path,
                     time: 1.5,
                     exact: false,
+                hd: false,
                     bucket: 2,
                 },
             ],
@@ -1138,6 +1217,22 @@ mod tests {
             preloaded.push(generated.key);
         }
         assert_eq!(preloaded, vec!["probe-pre-1", "probe-pre-2"]);
+        // Native-resolution request (held drag), then back to the scaled path.
+        for (key, hd) in [("probe-hd", true), ("probe-normal-2", false)] {
+            push_probe_requests(
+                &shared,
+                vec![Request {
+                    key: key.to_string(),
+                    path: std::env::var("PV_THUMB_PROBE").unwrap(),
+                    time: 1.0,
+                    exact: true,
+                    hd,
+                    bucket: 0,
+                }],
+            );
+            let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(generated.thumbnail.is_some(), "decode {key}");
+        }
         stop_probe_workers(&shared, &stop, handles);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1154,6 +1249,7 @@ mod tests {
                 path: path.clone(),
                 time: 0.3 + index as f64 * 0.3,
                 exact: false,
+                hd: false,
                 bucket: index,
             })
             .collect();
@@ -1173,6 +1269,7 @@ mod tests {
                     path: std::env::var("PV_THUMB_PROBE").unwrap(),
                     time: 0.2 + index as f64 * 0.2,
                     exact: false,
+                hd: false,
                     bucket: index,
                 }],
             );
@@ -1191,6 +1288,7 @@ mod tests {
             path: String::new(),
             time: 0.0,
             exact: false,
+                hd: false,
             bucket: 0,
         };
         let mut queue = WorkQueue {
@@ -1236,6 +1334,7 @@ mod tests {
             path: String::new(),
             time: 0.0,
             exact: false,
+                hd: false,
             bucket: 0,
         };
         let mut queue = WorkQueue {

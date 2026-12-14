@@ -134,6 +134,8 @@ pub struct VidCraftApp {
     hover_thumbnail: Option<thumbnail::ThumbnailHit>,
     /// Thumbnail painted over the whole video surface while scrubbing.
     overlay_thumbnail: Option<thumbnail::ThumbnailHit>,
+    /// Native-resolution overlay image for a held drag, with its time.
+    hd_thumbnail: Option<(f64, egui::TextureHandle)>,
     /// Last hover time and when it last changed (exact images wait for rest).
     cursor_preview_time: Option<f64>,
     cursor_moved_at: Instant,
@@ -276,6 +278,7 @@ impl VidCraftApp {
             thumbnails: thumbnail::ThumbnailService::new(thumbnail_cache_bytes),
             hover_thumbnail: None,
             overlay_thumbnail: None,
+            hd_thumbnail: None,
             cursor_preview_time: None,
             cursor_moved_at: Instant::now(),
             hover_bucket: None,
@@ -1171,6 +1174,23 @@ impl VidCraftApp {
         if !self.seek_bar.is_scrubbing() && self.seek_handoff.is_none() {
             self.overlay_thumbnail = None;
         }
+        // A held drag is refined to native resolution after a short wait.
+        if let Some(time) = output.hd_preview {
+            if self
+                .hd_thumbnail
+                .as_ref()
+                .is_none_or(|(shown, _)| (shown - time).abs() > 0.25)
+            {
+                if let Some(path) = self.current_media_path() {
+                    if let Some(texture) =
+                        self.thumbnails
+                            .hd_texture_for(ui.ctx(), Path::new(&path), time)
+                    {
+                        self.hd_thumbnail = Some((time, texture));
+                    }
+                }
+            }
+        }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             self.seek_to_exact(target);
@@ -1510,6 +1530,7 @@ impl VidCraftApp {
         self.scrub_resume = None;
         self.hover_thumbnail = None;
         self.overlay_thumbnail = None;
+        self.hd_thumbnail = None;
         self.hover_bucket = None;
         self.seek_handoff = None;
         // Thumbnails of the previous file are useless now: stop its preload
@@ -1904,10 +1925,22 @@ impl eframe::App for VidCraftApp {
         // While scrubbing (and until the exact frame is ready) the thumbnail
         // takes the video's place, covering exactly the same rect.
         let overlay_texture = if self.seek_bar.is_scrubbing() || self.seek_handoff.is_some() {
-            self.overlay_thumbnail
+            // A held drag shows the native-resolution image when it is ready
+            // and still belongs to the painted position.
+            let preview = self.seek_bar.preview();
+            let hd = self
+                .hd_thumbnail
                 .as_ref()
-                .map(|hit| hit.texture.clone())
-                .or_else(|| self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone()))
+                .filter(|(time, _)| {
+                    preview.is_some_and(|preview| (preview - time).abs() <= 0.5)
+                })
+                .map(|(_, texture)| texture.clone());
+            hd.or_else(|| {
+                self.overlay_thumbnail
+                    .as_ref()
+                    .map(|hit| hit.texture.clone())
+            })
+            .or_else(|| self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone()))
         } else {
             None
         };
@@ -2124,6 +2157,7 @@ impl eframe::App for VidCraftApp {
                 self.seek_handoff = None;
                 self.hover_thumbnail = None;
                 self.overlay_thumbnail = None;
+                self.hd_thumbnail = None;
                 if handoff.resume {
                     let _ = self.player.play();
                 }

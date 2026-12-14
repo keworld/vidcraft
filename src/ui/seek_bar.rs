@@ -182,6 +182,9 @@ pub const CHAPTER_MERGE_PX: f32 = 4.0;
 /// Time without cursor movement after which the preview is refined with one
 /// exact seek (slow hand = fine frame, fast hand = keyframe fast-forward).
 pub const PREVIEW_SETTLE: Duration = Duration::from_millis(80);
+/// Holding the scrub still this long refines the overlay to the video's
+/// native resolution.
+pub const HD_PREVIEW_DELAY: Duration = Duration::from_millis(500);
 /// Time constant (seconds) of the thumb's spring follow. The spring starts
 /// from rest (ease-in), glides and settles without overshoot, so a fast cursor
 /// jump is seen sliding instead of teleporting.
@@ -389,6 +392,8 @@ pub struct SeekBarState {
     /// the hand has settled (then the thumb snaps exactly).
     last_fraction: Option<f32>,
     last_move: Option<Instant>,
+    /// The drag was held still long enough for a full-resolution overlay.
+    hd_ready: bool,
 }
 
 impl SeekBarState {
@@ -443,6 +448,7 @@ impl SeekBarState {
         self.shown_velocity = 0.0;
         self.last_fraction = None;
         self.last_move = None;
+        self.hd_ready = false;
     }
 
     /// Feed a wheel notch. The first one starts a wheel scrub at `position`;
@@ -553,6 +559,11 @@ impl SeekBarState {
         };
         let shown = self.smooth(target_fraction, now, tau);
 
+        self.hd_ready = source == ScrubSource::Drag
+            && self
+                .last_move
+                .is_some_and(|last| now.saturating_duration_since(last) >= HD_PREVIEW_DELAY);
+
         let released = source == ScrubSource::Wheel
             && self
                 .scrub
@@ -584,15 +595,22 @@ impl SeekBarState {
         Some(ScrubUpdate { time, released })
     }
 
+    /// The drag was held still long enough for a full-resolution overlay.
+    pub fn hd_ready(&self) -> bool {
+        self.hd_ready
+    }
+
     /// Release: the exact target of a finished scrub.
     pub fn finish(&mut self) -> Option<f64> {
         self.last_frame = None;
+        self.hd_ready = false;
         self.scrub.take().map(|scrub| scrub.target)
     }
 
     /// Esc: drop the scrub and return the position to restore.
     pub fn cancel(&mut self) -> Option<f64> {
         self.last_frame = None;
+        self.hd_ready = false;
         self.scrub.take().map(|scrub| scrub.origin)
     }
 }
@@ -730,6 +748,8 @@ pub struct SeekBarOutput {
     pub drag_released: bool,
     /// The exact seek comes from a wheel scrub going idle.
     pub wheel_released: bool,
+    /// Held still while dragging: refine the overlay at native resolution.
+    pub hd_preview: Option<f64>,
     /// Id of the track widget (the control panel's focus target).
     pub track_id: Option<egui::Id>,
 }
@@ -1092,6 +1112,13 @@ pub fn seek_bar_ui_ex(
                     output.drag_released = true;
                 }
             }
+            // After holding the drag still, the overlay is refined to the
+            // video's native resolution.
+            if state.hd_ready() {
+                output.hd_preview = state
+                    .shown()
+                    .map(|shown| position_from_fraction(shown, duration));
+            }
             if response.has_focus() && !state.is_dragging() {
                 let pressed = |ui: &mut egui::Ui, key: egui::Key| {
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
@@ -1387,6 +1414,37 @@ mod tests {
         );
         queue.cancel();
         assert_eq!(queue.target(), None);
+    }
+
+    #[test]
+    fn hd_preview_after_holding_the_drag_still() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        state.begin(0.0);
+        state.update(Some(Pos2::new(500.0, 13.0)), geometry(), 100.0, start);
+        // Just under the delay.
+        state.update(
+            Some(Pos2::new(500.0, 13.0)),
+            geometry(),
+            100.0,
+            start + HD_PREVIEW_DELAY - Duration::from_millis(1),
+        );
+        assert!(!state.hd_ready());
+        state.update(
+            Some(Pos2::new(500.0, 13.0)),
+            geometry(),
+            100.0,
+            start + HD_PREVIEW_DELAY + Duration::from_millis(1),
+        );
+        assert!(state.hd_ready());
+        // Moving again resets the hold.
+        state.update(
+            Some(Pos2::new(600.0, 13.0)),
+            geometry(),
+            100.0,
+            start + HD_PREVIEW_DELAY + Duration::from_millis(2),
+        );
+        assert!(!state.hd_ready());
     }
 
     #[test]
