@@ -338,6 +338,8 @@ struct Request {
     exact: bool,
     /// Native-resolution overlay image (held drag): memory only, no scaling.
     hd: bool,
+    /// Background preload work (throttled so it cannot starve playback).
+    background: bool,
     /// Time bucket the image belongs to (cache key).
     bucket: u64,
 }
@@ -539,6 +541,7 @@ impl ThumbnailService {
                     time: bucket_time(bucket, duration),
                     exact: false,
                     hd: false,
+                    background: true,
                     bucket,
                 }
             })
@@ -569,6 +572,7 @@ impl ThumbnailService {
                 time: bucket_time(index, duration),
                 exact: false,
                 hd: false,
+                background: true,
                 bucket: index,
             })
             .collect();
@@ -656,6 +660,7 @@ impl ThumbnailService {
             time: if time.is_finite() { time } else { 0.0 },
             exact,
             hd,
+            background: false,
             bucket,
         };
         self.push(|work| {
@@ -924,6 +929,7 @@ fn worker(
         // Native-resolution images are not marked done: they may be evicted
         // and requested again.
         complete(&shared, &request.key, generated.is_some() && !request.hd);
+        let background = request.background;
         let time = generated
             .as_ref()
             .and_then(|thumbnail| thumbnail.time)
@@ -935,6 +941,11 @@ fn worker(
             thumbnail: generated,
         });
         ctx.request_repaint();
+        if background {
+            // Duty cycle: preloading must not starve playback or the UI on a
+            // low-core CPU. Interactive requests simply wait this short nap.
+            thread::sleep(Duration::from_millis(120));
+        }
     }
     mpv::destroy(handle);
 }
@@ -1182,6 +1193,7 @@ mod tests {
                 time: 2.0,
                 exact: true,
                 hd: false,
+                background: false,
                 bucket: 0,
             }],
         );
@@ -1202,6 +1214,7 @@ mod tests {
                     time: 0.5,
                     exact: false,
                 hd: false,
+                    background: false,
                     bucket: 1,
                 },
                 Request {
@@ -1210,6 +1223,7 @@ mod tests {
                     time: 1.5,
                     exact: false,
                 hd: false,
+                    background: false,
                     bucket: 2,
                 },
             ],
@@ -1235,6 +1249,7 @@ mod tests {
                     time: 1.0,
                     exact: true,
                     hd,
+                    background: false,
                     bucket: 0,
                 }],
             );
@@ -1287,6 +1302,7 @@ mod tests {
                 time: 0.3 + index as f64 * 0.3,
                 exact: false,
                 hd: false,
+                background: false,
                 bucket: index,
             })
             .collect();
@@ -1307,6 +1323,7 @@ mod tests {
                     time: 0.2 + index as f64 * 0.2,
                     exact: false,
                 hd: false,
+                    background: false,
                     bucket: index,
                 }],
             );
@@ -1333,6 +1350,7 @@ mod tests {
                 time: 1.0,
                 exact: false,
                 hd: false,
+                background: false,
                 bucket: 0,
             }],
         );
@@ -1346,6 +1364,7 @@ mod tests {
                     time,
                     exact,
                     hd: true,
+                    background: false,
                     bucket: 0,
                 }],
             );
@@ -1423,6 +1442,7 @@ mod tests {
             time: 0.0,
             exact: false,
                 hd: false,
+            background: false,
             bucket: 0,
         };
         let mut queue = WorkQueue {
@@ -1450,6 +1470,7 @@ mod tests {
             time: 0.0,
             exact: false,
                 hd: false,
+            background: false,
             bucket: 0,
         };
         let mut queue = WorkQueue {
@@ -1475,6 +1496,7 @@ mod tests {
             time: 0.0,
             exact: false,
             hd: false,
+            background: false,
             bucket: 0,
         };
         let mut queue = WorkQueue {
