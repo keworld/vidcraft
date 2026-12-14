@@ -60,6 +60,13 @@ fn should_pause(paused: i32) -> bool {
     paused == 0
 }
 
+/// One chapter of the current file (mpv `chapter-list`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chapter {
+    pub time: f64,
+    pub title: String,
+}
+
 /// Player: facade over the libmpv handle.
 pub struct Player {
     handle: *mut c_void,
@@ -73,6 +80,7 @@ pub struct Player {
     title: String,
     idle: bool,
     seekable: bool,
+    chapters: Vec<Chapter>,
     observed: HashMap<u64, String>,
     next_userdata: u64,
     last_position_signal: Instant,
@@ -94,6 +102,7 @@ impl Player {
             title: String::new(),
             idle: true,
             seekable: true,
+            chapters: Vec::new(),
             observed: HashMap::new(),
             next_userdata: 1,
             last_position_signal: Instant::now(),
@@ -239,6 +248,38 @@ impl Player {
         }
     }
 
+    /// Read the chapter list through the per-index property paths
+    /// (`chapter-list/count`, `chapter-list/N/time|title`), which the mpv
+    /// property system exposes without node parsing.
+    fn read_chapters(&self) -> Vec<Chapter> {
+        let mut count: i64 = 0;
+        if mpv::get_property_int64(self.handle, "chapter-list/count", &mut count) < 0 || count <= 0 {
+            return Vec::new();
+        }
+        let mut chapters = Vec::new();
+        for index in 0..count.min(2000) {
+            let mut time = 0.0;
+            if mpv::get_property_double(
+                self.handle,
+                &format!("chapter-list/{index}/time"),
+                &mut time,
+            ) < 0
+            {
+                continue;
+            }
+            let title = mpv::get_property_string(
+                self.handle,
+                &format!("chapter-list/{index}/title"),
+            )
+            .unwrap_or_default();
+            chapters.push(Chapter {
+                time: normalize_position(time),
+                title,
+            });
+        }
+        chapters
+    }
+
     // ----- commands ---------------------------------------------------------
 
     pub fn load(&mut self, path: &str, audio_url: &str) -> Result<(), StatusT> {
@@ -333,6 +374,29 @@ impl Player {
         let args = ["seek".to_string(), format!("{seconds:.3}"), mode.to_string()];
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         if mpv::command(self.handle, &arg_refs) < 0 {
+            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+        }
+        Ok(())
+    }
+
+    /// Move to the previous/next chapter (`add chapter <delta>`).
+    pub fn seek_chapter(&mut self, delta: i64) -> Result<(), StatusT> {
+        self.ensure_initialized()?;
+        if self.chapters.is_empty() {
+            return Ok(());
+        }
+        let delta = delta.to_string();
+        if mpv::command(self.handle, &["add", "chapter", &delta]) < 0 {
+            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+        }
+        Ok(())
+    }
+
+    /// Step exactly one frame forward/back (the caller pauses first).
+    pub fn frame_step(&mut self, forward: bool) -> Result<(), StatusT> {
+        self.ensure_initialized()?;
+        let command = if forward { "frame-step" } else { "frame-back-step" };
+        if mpv::command(self.handle, &[command]) < 0 {
             return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
         }
         Ok(())
@@ -754,6 +818,11 @@ impl Player {
         self.seekable
     }
 
+    /// Chapters of the loaded file, in playback order.
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
+
     pub fn volume(&self) -> i32 {
         self.volume
     }
@@ -833,6 +902,7 @@ impl Player {
                 if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
                     self.seekable = flag != 0;
                 }
+                self.chapters = self.read_chapters();
             }
             MPV_EVENT_PROPERTY_CHANGE => {
                 if ev.data.is_null() {

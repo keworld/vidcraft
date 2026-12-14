@@ -470,6 +470,8 @@ pub struct SeekBarOutput {
     pub cancel_restore: Option<f64>,
     /// The time label was clicked.
     pub toggle_remaining: bool,
+    /// The slider currently holds keyboard focus (the panel must not hide).
+    pub focused: bool,
 }
 
 fn paint_seek_track(
@@ -730,6 +732,7 @@ pub fn seek_bar_ui_ex(
             );
         }
         if response.has_focus() {
+            output.focused = true;
             ui.painter().rect_stroke(
                 rect.expand(1.0),
                 3.0,
@@ -1070,7 +1073,8 @@ mod tests {
         let target = output.commit.expect("a click commits an exact seek");
         assert!(target > 50.0 && target <= 100.0, "target = {target}");
         // No further seek after the release.
-        assert_eq!(drive(&ctx, &mut state, vec![], 100.0), SeekBarOutput::default());
+        let idle = drive(&ctx, &mut state, vec![], 100.0);
+        assert_eq!((idle.preview, idle.commit, idle.cancel_restore), (None, None, None));
     }
 
     #[test]
@@ -1086,7 +1090,8 @@ mod tests {
         let output = drive(&ctx, &mut state, vec![button(at(500.0), false)], 100.0);
         assert!(output.commit.is_some(), "release commits the exact seek");
         assert!(!state.is_dragging());
-        assert_eq!(drive(&ctx, &mut state, vec![], 100.0), SeekBarOutput::default());
+        let idle = drive(&ctx, &mut state, vec![], 100.0);
+        assert_eq!((idle.preview, idle.commit, idle.cancel_restore), (None, None, None));
     }
 
     #[test]

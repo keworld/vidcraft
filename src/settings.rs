@@ -28,8 +28,9 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("speed", "1.0".to_string()),
         ("loopMode", "0".to_string()),
         ("playback/defaultSpeed", "1.0".to_string()),
-        ("playback/seekStep", "10".to_string()),
+        ("playback/seekStep", "5".to_string()),
         ("playback/seekThrottleMs", "250".to_string()),
+        ("playback/resumeEnabled", "true".to_string()),
         ("audio/volumeStep", "5".to_string()),
         ("autoScanFolder", "true".to_string()),
         ("scanRecursive", "false".to_string()),
@@ -105,6 +106,16 @@ impl Settings {
     /// Look up a raw string value.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(|value| value.as_str())
+    }
+
+    /// All keys starting with `prefix` (grouped on-demand settings such as
+    /// resume points or per-video subtitle state).
+    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.values
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     /// Remove a key (e.g. resetting a shortcut override to its default).
@@ -253,7 +264,7 @@ mod tests {
         assert_eq!(settings.get_f64("speed"), Some(1.0));
         assert_eq!(settings.get_int("loopMode"), Some(0));
         assert_eq!(settings.get_f64("playback/defaultSpeed"), Some(1.0));
-        assert_eq!(settings.get_int("playback/seekStep"), Some(10));
+        assert_eq!(settings.get_int("playback/seekStep"), Some(5));
         assert_eq!(settings.get_int("audio/volumeStep"), Some(5));
         assert_eq!(settings.get_bool("autoScanFolder"), Some(true));
         assert_eq!(settings.get_bool("scanRecursive"), Some(false));

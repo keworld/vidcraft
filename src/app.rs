@@ -16,7 +16,8 @@ use crate::playlist::order::{PlaybackEndReason, PlaybackOrder, RepeatMode};
 use crate::playlist::{Playlist, PlaylistItem};
 use crate::player::renderer::Renderer;
 use crate::player::types::{EndReason, PlaybackState};
-use crate::player::Player;
+use crate::player::{Chapter, Player};
+use crate::resume;
 use crate::settings::Settings;
 use crate::subtitle::{
     self, SavedChoice, SelectionInput, SubtitlePrefs, SubtitleTrack, VideoSubtitleState,
@@ -70,6 +71,11 @@ pub struct VidCraftApp {
     gesture: ClickGestureRecognizer,
     seek_bar: seek_bar::SeekBarState,
     seek_queue: seek_bar::SeekQueue,
+    seek_focused: bool,
+    chapters: Vec<Chapter>,
+    resume_offer: Option<f64>,
+    resume_check_pending: bool,
+    last_resume_save: Instant,
     ab_loop: Option<crate::ui::seek_bar::AbLoop>,
     zoom: f64,
     title_bar_state: TitleBarState,
@@ -119,6 +125,11 @@ const SEEK_ACTION_IDS: &[&str] = &[
     "playback.seekForward1",
     "playback.seekStart",
     "playback.seekEnd",
+    "playback.frameBack",
+    "playback.frameForward",
+    "playback.chapterPrev",
+    "playback.chapterNext",
+    "playback.abLoop",
 ];
 
 fn shuffle_seed() -> u32 {
@@ -194,6 +205,11 @@ impl VidCraftApp {
             gesture: ClickGestureRecognizer::new(),
             seek_bar: seek_bar::SeekBarState::default(),
             seek_queue: seek_bar::SeekQueue::default(),
+            seek_focused: false,
+            chapters: Vec::new(),
+            resume_offer: None,
+            resume_check_pending: false,
+            last_resume_save: Instant::now(),
             ab_loop: None,
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
@@ -275,6 +291,8 @@ impl VidCraftApp {
 
     /// Load and play one playlist item; the order records the new current.
     fn play_playlist_index(&mut self, index: usize) {
+        // Remember where the outgoing file was before its state disappears.
+        self.save_resume_now();
         let Some(item) = self.playlist.item_at(index) else {
             return;
         };
@@ -540,6 +558,15 @@ impl VidCraftApp {
                 "playback.seekForward1" => self.seek_by(1.0),
                 "playback.seekStart" => self.seek_to_exact(0.0),
                 "playback.seekEnd" => self.seek_to_exact(self.player.duration()),
+                "playback.frameBack" => self.frame_step(false),
+                "playback.frameForward" => self.frame_step(true),
+                "playback.chapterPrev" => {
+                    let _ = self.player.seek_chapter(-1);
+                }
+                "playback.chapterNext" => {
+                    let _ = self.player.seek_chapter(1);
+                }
+                "playback.abLoop" => self.cycle_ab(),
                 "audio.volumeUp" => self.step_volume(1),
                 "audio.volumeDown" => self.step_volume(-1),
                 "subtitle.next" => {
@@ -927,6 +954,14 @@ impl VidCraftApp {
             ""
         };
         let config = self.seek_config();
+        let chapters: Vec<seek_bar::ChapterMark> = self
+            .chapters
+            .iter()
+            .map(|chapter| seek_bar::ChapterMark {
+                time: chapter.time,
+                title: chapter.title.clone(),
+            })
+            .collect();
         // While dragging the thumb follows the pointer and engine updates are
         // ignored (spec C2); pending shortcuts show their target too.
         let display_position = self
@@ -942,7 +977,7 @@ impl VidCraftApp {
                 position: display_position,
                 duration,
                 ab: self.ab_loop,
-                chapters: &[],
+                chapters: &chapters,
                 config,
                 enabled,
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
@@ -955,6 +990,7 @@ impl VidCraftApp {
             self.ui_state
                 .set(ui_state::SHOW_REMAINING, UiValue::Bool(next));
         }
+        self.seek_focused = output.focused;
         if let Some(origin) = output.cancel_restore {
             self.seek_queue.cancel();
             let _ = self.player.seek_absolute(origin, false);
@@ -965,6 +1001,20 @@ impl VidCraftApp {
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             self.seek_to_exact(target);
+        }
+        // Offer to start over when the file resumes at a remembered position.
+        if let Some(position) = self.resume_offer {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(format!(
+                        "Watch from start ({})",
+                        seek_bar::format_time_fixed(position)
+                    ))
+                    .clicked()
+                {
+                    self.start_over();
+                }
+            });
         }
         let playing = self.player.state() == PlaybackState::Playing;
         let changes = crate::ui::transport_panel::transport_panel(
@@ -1045,6 +1095,117 @@ impl VidCraftApp {
             .request_step(self.player.position(), delta, duration);
     }
 
+    /// Position the next seek works from: the newest pending target, else the
+    /// engine position.
+    fn seek_base(&self) -> f64 {
+        self.seek_queue
+            .target()
+            .unwrap_or_else(|| self.player.position())
+    }
+
+    /// Step one frame, pausing first (spec: frame step pauses).
+    fn frame_step(&mut self, forward: bool) {
+        let _ = self.player.pause();
+        if self.player.frame_step(forward).is_err() {
+            self.notify_error("Frame step failed");
+        }
+    }
+
+    /// `L` cycles A, then B, then clears the A-B loop.
+    fn cycle_ab(&mut self) {
+        match self.ab_loop {
+            None => {
+                let a = self.seek_base();
+                self.set_ab_a(a);
+            }
+            Some(ab) if ab.b.is_none() => {
+                let b = self.seek_base();
+                self.set_ab_b(b);
+            }
+            Some(_) => {
+                self.ab_loop = None;
+                let _ = self.player.set_ab_loop(0.0, 0.0, true);
+                self.notify_info("A-B loop cleared");
+            }
+        }
+    }
+
+    // ----- resume memory ------------------------------------------------------
+
+    fn resume_enabled(&self) -> bool {
+        self.settings
+            .get_bool(resume::ENABLED_KEY)
+            .unwrap_or(true)
+    }
+
+    /// Persist the current position when it is meaningful. Returns nothing;
+    /// the config file is only rewritten when the stored value changed.
+    fn save_resume_now(&mut self) {
+        if !self.resume_enabled() {
+            return;
+        }
+        let Some(path) = self.current_media_path() else {
+            return;
+        };
+        let duration = self.player.duration();
+        if duration <= 0.0 || self.player.idle_active() {
+            return;
+        }
+        if resume::save(
+            &mut self.settings,
+            Path::new(&path),
+            self.player.position(),
+            duration,
+        ) {
+            let _ = self.settings.save();
+        }
+    }
+
+    /// Every 5 s while a file is open (spec §3.4).
+    fn persist_resume(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_resume_save)
+            < Duration::from_secs(resume::SAVE_INTERVAL_SECONDS)
+        {
+            return;
+        }
+        self.last_resume_save = now;
+        self.save_resume_now();
+    }
+
+    /// Once per loaded file: if a valid position was remembered, seek there
+    /// and offer "Watch from start".
+    fn check_resume(&mut self) {
+        if !self.resume_check_pending {
+            return;
+        }
+        let duration = self.player.duration();
+        if duration <= 0.0 || self.player.idle_active() {
+            return;
+        }
+        self.resume_check_pending = false;
+        if !self.resume_enabled() {
+            return;
+        }
+        let Some(path) = self.current_media_path() else {
+            return;
+        };
+        if let Some(position) = resume::load(&self.settings, Path::new(&path), duration) {
+            self.resume_offer = Some(position);
+            self.seek_to_exact(position);
+        }
+    }
+
+    /// Drop the offer, forget the saved position and go back to 0.
+    fn start_over(&mut self) {
+        self.resume_offer = None;
+        if let Some(path) = self.current_media_path() {
+            if resume::clear(&mut self.settings, Path::new(&path)) {
+                let _ = self.settings.save();
+            }
+        }
+        self.seek_to_exact(0.0);
+    }
+
     // ----- subtitles ----------------------------------------------------------
 
     fn current_media_path(&self) -> Option<String> {
@@ -1083,6 +1244,11 @@ impl VidCraftApp {
         }
         self.subtitle_tracks = self.player.subtitle_tracks();
         self.apply_current_subtitle_selection();
+        // Chapters and the resume offer belong to the new file.
+        self.chapters = self.player.chapters().to_vec();
+        self.resume_offer = None;
+        self.resume_check_pending = true;
+        self.last_resume_save = Instant::now();
     }
 
     /// Apply the selection rules to the current track list.
@@ -1313,6 +1479,7 @@ impl eframe::App for VidCraftApp {
             self.subtitle_refresh = false;
             self.refresh_subtitle_ui();
         }
+        self.check_resume();
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
         // request_repaint from their threads); autohide schedules its own
@@ -1395,6 +1562,7 @@ impl eframe::App for VidCraftApp {
         let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
         let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
         let interaction_blocked = pointer_down
+            || self.seek_focused
             || self.context_menu.is_some()
             || self.dialog_purpose.is_some()
             || self.dialogs.any_open();
@@ -1645,6 +1813,9 @@ impl eframe::App for VidCraftApp {
             if outcome.preferences_applied {
                 let speed = self.settings.get_f64("playback/defaultSpeed").unwrap_or(1.0);
                 let _ = self.player.set_speed(speed);
+                if outcome.resume_history_cleared {
+                    self.resume_offer = None;
+                }
                 self.subtitle_prefs = SubtitlePrefs::load(&self.settings);
                 let _ = self.player.apply_subtitle_prefs(&self.subtitle_prefs);
                 if self.subtitle_state.choice == SavedChoice::None {
@@ -1679,6 +1850,7 @@ impl eframe::App for VidCraftApp {
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());
         self.handle_startup_path();
+        self.persist_resume(now);
         self.persist_ui_state(now);
         let playlist_rows = self.playlist.len();
         if let Some(perf) = &mut self.perf {
@@ -1690,6 +1862,8 @@ impl eframe::App for VidCraftApp {
         if let Some(perf) = &mut self.perf {
             perf.finish();
         }
+        // Keep the exact position of the closing file.
+        self.save_resume_now();
         // Flush UI state and the window geometry once, at shutdown.
         if !self.window_maximized && !self.checkables.fullscreen {
             if let Some(rect) = self.last_window_rect {

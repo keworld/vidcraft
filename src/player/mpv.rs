@@ -226,6 +226,23 @@ pub fn get_property_flag(handle: *mut c_void, name: &str, out: &mut i32) -> c_in
     result
 }
 
+pub fn get_property_int64(handle: *mut c_void, name: &str, out: &mut i64) -> c_int {
+    let name = cstr(name);
+    let mut data: i64 = 0;
+    let result = unsafe {
+        mpv_get_property(
+            handle,
+            name.as_ptr(),
+            MPV_FORMAT_INT64,
+            std::ptr::addr_of_mut!(data) as *mut c_void,
+        )
+    };
+    if result >= 0 {
+        *out = data;
+    }
+    result
+}
+
 pub fn get_property_string(handle: *mut c_void, name: &str) -> Option<String> {
     let name = cstr(name);
     let ptr = unsafe { mpv_get_property_string(handle, name.as_ptr()) };

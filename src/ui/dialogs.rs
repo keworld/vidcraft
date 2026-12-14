@@ -14,6 +14,8 @@ use crate::ui_state;
 pub struct DialogOutcome {
     /// Preferences were saved: re-apply the default speed to the player.
     pub preferences_applied: bool,
+    /// The resume history was cleared from Preferences.
+    pub resume_history_cleared: bool,
     /// Open this URL (Open URL dialog accepted).
     pub open_url: Option<String>,
 }
@@ -23,6 +25,8 @@ pub struct DialogOutcome {
 struct PreferencesDraft {
     default_speed: String,
     seek_step: i32,
+    resume_enabled: bool,
+    clear_resume: bool,
     auto_scan: bool,
     scan_recursive: bool,
     subtitle: SubtitlePrefs,
@@ -35,7 +39,11 @@ impl PreferencesDraft {
                 "{:.2}",
                 settings.get_f64("playback/defaultSpeed").unwrap_or(1.0)
             ),
-            seek_step: settings.get_int("playback/seekStep").unwrap_or(10) as i32,
+            seek_step: settings.get_int("playback/seekStep").unwrap_or(5) as i32,
+            resume_enabled: settings
+                .get_bool(crate::resume::ENABLED_KEY)
+                .unwrap_or(true),
+            clear_resume: false,
             auto_scan: settings.get_bool("autoScanFolder").unwrap_or(true),
             scan_recursive: settings.get_bool("scanRecursive").unwrap_or(false),
             subtitle: SubtitlePrefs::load(settings),
@@ -267,6 +275,13 @@ fn show_preferences(
                     ui.add(egui::DragValue::new(&mut draft.seek_step).range(1..=600).suffix(" s"));
                     ui.end_row();
                 });
+            ui.checkbox(&mut draft.resume_enabled, "Remember playback position");
+            if ui.button("Clear resume history").clicked() {
+                draft.clear_resume = true;
+            }
+            if draft.clear_resume {
+                ui.label("Resume history will be cleared when you press OK.");
+            }
             ui.separator();
             ui.heading("Folder Scan");
             ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
@@ -373,6 +388,11 @@ fn show_preferences(
                 } else {
                     settings.set("playback/defaultSpeed", speed);
                     settings.set("playback/seekStep", draft.seek_step);
+                    settings.set(crate::resume::ENABLED_KEY, draft.resume_enabled);
+                    if draft.clear_resume {
+                        crate::resume::clear_all(settings);
+                        outcome.resume_history_cleared = true;
+                    }
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
                     draft.subtitle.save(settings);
