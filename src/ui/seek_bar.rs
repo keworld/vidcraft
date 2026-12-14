@@ -186,6 +186,8 @@ pub const PREVIEW_SETTLE: Duration = Duration::from_millis(80);
 /// from rest (ease-in), glides and settles without overshoot, so a fast cursor
 /// jump is seen sliding instead of teleporting.
 pub const THUMB_SPRING_TAU: f32 = 0.07;
+/// Tighter follow for discrete wheel steps (no long slide after a notch).
+pub const WHEEL_SPRING_TAU: f32 = 0.02;
 
 /// Configurable thresholds of the seek bar. The app fills them from settings;
 /// the defaults match the specification.
@@ -457,6 +459,9 @@ impl SeekBarState {
             Some(scrub) if scrub.source == ScrubSource::Wheel => {
                 scrub.target = step_target(scrub.target, delta, duration);
                 scrub.last_notch = Some(now);
+                // Restart the spring from rest for every notch: no carried
+                // momentum when the wheel reverses direction.
+                self.shown_velocity = 0.0;
                 true
             }
             Some(_) => false,
@@ -481,7 +486,7 @@ impl SeekBarState {
 
     /// Critically damped spring towards the target fraction: it starts from
     /// rest (ease-in), never overshoots and snaps once close.
-    fn smooth(&mut self, target: f32, now: Instant) -> f32 {
+    fn smooth(&mut self, target: f32, now: Instant, tau: f32) -> f32 {
         let Some(last) = self.last_frame else {
             self.shown_fraction = target;
             self.shown_velocity = 0.0;
@@ -496,7 +501,7 @@ impl SeekBarState {
         if dt <= 0.0 {
             return self.shown_fraction;
         }
-        let omega = 1.0 / THUMB_SPRING_TAU;
+        let omega = 1.0 / tau;
         let offset = self.shown_fraction - target;
         let velocity = self.shown_velocity;
         let decay = (-omega * dt).exp();
@@ -541,7 +546,12 @@ impl SeekBarState {
             self.last_fraction = Some(target_fraction);
             self.last_move = Some(now);
         }
-        let shown = self.smooth(target_fraction, now);
+        let tau = if source == ScrubSource::Wheel {
+            WHEEL_SPRING_TAU
+        } else {
+            THUMB_SPRING_TAU
+        };
+        let shown = self.smooth(target_fraction, now, tau);
 
         let released = source == ScrubSource::Wheel
             && self
@@ -1191,7 +1201,10 @@ pub fn seek_bar_ui_ex(
                     // label claims: what you see is what a click gets.
                     let image = input.preview_image;
                     let label_time = image.map(|image| image.time).unwrap_or(time);
-                    output.cursor_time = Some(label_time);
+                    // The app tracks the real pointer time (to request the
+                    // image under it) - never the image's own time, which
+                    // would pin the preview to the first image forever.
+                    output.cursor_time = Some(time);
                     show_seek_tooltip(
                         ui.ctx(),
                         SeekTooltip {
@@ -1433,6 +1446,23 @@ mod tests {
         assert!(update.released);
         assert_eq!(state.finish(), Some(20.0));
         assert!(!state.is_scrubbing());
+    }
+
+    #[test]
+    fn wheel_reversal_does_not_overshoot_its_target() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        state.wheel_notch(50.0, 100.0, 5.0, start);
+        for i in 1..=5 {
+            state.update(None, geometry(), 100.0, start + Duration::from_millis(16 * i));
+        }
+        // Reverse past the painted position: momentum must not carry it.
+        state.wheel_notch(50.0, 100.0, -10.0, start + Duration::from_millis(80));
+        for i in 6..=40 {
+            state.update(None, geometry(), 100.0, start + Duration::from_millis(16 * i));
+        }
+        let shown = state.shown().unwrap();
+        assert!(shown >= 0.45 - 1e-4, "overshot below the target: {shown}");
     }
 
     #[test]
@@ -1762,6 +1792,10 @@ mod tests {
             }),
         );
         assert_eq!(output.commit, Some(76.5));
+        // Regression: cursor_time must stay the REAL pointer time, not the
+        // image time, or the app would keep requesting the same image forever.
+        let cursor = output.cursor_time.unwrap();
+        assert!((cursor - 76.5).abs() > 0.1, "cursor_time = {cursor}");
     }
 
 
