@@ -116,6 +116,9 @@ pub struct VidCraftApp {
     preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
     seek_handoff: Option<SeekHandoff>,
+    /// Seek requested while nothing was loaded (after the video ended): it is
+    /// applied once the reloaded file reports FILE_LOADED.
+    pending_seek_after_load: Option<(usize, f64)>,
     ab_loop: Option<crate::ui::seek_bar::AbLoop>,
     zoom: f64,
     title_bar_state: TitleBarState,
@@ -262,6 +265,7 @@ impl VidCraftApp {
             hover_thumbnail: None,
             preload_pending: false,
             seek_handoff: None,
+            pending_seek_after_load: None,
             ab_loop: None,
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
@@ -591,7 +595,7 @@ impl VidCraftApp {
         for command in self.checkables.take_commands() {
             match command.as_str() {
                 "playback.playPause" => {
-                    let _ = self.player.toggle_play_pause();
+                    self.toggle_play_pause();
                 }
                 "playback.previous" => self.play_previous(),
                 "playback.next" => self.play_next(PlaybackEndReason::Manual),
@@ -1195,6 +1199,19 @@ impl VidCraftApp {
     /// Exact seek with the spec's end guard; a failed command restores the
     /// engine position and reports concisely.
     fn seek_to_exact(&mut self, target: f64) {
+        if self.player.idle_active() {
+            // Playback ended (or stopped): nothing is loaded to seek. Reload
+            // the current entry and apply the seek once it is ready.
+            if let Some(index) = reload_target(
+                true,
+                self.playlist.current_index(),
+                self.playlist.len(),
+            ) {
+                self.pending_seek_after_load = Some((index, target));
+                self.play_playlist_index(index);
+            }
+            return;
+        }
         let duration = self.player.duration();
         let target = seek_bar::clamp_seek_target(target, duration);
         let previous = self.player.position();
@@ -1202,6 +1219,20 @@ impl VidCraftApp {
             let _ = self.player.seek_absolute(previous, false);
             self.notify_error("Seek failed");
         }
+    }
+
+    /// Play/pause that also works after the video ended: with nothing loaded
+    /// it reloads the current entry and plays it from the start.
+    fn toggle_play_pause(&mut self) {
+        if let Some(index) = reload_target(
+            self.player.idle_active(),
+            self.playlist.current_index(),
+            self.playlist.len(),
+        ) {
+            self.play_playlist_index(index);
+            return;
+        }
+        let _ = self.player.toggle_play_pause();
     }
 
     /// Relative seek accumulated from the newest pending target, so quick
@@ -1303,6 +1334,13 @@ impl VidCraftApp {
             return;
         }
         self.resume_check_pending = false;
+        // An explicit seek after the end wins over the resume offer.
+        if let Some((index, target)) = self.pending_seek_after_load.take() {
+            if self.playlist.current_index() == Some(index) {
+                self.seek_to_exact(target);
+            }
+            return;
+        }
         if !self.resume_enabled() {
             return;
         }
@@ -2057,6 +2095,15 @@ impl eframe::App for VidCraftApp {
     }
 }
 
+/// Playlist entry to reload when an action needs a loaded file again
+/// (`current`, else the first entry), or None when idle with nothing to play.
+fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Option<usize> {
+    if !idle {
+        return None;
+    }
+    current.or((playlist_len > 0).then_some(0))
+}
+
 /// Convert a parsed shortcut into egui modifiers.
 fn modifiers_from_spec(spec: &crate::shortcuts::KeySpec) -> egui::Modifiers {
     let mut modifiers = egui::Modifiers::NONE;
@@ -2179,5 +2226,13 @@ mod tests {
         // Or the timeout wins and the overlay must still go away.
         assert!(!handoff.ready(now + Duration::from_millis(100), 60.0));
         assert!(handoff.ready(now + SeekHandoff::TIMEOUT, 60.0));
+    }
+
+    #[test]
+    fn reload_target_only_applies_when_idle_and_something_is_playable() {
+        assert_eq!(reload_target(false, Some(2), 5), None);
+        assert_eq!(reload_target(true, Some(2), 5), Some(2));
+        assert_eq!(reload_target(true, None, 5), Some(0));
+        assert_eq!(reload_target(true, None, 0), None);
     }
 }

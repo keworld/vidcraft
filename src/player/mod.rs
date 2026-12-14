@@ -905,6 +905,11 @@ impl Player {
                         self.idle = true;
                     }
                 }
+                if reason == EndReasonT::Eof && self.duration > 0.0 {
+                    // The file played to its end: the thumb belongs on the
+                    // right edge, not at the last frame's timestamp.
+                    self.position = self.duration;
+                }
             }
             MPV_EVENT_FILE_LOADED => {
                 self.position = 0.0;
@@ -945,6 +950,12 @@ impl Player {
                         }
                     }
                     "time-pos" => {
+                        // After the file ended the position is pinned to the
+                        // end (the thumb must sit at max); a trailing event
+                        // must not pull it back.
+                        if self.idle {
+                            return;
+                        }
                         let now = Instant::now();
                         if now.duration_since(self.last_position_signal) >= Duration::from_millis(250) {
                             let mut v = 0.0;
@@ -987,6 +998,12 @@ impl Player {
                         }
                     }
                     "seekable" => {
+                        // Keep the last file's value while nothing is loaded:
+                        // after the video ends the bar must stay usable (a
+                        // seek then reloads the entry).
+                        if self.idle {
+                            return;
+                        }
                         let mut flag = 1;
                         if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
                             self.seekable = flag != 0;
@@ -1073,5 +1090,29 @@ mod tests {
         assert_eq!(normalize_position(-1.0), 0.0);
         assert_eq!(normalize_position(f64::NAN), 0.0);
         assert_eq!(normalize_position(f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn end_of_file_puts_the_position_at_the_end() {
+        let mut player = Player::new();
+        player.initialize(true).unwrap();
+        player.duration = 120.0;
+        player.position = 119.4;
+        let mut end = mpv_event_end_file {
+            reason: MPV_END_FILE_REASON_EOF,
+            error: 0,
+            playlist_entry_id: 0,
+            playlist_insert_id: 0,
+            playlist_insert_num_entries: 0,
+        };
+        let event = mpv_event {
+            event_id: MPV_EVENT_END_FILE,
+            error: 0,
+            reply_userdata: 0,
+            data: std::ptr::addr_of_mut!(end) as *mut c_void,
+        };
+        player.handle_event(event);
+        assert_eq!(player.position(), 120.0);
+        assert!(player.idle_active());
     }
 }
