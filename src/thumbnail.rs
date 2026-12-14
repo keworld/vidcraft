@@ -111,15 +111,20 @@ pub struct Thumbnail {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Position of the decoded frame, when known. A keyframe preview may land
+    /// before the requested time, so this - not the request - is the truth.
+    pub time: Option<f64>,
 }
 
-const MAGIC: &[u8; 4] = b"VCT1";
+const MAGIC_V1: &[u8; 4] = b"VCT1";
+const MAGIC_V2: &[u8; 4] = b"VCT2";
 
 impl Thumbnail {
-    /// `VCT1` + width + height (little-endian u32) + RGBA rows.
+    /// `VCT2` + time + width + height (little-endian) + RGBA rows.
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(12 + self.rgba.len());
-        bytes.extend_from_slice(MAGIC);
+        let mut bytes = Vec::with_capacity(20 + self.rgba.len());
+        bytes.extend_from_slice(MAGIC_V2);
+        bytes.extend_from_slice(&self.time.unwrap_or(f64::NAN).to_le_bytes());
         bytes.extend_from_slice(&self.width.to_le_bytes());
         bytes.extend_from_slice(&self.height.to_le_bytes());
         bytes.extend_from_slice(&self.rgba);
@@ -127,12 +132,18 @@ impl Thumbnail {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 12 || &bytes[..4] != MAGIC {
+        let (time, width_at) = if bytes.len() >= 20 && &bytes[..4] == MAGIC_V2 {
+            let time = f64::from_le_bytes(bytes[4..12].try_into().ok()?);
+            (time.is_finite().then_some(time), 12)
+        } else if bytes.len() >= 12 && &bytes[..4] == MAGIC_V1 {
+            // Legacy entry written before the frame time was stored.
+            (None, 4)
+        } else {
             return None;
-        }
-        let width = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-        let height = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-        let rgba = bytes[12..].to_vec();
+        };
+        let width = u32::from_le_bytes(bytes[width_at..width_at + 4].try_into().ok()?);
+        let height = u32::from_le_bytes(bytes[width_at + 4..width_at + 8].try_into().ok()?);
+        let rgba = bytes[width_at + 8..].to_vec();
         if rgba.len() != width as usize * height as usize * 4 {
             return None;
         }
@@ -140,6 +151,7 @@ impl Thumbnail {
             width,
             height,
             rgba,
+            time,
         })
     }
 }
@@ -601,9 +613,10 @@ fn worker(
             Err(TryRecvError::Disconnected) => break,
         };
         if let Some(thumbnail) = cache.load(&request.key) {
+            let time = thumbnail.time.unwrap_or(request.time);
             let _ = results.send(Generated {
                 key: request.key,
-                time: request.time,
+                time,
                 thumbnail: Some(thumbnail),
             });
             ctx.request_repaint();
@@ -658,10 +671,15 @@ fn worker(
         let generated = image_path.and_then(|path| {
             let decoded = image::open(&path).ok().map(|image| {
                 let rgba = image.to_rgba8();
+                // The frame really shown: a keyframe seek lands before the
+                // requested time, and the tooltip must claim the real one.
+                let mut actual = request.time;
+                let _ = mpv::get_property_double(handle, "time-pos", &mut actual);
                 Thumbnail {
                     width: rgba.width(),
                     height: rgba.height(),
                     rgba: rgba.into_raw(),
+                    time: Some(if actual.is_finite() { actual } else { request.time }),
                 }
             });
             let _ = fs::remove_file(&path);
@@ -670,9 +688,13 @@ fn worker(
         if let Some(thumbnail) = &generated {
             cache.store(&request.key, thumbnail);
         }
+        let time = generated
+            .as_ref()
+            .and_then(|thumbnail| thumbnail.time)
+            .unwrap_or(request.time);
         let _ = results.send(Generated {
             key: request.key,
-            time: request.time,
+            time,
             thumbnail: generated,
         });
         ctx.request_repaint();
@@ -701,6 +723,7 @@ mod tests {
             width: 2,
             height: 1,
             rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            time: Some(12.5),
         };
         assert_eq!(Thumbnail::decode(&thumbnail.encode()), Some(thumbnail));
         assert_eq!(Thumbnail::decode(b"nope"), None);
@@ -709,10 +732,20 @@ mod tests {
             width: 2,
             height: 2,
             rgba: vec![0; 16],
+            time: None,
         }
         .encode();
         bytes.pop();
         assert_eq!(Thumbnail::decode(&bytes), None);
+        // Legacy VCT1 entries (no stored time) still decode.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"VCT1");
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&[1, 2, 3, 4]);
+        let decoded = Thumbnail::decode(&legacy).unwrap();
+        assert_eq!(decoded.time, None);
+        assert_eq!(decoded.rgba, vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -771,6 +804,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![9, 8, 7, 6],
+            time: Some(3.0),
         };
         let entry_size = thumbnail.encode().len() as u64;
         // Room for two entries.

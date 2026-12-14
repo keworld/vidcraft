@@ -1041,12 +1041,20 @@ impl VidCraftApp {
                 enabled,
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
                 show_remaining,
-                thumbnail: self.hover_thumbnail.as_ref().map(|hit| &hit.texture),
-                preview_image_time: self
-                    .hover_thumbnail
-                    .as_ref()
-                    .filter(|hit| hit.precise)
-                    .map(|hit| hit.time),
+                preview_image: self.hover_thumbnail.as_ref().map(|hit| {
+                    seek_bar::TooltipImage {
+                        time: hit.time,
+                        // A precise image is exact within a quarter second;
+                        // the keyframe bucket fallback can sit a whole bucket
+                        // before its request time.
+                        tolerance: if hit.precise {
+                            1.0
+                        } else {
+                            duration / thumbnail::BUCKETS_PER_VIDEO as f64
+                        },
+                        texture: &hit.texture,
+                    }
+                }),
                 video_rect: self.last_video_rect,
                 tooltip_bottom: self
                     .control_panel_state
