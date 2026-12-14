@@ -615,8 +615,6 @@ pub struct SeekBarOutput {
     pub cancel_restore: Option<f64>,
     /// The time label was clicked.
     pub toggle_remaining: bool,
-    /// The slider currently holds keyboard focus (the panel must not hide).
-    pub focused: bool,
     /// A drag just began: the app pauses and remembers the play state.
     pub drag_started: bool,
     /// The exact seek comes from releasing a drag: the app restores playback.
@@ -1057,11 +1055,6 @@ pub fn seek_bar_ui_ex(
                 radius,
                 Color32::WHITE,
             );
-        }
-        if response.has_focus() {
-            // Focus is announced to assistive tech (slider role/value) but not
-            // painted: the user asked for no highlight frame around the bar.
-            output.focused = true;
         }
         response.widget_info(|| {
             egui::WidgetInfo::slider(

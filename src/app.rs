@@ -100,7 +100,6 @@ pub struct VidCraftApp {
     gesture: ClickGestureRecognizer,
     seek_bar: seek_bar::SeekBarState,
     seek_queue: seek_bar::SeekQueue,
-    seek_focused: bool,
     /// Video surface rect of the last frame (tooltip miniature sizing).
     last_video_rect: Option<egui::Rect>,
     /// Play state before a cursor drag paused the file (`Some` while dragging).
@@ -254,7 +253,6 @@ impl VidCraftApp {
             gesture: ClickGestureRecognizer::new(),
             seek_bar: seek_bar::SeekBarState::default(),
             seek_queue: seek_bar::SeekQueue::default(),
-            seek_focused: false,
             last_video_rect: None,
             seek_drag_resume: None,
             chapters: Vec::new(),
@@ -1068,7 +1066,6 @@ impl VidCraftApp {
             self.ui_state
                 .set(ui_state::SHOW_REMAINING, UiValue::Bool(next));
         }
-        self.seek_focused = output.focused;
         // A cursor drag freezes the picture: pause once, remember whether it
         // was playing, and resume only on release (YouTube-style scrubbing).
         if output.drag_started && self.seek_drag_resume.is_none() {
@@ -1743,12 +1740,12 @@ impl eframe::App for VidCraftApp {
         );
         let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
         let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
+        let panel_rect = self.control_panel_state.last_panel_rect();
         let interaction_blocked = pointer_down
-            || self.seek_focused
+            || panel_has_focus(ui.ctx(), panel_rect)
             || self.context_menu.is_some()
             || self.dialog_purpose.is_some()
             || self.dialogs.any_open();
-        let panel_rect = self.control_panel_state.last_panel_rect();
         let decision = self.control_panel_state.update(control_panel::AutohideInput {
             now,
             pointer,
@@ -2127,6 +2124,18 @@ fn pending_seek_target(pending: Option<(usize, f64)>, current: Option<usize>) ->
     }
 }
 
+/// Whether a widget inside `panel` currently owns keyboard focus. Hiding the
+/// panel then would yank focus away from a control the user is navigating
+/// with the keyboard (the seek bar alone is not enough: sliders, buttons and
+/// drag values can be focused too).
+fn panel_has_focus(ctx: &egui::Context, panel: Option<egui::Rect>) -> bool {
+    let (Some(id), Some(panel)) = (ctx.memory(|memory| memory.focused()), panel) else {
+        return false;
+    };
+    ctx.read_response(id)
+        .is_some_and(|response| panel.contains_rect(response.rect))
+}
+
 /// Convert a parsed shortcut into egui modifiers.
 fn modifiers_from_spec(spec: &crate::shortcuts::KeySpec) -> egui::Modifiers {
     let mut modifiers = egui::Modifiers::NONE;
@@ -2264,5 +2273,30 @@ mod tests {
         assert_eq!(pending_seek_target(Some((2, 42.0)), Some(2)), Some(42.0));
         assert_eq!(pending_seek_target(Some((2, 42.0)), Some(3)), None);
         assert_eq!(pending_seek_target(None, Some(2)), None);
+    }
+
+    #[test]
+    fn keyboard_focus_is_located_in_its_panel() {
+        let ctx = egui::Context::default();
+        let mut widget_rect = egui::Rect::NOTHING;
+        // Focus takes effect on the next pass.
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let response =
+                    ui.allocate_response(egui::vec2(100.0, 20.0), egui::Sense::click());
+                widget_rect = response.rect;
+                response.request_focus();
+            });
+            output.textures_delta.clear();
+        }
+        assert!(panel_has_focus(&ctx, Some(widget_rect)));
+        assert!(!panel_has_focus(
+            &ctx,
+            Some(egui::Rect::from_min_size(
+                egui::pos2(500.0, 500.0),
+                egui::vec2(10.0, 10.0)
+            ))
+        ));
+        assert!(!panel_has_focus(&ctx, None));
     }
 }
