@@ -611,9 +611,15 @@ impl ThumbnailService {
     ) {
         let now = Instant::now();
         // A request that never answered (its target was superseded) must not
-        // block this key forever.
+        // block this key forever. Native-resolution images are slow to decode,
+        // so they get a much longer grace period.
+        let timeout = if hd {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(500)
+        };
         if let Some(sent) = self.inflight.get(&key) {
-            if now.duration_since(*sent) < Duration::from_millis(500) {
+            if now.duration_since(*sent) < timeout {
                 return;
             }
             self.inflight.remove(&key);
@@ -679,7 +685,11 @@ impl ThumbnailService {
         while let Ok(result) = self.results.try_recv() {
             self.inflight.remove(&result.key);
             let Some(thumbnail) = result.thumbnail else {
-                self.failed.insert(result.key);
+                // Native-resolution images are retried later; small ones are
+                // not requested again.
+                if !result.key.contains(HD_KEY_MARKER) {
+                    self.failed.insert(result.key);
+                }
                 continue;
             };
             let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -878,7 +888,12 @@ fn worker(
             mpv::MPV_EVENT_PLAYBACK_RESTART,
             Duration::from_secs(2),
         );
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now()
+            + if request.hd {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(500)
+            };
         let mut decoded = None;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             if let Some((index, path)) = newest_png(&frame_dir, after) {

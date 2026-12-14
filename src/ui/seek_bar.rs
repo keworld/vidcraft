@@ -545,7 +545,8 @@ impl SeekBarState {
         };
 
         let moved = match self.last_fraction {
-            Some(last) => (last - target_fraction).abs() > 1e-4,
+            // One pixel of real movement: hand jitter must not reset the hold.
+            Some(last) => (last - target_fraction).abs() * geometry.width.max(1.0) > 1.0,
             None => true,
         };
         if moved {
@@ -1740,6 +1741,17 @@ mod tests {
         duration: f64,
         preview_image: Option<TooltipImage<'_>>,
     ) -> SeekBarOutput {
+        drive_at(ctx, state, events, duration, preview_image, Instant::now())
+    }
+
+    fn drive_at(
+        ctx: &egui::Context,
+        state: &mut SeekBarState,
+        events: Vec<egui::Event>,
+        duration: f64,
+        preview_image: Option<TooltipImage<'_>>,
+        now: Instant,
+    ) -> SeekBarOutput {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 200.0))),
             events,
@@ -1762,7 +1774,7 @@ mod tests {
                     preview_image,
                     video_rect: None,
                     tooltip_bottom: None,
-                    now: Instant::now(),
+                    now,
                 },
             );
         });
@@ -1914,6 +1926,51 @@ mod tests {
             (preview - cursor).abs() > 1.0,
             "preview {preview} vs cursor {cursor}"
         );
+    }
+
+    #[test]
+    fn widget_emits_hd_preview_after_holding_still() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        let start = Instant::now();
+        drive_at(&ctx, &mut state, vec![], 100.0, None, start);
+        drive_at(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(at(300.0)), button(at(300.0), true)],
+            100.0,
+            None,
+            start,
+        );
+        drive_at(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(at(500.0))],
+            100.0,
+            None,
+            start + Duration::from_millis(16),
+        );
+        // Held still but not long enough.
+        let held = drive_at(
+            &ctx,
+            &mut state,
+            vec![],
+            100.0,
+            None,
+            start + Duration::from_millis(300),
+        );
+        assert_eq!(held.hd_preview, None);
+        // After 500 ms of holding, the native-resolution image is requested.
+        let held = drive_at(
+            &ctx,
+            &mut state,
+            vec![],
+            100.0,
+            None,
+            start + Duration::from_millis(700),
+        );
+        assert!(held.hd_preview.is_some());
     }
 
     #[test]
