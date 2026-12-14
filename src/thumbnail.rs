@@ -289,12 +289,13 @@ fn boost_preload(preload: &mut VecDeque<Request>, list: Vec<Request>) {
     }
 }
 
-/// Newest `NNNNNNNN.png` in `dir` with an index above `after`.
-fn newest_png(dir: &Path, after: u64) -> Option<(u64, PathBuf)> {
+/// Newest numbered image (`NNNNNNNN.png|jpg`) in `dir` with an index above
+/// `after`.
+fn newest_frame(dir: &Path, after: u64) -> Option<(u64, PathBuf)> {
     let mut best: Option<(u64, PathBuf)> = None;
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+        if !matches!(path.extension().and_then(|ext| ext.to_str()), Some("png" | "jpg")) {
             continue;
         }
         let Some(index) = path
@@ -763,7 +764,7 @@ fn worker(
         ("config", "no"),
         ("vo", "image"),
         ("vo-image-outdir", outdir.as_str()),
-        ("vo-image-format", "png"),
+        ("vo-image-format", "jpg"),
         ("vf", scale.as_str()),
         ("audio", "no"),
         ("sub", "no"),
@@ -866,7 +867,7 @@ fn worker(
         }
         let time = format!("{:.3}", request.time);
         // Frames already present belong to the load/previous seek.
-        let after = newest_png(&frame_dir, 0)
+        let after = newest_frame(&frame_dir, 0)
             .map(|(index, _)| index)
             .unwrap_or(0)
             .max(last_image);
@@ -897,7 +898,7 @@ fn worker(
             };
         let mut decoded = None;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-            if let Some((index, path)) = newest_png(&frame_dir, after) {
+            if let Some((index, path)) = newest_frame(&frame_dir, after) {
                 match image::open(&path) {
                     Ok(image) => {
                         last_image = index;
@@ -1097,20 +1098,20 @@ mod tests {
     }
 
     #[test]
-    fn newest_png_picks_the_highest_new_index() {
+    fn newest_frame_picks_the_highest_new_index() {
         let dir = temp_dir("frames");
-        for name in ["00000001.png", "00000005.png", "00000003.png", "junk.png"] {
+        for name in [
+            "00000001.png",
+            "00000005.jpg",
+            "00000003.png",
+            "junk.png",
+            "00000002.txt",
+        ] {
             fs::write(dir.join(name), b"x").unwrap();
         }
-        assert_eq!(
-            newest_png(&dir, 0).map(|(index, _)| index),
-            Some(5)
-        );
-        assert_eq!(newest_png(&dir, 5), None);
-        assert_eq!(
-            newest_png(&dir, 2).map(|(index, _)| index),
-            Some(5)
-        );
+        assert_eq!(newest_frame(&dir, 0).map(|(index, _)| index), Some(5));
+        assert_eq!(newest_frame(&dir, 5), None);
+        assert_eq!(newest_frame(&dir, 2).map(|(index, _)| index), Some(5));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1321,14 +1322,14 @@ mod tests {
             }],
         );
         let _ = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        for time in [2.0, 8.0, 15.0] {
+        for (time, exact) in [(2.0, true), (8.0, true), (15.0, true), (2.0, false), (8.0, false), (15.0, false)] {
             push_probe_requests(
                 &shared,
                 vec![Request {
-                    key: format!("hd-{time}"),
+                    key: format!("hd-{time}-{exact}"),
                     path: path.clone(),
                     time,
-                    exact: true,
+                    exact,
                     hd: true,
                     bucket: 0,
                 }],
@@ -1336,7 +1337,7 @@ mod tests {
             let started = Instant::now();
             let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             eprintln!(
-                "HD at {time}: {:?} -> {:?}",
+                "HD at {time} exact={exact}: {:?} -> {:?}",
                 started.elapsed(),
                 generated.thumbnail.map(|thumb| (thumb.width, thumb.height, thumb.time))
             );

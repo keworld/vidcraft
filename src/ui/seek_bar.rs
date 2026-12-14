@@ -184,7 +184,7 @@ pub const CHAPTER_MERGE_PX: f32 = 4.0;
 pub const PREVIEW_SETTLE: Duration = Duration::from_millis(80);
 /// Holding the scrub still this long refines the overlay to the video's
 /// native resolution.
-pub const HD_PREVIEW_DELAY: Duration = Duration::from_millis(500);
+pub const HD_PREVIEW_DELAY: Duration = Duration::from_millis(300);
 /// Time constant (seconds) of the thumb's spring follow. The spring starts
 /// from rest (ease-in), glides and settles without overshoot, so a fast cursor
 /// jump is seen sliding instead of teleporting.
