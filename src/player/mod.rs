@@ -849,6 +849,19 @@ impl Player {
         self.last_end_reason.take()
     }
 
+    /// Re-read `time-pos` from mpv (cheap property read). The event handler
+    /// throttles position updates to 250 ms, which is too coarse to detect
+    /// that a seek finished; the seek queue calls this before deciding.
+    pub fn refresh_position(&mut self) {
+        if self.handle.is_null() || !self.initialized {
+            return;
+        }
+        let mut value = 0.0;
+        if mpv::get_property_double(self.handle, "time-pos", &mut value) >= 0 {
+            self.position = normalize_position(value);
+        }
+    }
+
     /// Drain pending mpv events on the UI thread (port of drainEvents).
     /// Returns whether any event was processed, so the caller can repaint.
     pub fn process_events(&mut self) -> bool {

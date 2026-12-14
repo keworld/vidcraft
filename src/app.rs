@@ -1077,6 +1077,10 @@ impl VidCraftApp {
         } else {
             Duration::ZERO
         };
+        // Fresh engine position so a finished seek is detected immediately.
+        if self.seek_bar.is_dragging() || self.seek_queue.target().is_some() {
+            self.player.refresh_position();
+        }
         if let Some(target) = self
             .seek_queue
             .poll(self.player.position(), now, throttle)

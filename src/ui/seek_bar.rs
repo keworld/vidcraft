@@ -179,6 +179,9 @@ pub const THUMB_RADIUS_ACTIVE: f32 = 8.0;
 pub const END_GUARD_SECONDS: f64 = 0.05;
 /// Chapter ticks closer than this on screen are merged (spec §5).
 pub const CHAPTER_MERGE_PX: f32 = 4.0;
+/// Time constant (seconds) of the thumb's visual follow. Short enough to feel
+/// instant, long enough to turn sparse pointer samples into smooth motion.
+pub const THUMB_SMOOTHING_TAU: f32 = 0.03;
 
 /// Configurable thresholds of the seek bar. The app fills them from settings;
 /// the defaults match the specification.
@@ -328,10 +331,12 @@ pub fn ab_cycle_step(ab: Option<AbLoop>) -> AbCycleStep {
 /// Drag state machine (Idle/Dragging, spec 4.2). Owned by the app; the widget
 /// updates it and returns throttled previews plus the exact target on release.
 ///
-/// The thumb is mapped ABSOLUTELY from the cursor through
-/// [`crate::ui::seek_pointer`]: when the cursor stops, the thumb x is the cursor
-/// x (clamped to the track), no matter how fast it moved or whether it left
-/// the window. Only the seek commands are throttled, never the thumb.
+/// The thumb target is mapped ABSOLUTELY from the cursor through
+/// [`crate::ui::seek_pointer`]: when the cursor stops, the thumb converges to
+/// the cursor x (clamped to the track), no matter how fast it moved or whether
+/// it left the window. The painted thumb eases toward that target for a few
+/// frames (smooth motion from sparse pointer samples); seek commands are
+/// throttled separately.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Drag {
     origin: f64,
@@ -343,6 +348,9 @@ struct Drag {
 pub struct SeekBarState {
     drag: Option<Drag>,
     cursor: SeekCursorTracker,
+    /// Smoothed thumb fraction actually painted while dragging.
+    shown_fraction: f32,
+    last_frame: Option<Instant>,
 }
 
 impl SeekBarState {
@@ -353,6 +361,12 @@ impl SeekBarState {
     /// Thumb position while dragging (overrides engine updates, spec C2).
     pub fn preview(&self) -> Option<f64> {
         self.drag.map(|drag| drag.preview)
+    }
+
+    /// Smoothed thumb fraction painted this frame (converges to the cursor).
+    pub fn shown(&self) -> Option<f32> {
+        self.last_frame?;
+        self.drag.map(|_| self.shown_fraction)
     }
 
     /// Last known cursor x, kept even when the pointer leaves the window.
@@ -371,10 +385,36 @@ impl SeekBarState {
             preview: origin,
             last_emit: None,
         });
+        // Snap on the first frame, then smooth.
+        self.last_frame = None;
+    }
+
+    /// Exponential follow of the painted thumb towards the absolute cursor
+    /// fraction: no overshoot, exact once it is close enough.
+    fn smooth(&mut self, target: f32, now: Instant) -> f32 {
+        let shown = match self.last_frame {
+            None => target,
+            Some(last) => {
+                let dt = now
+                    .saturating_duration_since(last)
+                    .as_secs_f32()
+                    .clamp(0.0, 0.1);
+                let alpha = 1.0 - (-dt / THUMB_SMOOTHING_TAU).exp();
+                let next = self.shown_fraction + (target - self.shown_fraction) * alpha;
+                if (target - next).abs() < 0.001 {
+                    target
+                } else {
+                    next
+                }
+            }
+        };
+        self.shown_fraction = shown;
+        self.last_frame = Some(now);
+        shown
     }
 
     /// Move the drag to the absolute cursor position. Returns a throttled
-    /// keyframe preview target; the thumb itself always follows the cursor.
+    /// keyframe preview target; the painted thumb follows the cursor smoothly.
     pub fn update(
         &mut self,
         pointer: Option<Pos2>,
@@ -383,10 +423,11 @@ impl SeekBarState {
         now: Instant,
         throttle: Duration,
     ) -> Option<f64> {
-        let cursor = self.cursor.update(pointer);
-        let drag = self.drag.as_mut()?;
-        let cursor = cursor?;
+        self.drag?;
+        let cursor = self.cursor.update(pointer)?;
         let location = seek_pointer::locate(geometry, cursor.x, duration);
+        self.smooth(location.fraction, now);
+        let drag = self.drag.as_mut()?;
         drag.preview = location.target;
         if should_emit(drag.last_emit, now, throttle) {
             drag.last_emit = Some(now);
@@ -398,11 +439,13 @@ impl SeekBarState {
 
     /// Release: the exact target of a finished drag.
     pub fn finish(&mut self) -> Option<f64> {
+        self.last_frame = None;
         self.drag.take().map(|drag| drag.preview)
     }
 
     /// Esc: drop the drag and return the position to restore.
     pub fn cancel(&mut self) -> Option<f64> {
+        self.last_frame = None;
         self.drag.take().map(|drag| drag.origin)
     }
 }
@@ -508,15 +551,29 @@ pub struct SeekBarOutput {
     pub drag_released: bool,
 }
 
+/// Visual parameters of one track paint.
+struct TrackStyle<'a> {
+    visuals: &'a egui::Visuals,
+    enabled: bool,
+    height: f32,
+    /// Gray span between the playback position at drag start and the painted
+    /// scrub position (the YouTube-style shadow).
+    shadow: Option<(f32, f32)>,
+}
+
 fn paint_seek_track(
     painter: &egui::Painter,
     rect: Rect,
     value: f32,
-    height: f32,
-    visuals: &egui::Visuals,
-    enabled: bool,
+    style: TrackStyle<'_>,
     input: &SeekBarInput<'_>,
 ) {
+    let TrackStyle {
+        visuals,
+        enabled,
+        height,
+        shadow,
+    } = style;
     let ab = input.ab;
     let chapters = input.chapters;
     let duration = input.duration;
@@ -559,6 +616,23 @@ fn paint_seek_track(
             Color32::from_gray(75)
         },
     );
+
+    // Shadow of the position playback was at when the scrub began: seeking
+    // back from 04:00 to 03:00 leaves a gray 03:00..04:00 segment.
+    if let Some((from, to)) = shadow {
+        let (from, to) = (from.min(to), from.max(to));
+        if to - from > f32::EPSILON {
+            let shadow_rect = Rect::from_x_y_ranges(
+                rect.min.x + rect.width() * from..=rect.min.x + rect.width() * to,
+                track.y_range(),
+            );
+            painter.rect_filled(
+                shadow_rect,
+                height / 2.0,
+                Color32::from_rgba_unmultiplied(170, 170, 170, 110),
+            );
+        }
+    }
 
     let fractions: Vec<f32> = chapters
         .iter()
@@ -793,20 +867,37 @@ pub fn seek_bar_ui_ex(
         }
 
         let hovered_or_dragging = response.hovered() || state.is_dragging();
+        if state.is_dragging() {
+            // Keep frames coming so the smoothed thumb converges even when the
+            // cursor events stop (the mapping itself is absolute).
+            ui.ctx().request_repaint();
+        }
         let track_height = if hovered_or_dragging {
             input.config.track_hover_height
         } else {
             input.config.track_height
         };
-        let display = state.preview().unwrap_or(input.position);
-        let value = fraction(display, duration);
+        let geometry = TrackGeometry::from_rect(rect);
+        let value = if state.is_dragging() {
+            state
+                .shown()
+                .unwrap_or_else(|| fraction(input.position, duration))
+        } else {
+            fraction(input.position, duration)
+        };
+        let shadow = state
+            .origin()
+            .map(|origin| (fraction(origin, duration), value));
         paint_seek_track(
             ui.painter(),
             rect,
             value,
-            track_height,
-            &visuals,
-            enabled,
+            TrackStyle {
+                visuals: &visuals,
+                enabled,
+                height: track_height,
+                shadow,
+            },
             &input,
         );
         if enabled {
@@ -839,21 +930,21 @@ pub fn seek_bar_ui_ex(
         });
         if enabled {
             let seeking = response.hovered() || state.is_dragging();
-            let cursor_x = if state.is_dragging() {
-                state.cursor_x()
+            let tooltip = if state.is_dragging() {
+                // Follow the painted thumb, not the raw cursor, so the label
+                // glides with the circle.
+                Some((
+                    geometry.x_at(value),
+                    position_from_fraction(value, duration),
+                ))
             } else {
-                response.hover_pos().map(|pos| pos.x)
+                response
+                    .hover_pos()
+                    .map(|pos| (pos.x, target_from_pointer(pos.x, rect, duration)))
             };
             if seeking {
-                if let Some(cursor_x) = cursor_x {
-                    let location =
-                        seek_pointer::locate(TrackGeometry::from_rect(rect), cursor_x, duration);
-                    show_seek_tooltip(
-                        ui.ctx(),
-                        Pos2::new(location.thumb_x, rect.top()),
-                        location.target,
-                        input.chapters,
-                    );
+                if let Some((x, time)) = tooltip {
+                    show_seek_tooltip(ui.ctx(), Pos2::new(x, rect.top()), time, input.chapters);
                 }
             }
         } else if let Some(hint) = input.disabled_hint {
@@ -1128,6 +1219,40 @@ mod tests {
         assert_eq!(state.cancel(), Some(42.0));
         assert!(!state.is_dragging());
         assert_eq!(state.finish(), None);
+    }
+
+    #[test]
+    fn thumb_smoothing_converges_to_the_cursor_without_overshoot() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        state.begin(0.0);
+        // First frame snaps.
+        state.update(
+            Some(Pos2::new(500.0, 13.0)),
+            geometry(),
+            100.0,
+            start,
+            Duration::ZERO,
+        );
+        assert!((state.shown().unwrap() - 0.5).abs() < 1e-6);
+        // A jump is followed smoothly, monotonically, and never overshoots.
+        let mut previous = state.shown().unwrap();
+        for i in 1..=30 {
+            let now = start + Duration::from_millis(16 * i);
+            state.update(
+                Some(Pos2::new(900.0, 13.0)),
+                geometry(),
+                100.0,
+                now,
+                Duration::ZERO,
+            );
+            let shown = state.shown().unwrap();
+            assert!(shown >= previous, "the thumb must not jump back");
+            assert!(shown <= 0.9 + f32::EPSILON, "no overshoot: {shown}");
+            previous = shown;
+        }
+        // After ~0.5 s it sits exactly at the cursor x.
+        assert!((state.shown().unwrap() - 0.9).abs() < 1e-6);
     }
 
     #[test]
