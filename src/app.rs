@@ -1009,7 +1009,11 @@ impl VidCraftApp {
             }
         }
         if let Some(target) = output.preview {
-            self.seek_queue.request(target);
+            if target.exact {
+                self.seek_queue.request_exact(target.target);
+            } else {
+                self.seek_queue.request(target.target);
+            }
         }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
@@ -1081,12 +1085,11 @@ impl VidCraftApp {
         if self.seek_bar.is_dragging() || self.seek_queue.target().is_some() {
             self.player.refresh_position();
         }
-        if let Some(target) = self
+        if let Some((target, exact)) = self
             .seek_queue
             .poll(self.player.position(), now, throttle)
         {
-            let keyframes = self.seek_bar.is_dragging();
-            if self.player.seek_absolute(target, keyframes).is_err() {
+            if self.player.seek_absolute(target, !exact).is_err() {
                 self.notify_error("Seek failed");
             }
         }

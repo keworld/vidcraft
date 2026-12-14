@@ -179,6 +179,9 @@ pub const THUMB_RADIUS_ACTIVE: f32 = 8.0;
 pub const END_GUARD_SECONDS: f64 = 0.05;
 /// Chapter ticks closer than this on screen are merged (spec §5).
 pub const CHAPTER_MERGE_PX: f32 = 4.0;
+/// Time without cursor movement after which the preview is refined with one
+/// exact seek (slow hand = fine frame, fast hand = keyframe fast-forward).
+pub const PREVIEW_SETTLE: Duration = Duration::from_millis(80);
 /// Time constant (seconds) of the thumb's spring follow. The spring starts
 /// from rest (ease-in), glides and settles without overshoot, so a fast cursor
 /// jump is seen sliding instead of teleporting.
@@ -354,6 +357,11 @@ pub struct SeekBarState {
     /// Spring velocity of the painted thumb (fraction per second).
     shown_velocity: f32,
     last_frame: Option<Instant>,
+    /// Cursor fraction of the last update and when it last moved, to know when
+    /// the hand has settled (then one exact seek refines the preview).
+    last_fraction: Option<f32>,
+    last_move: Option<Instant>,
+    last_exact: Option<f32>,
 }
 
 impl SeekBarState {
@@ -391,6 +399,9 @@ impl SeekBarState {
         // Snap on the first frame, then glide.
         self.last_frame = None;
         self.shown_velocity = 0.0;
+        self.last_fraction = None;
+        self.last_move = None;
+        self.last_exact = None;
     }
 
     /// Critically damped spring towards the absolute cursor fraction: it
@@ -424,8 +435,8 @@ impl SeekBarState {
         self.shown_fraction
     }
 
-    /// Move the drag to the absolute cursor position. Returns a throttled
-    /// keyframe preview target; the painted thumb follows the cursor smoothly.
+    /// Move the drag to the absolute cursor position. Returns a preview
+    /// request: keyframe while the hand moves, one exact seek once it settles.
     pub fn update(
         &mut self,
         pointer: Option<Pos2>,
@@ -433,16 +444,45 @@ impl SeekBarState {
         duration: f64,
         now: Instant,
         throttle: Duration,
-    ) -> Option<f64> {
+    ) -> Option<PreviewRequest> {
         self.drag?;
         let cursor = self.cursor.update(pointer)?;
         let location = seek_pointer::locate(geometry, cursor.x, duration);
         self.smooth(location.fraction, now);
+
+        let moved = match self.last_fraction {
+            Some(last) => (last - location.fraction).abs() > 1e-4,
+            None => true,
+        };
+        if moved {
+            self.last_fraction = Some(location.fraction);
+            self.last_move = Some(now);
+            self.last_exact = None;
+        }
+        let settled = self
+            .last_move
+            .is_some_and(|last| now.saturating_duration_since(last) >= PREVIEW_SETTLE);
+
+        let target = clamp_seek_target(location.target, duration);
         let drag = self.drag.as_mut()?;
         drag.preview = location.target;
+        if settled {
+            // Refine the frame exactly once per settled position.
+            if self.last_exact != Some(location.fraction) {
+                self.last_exact = Some(location.fraction);
+                return Some(PreviewRequest {
+                    target,
+                    exact: true,
+                });
+            }
+            return None;
+        }
         if should_emit(drag.last_emit, now, throttle) {
             drag.last_emit = Some(now);
-            Some(clamp_seek_target(location.target, duration))
+            Some(PreviewRequest {
+                target,
+                exact: false,
+            })
         } else {
             None
         }
@@ -461,20 +501,33 @@ impl SeekBarState {
     }
 }
 
+/// A preview seek request: target plus whether it must land exactly on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewRequest {
+    pub target: f64,
+    pub exact: bool,
+}
+
 /// One in-flight seek plus the latest target; intermediate targets are
 /// dropped so the engine queue cannot fill up (spec 4.3).
 #[derive(Debug, Clone, Default)]
 pub struct SeekQueue {
-    pending: Option<f64>,
-    /// Target, send time and engine position at send time (to detect that the
-    /// seek produced a new position).
-    in_flight: Option<(f64, Instant, f64)>,
+    pending: Option<(f64, bool)>,
+    /// Target + exact flag, send time and engine position at send time (to
+    /// detect that the seek produced a new position).
+    in_flight: Option<((f64, bool), Instant, f64)>,
     last_emit: Option<Instant>,
 }
 
 impl SeekQueue {
+    /// Queue a fast keyframe seek.
     pub fn request(&mut self, target: f64) {
-        self.pending = Some(target);
+        self.pending = Some((target, false));
+    }
+
+    /// Queue an exact seek.
+    pub fn request_exact(&mut self, target: f64) {
+        self.pending = Some((target, true));
     }
 
     /// Accumulate a relative step from the newest target (pending or running),
@@ -483,14 +536,16 @@ impl SeekQueue {
     pub fn request_step(&mut self, position: f64, delta: f64, duration: f64) -> f64 {
         let base = self.target().unwrap_or(position);
         let target = step_target(base, delta, duration);
-        self.request(target);
+        self.request_exact(target);
         target
     }
 
     /// Newest known target: pending, else the one already running, else None.
     /// Repeated key presses accumulate from this, not from the display.
     pub fn target(&self) -> Option<f64> {
-        self.pending.or(self.in_flight.map(|(target, _, _)| target))
+        self.pending
+            .map(|(target, _)| target)
+            .or(self.in_flight.map(|((target, _), _, _)| target))
     }
 
     pub fn cancel(&mut self) {
@@ -498,13 +553,18 @@ impl SeekQueue {
         self.in_flight = None;
     }
 
-    pub fn take_pending(&mut self) -> Option<f64> {
+    pub fn take_pending(&mut self) -> Option<(f64, bool)> {
         self.pending.take()
     }
 
-    /// The next seek to send, if any: at most one in flight.
-    pub fn poll(&mut self, position: f64, now: Instant, throttle: Duration) -> Option<f64> {
-        if let Some((target, sent, position_at_send)) = self.in_flight {
+    /// The next seek to send, with its exact flag: at most one in flight.
+    pub fn poll(
+        &mut self,
+        position: f64,
+        now: Instant,
+        throttle: Duration,
+    ) -> Option<(f64, bool)> {
+        if let Some(((target, _), sent, position_at_send)) = self.in_flight {
             // Done as soon as the engine reports a new position (a keyframe seek
             // may land before the exact target), or on the short fallback.
             let settled = position != position_at_send
@@ -515,12 +575,12 @@ impl SeekQueue {
             }
             self.in_flight = None;
         }
-        let target = self.pending?;
+        let (target, exact) = self.pending?;
         if should_emit(self.last_emit, now, throttle) {
             self.pending = None;
             self.last_emit = Some(now);
-            self.in_flight = Some((target, now, position));
-            Some(target)
+            self.in_flight = Some(((target, exact), now, position));
+            Some((target, exact))
         } else {
             None
         }
@@ -546,8 +606,8 @@ pub struct SeekBarInput<'a> {
 /// What the user did on the bar this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SeekBarOutput {
-    /// Throttled keyframe preview while dragging.
-    pub preview: Option<f64>,
+    /// Preview while dragging: keyframe while moving, exact once settled.
+    pub preview: Option<PreviewRequest>,
     /// Exact seek (click, release, wheel).
     pub commit: Option<f64>,
     /// Drag cancelled with Esc: seek back to this position.
@@ -1102,7 +1162,7 @@ mod tests {
         assert_eq!(queue.target(), Some(25.0));
         // A running seek counts as the base too: the presses add up from it.
         let now = Instant::now();
-        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some(25.0));
+        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some((25.0, true)));
         assert_eq!(queue.request_step(0.0, 5.0, 1000.0), 30.0);
     }
 
@@ -1111,7 +1171,7 @@ mod tests {
         let mut queue = SeekQueue::default();
         let now = Instant::now();
         queue.request(5.0);
-        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some(5.0));
+        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some((5.0, false)));
         queue.request(10.0);
         queue.request(15.0);
         assert_eq!(queue.target(), Some(15.0));
@@ -1119,10 +1179,51 @@ mod tests {
         assert_eq!(queue.poll(0.0, now, Duration::ZERO), None);
         assert_eq!(
             queue.poll(5.0, now + Duration::from_millis(1), Duration::ZERO),
-            Some(15.0)
+            Some((15.0, false))
         );
         queue.cancel();
         assert_eq!(queue.target(), None);
+    }
+
+    #[test]
+    fn settled_preview_refines_exactly_once() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        state.begin(0.0);
+        let first = state
+            .update(
+                Some(Pos2::new(400.0, 13.0)),
+                geometry(),
+                100.0,
+                start,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(!first.exact, "a moving hand previews by keyframe");
+        // The cursor stops: after PREVIEW_SETTLE one exact seek refines the frame.
+        let later = start + PREVIEW_SETTLE + Duration::from_millis(1);
+        let settled = state
+            .update(
+                Some(Pos2::new(400.0, 13.0)),
+                geometry(),
+                100.0,
+                later,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(settled.exact);
+        assert!((settled.target - 40.0).abs() < 1e-3);
+        // Not repeated while the cursor stays.
+        assert_eq!(
+            state.update(
+                Some(Pos2::new(400.0, 13.0)),
+                geometry(),
+                100.0,
+                later + Duration::from_millis(16),
+                Duration::ZERO
+            ),
+            None
+        );
     }
 
     fn geometry() -> TrackGeometry {
