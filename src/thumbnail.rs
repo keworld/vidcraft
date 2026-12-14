@@ -24,8 +24,9 @@ pub const BUCKETS_PER_VIDEO: u64 = 200;
 pub const THUMB_WIDTH: u32 = 240;
 /// Default disk cache size in megabytes (spec 4.4).
 pub const DEFAULT_CACHE_MB: u64 = 500;
-/// egui textures kept in memory: enough for a whole preloaded video.
-const TEXTURE_CACHE_LIMIT: usize = 256;
+/// egui textures kept in memory: a whole preloaded video plus recent
+/// quarter-second hover images.
+const TEXTURE_CACHE_LIMIT: usize = 512;
 
 /// Time bucket of a position: one thumbnail per bucket, ~150 per video.
 pub fn bucket_for(time: f64, duration: f64) -> u64 {
@@ -50,6 +51,17 @@ pub fn cache_key(path: &Path, bucket: u64) -> String {
         "{}-{BUCKETS_PER_VIDEO}-{bucket:03}",
         file_id::key_for(path)
     )
+}
+
+/// Fine cache key for an accurate hover image: one entry per quarter second
+/// (the image itself is decoded at the exact requested time).
+pub fn precise_cache_key(path: &Path, time: f64) -> String {
+    let quarter = if time.is_finite() {
+        (time.max(0.0) * 4.0).floor() as u64
+    } else {
+        0
+    };
+    format!("{}-q{quarter:06}", file_id::key_for(path))
 }
 
 /// Sparse-to-dense bucket order for preloading: 0, N-1, N/2, N/4, 3N/4, ...
@@ -249,6 +261,8 @@ struct Request {
     key: String,
     path: String,
     time: f64,
+    /// Exact decode (interactive hover) vs keyframe (background preload).
+    exact: bool,
 }
 
 enum Command {
@@ -333,6 +347,7 @@ impl ThumbnailService {
                     key: cache_key(path, bucket),
                     path: path_text.clone(),
                     time: bucket_time(bucket, duration),
+                    exact: false,
                 }
             })
             .collect();
@@ -346,7 +361,9 @@ impl ThumbnailService {
         }
     }
 
-    /// Texture for the thumbnail covering `time`, requesting it if needed.
+    /// Texture for the thumbnail covering `time`. The preloaded bucket image is
+    /// returned immediately as a rough fallback; an exact image at the cursor
+    /// is requested in the background and replaces it once decoded.
     pub fn texture_for(
         &mut self,
         ctx: &egui::Context,
@@ -354,41 +371,53 @@ impl ThumbnailService {
         time: f64,
         duration: f64,
     ) -> Option<egui::TextureHandle> {
-        let bucket = bucket_for(time, duration);
-        let key = cache_key(path, bucket);
-        if let Some(texture) = self.textures.get(&key) {
+        let precise = precise_cache_key(path, time);
+        if let Some(texture) = self.textures.get(&precise) {
             let texture = texture.clone();
-            self.touch(&key);
+            self.touch(&precise);
             return Some(texture);
         }
-        // A request that never answered (its target was superseded in the
-        // worker) must not block this bucket forever.
+        let bucket = bucket_for(time, duration);
+        let bucket_key = cache_key(path, bucket);
+        let fallback = self.textures.get(&bucket_key).cloned();
+        if fallback.is_some() {
+            self.touch(&bucket_key);
+        }
+        self.request_thumbnail(ctx, precise, path, time, true);
+        fallback
+    }
+
+    /// Send one decode request unless it is already running or failed.
+    fn request_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        key: String,
+        path: &Path,
+        time: f64,
+        exact: bool,
+    ) {
         let now = Instant::now();
+        // A request that never answered (its target was superseded in the
+        // worker) must not block this key forever.
         if let Some(sent) = self.inflight.get(&key) {
             if now.duration_since(*sent) < Duration::from_millis(500) {
-                return None;
+                return;
             }
             self.inflight.remove(&key);
         }
-        if !self.failed.contains(&key) {
-            self.ensure_worker(ctx);
-            let request = Request {
-                key: key.clone(),
-                path: path.to_string_lossy().into_owned(),
-                // Decode the exact requested time; the bucket key only decides
-                // how many images a video keeps. The first visit of a bucket
-                // therefore shows exactly the same frame as the video preview.
-                time: if time.is_finite() {
-                    time
-                } else {
-                    bucket_time(bucket, duration)
-                },
-            };
-            if self.commands.send(Command::Request(request)).is_ok() {
-                self.inflight.insert(key, now);
-            }
+        if self.failed.contains(&key) {
+            return;
         }
-        None
+        self.ensure_worker(ctx);
+        let request = Request {
+            key: key.clone(),
+            path: path.to_string_lossy().into_owned(),
+            time: if time.is_finite() { time } else { 0.0 },
+            exact,
+        };
+        if self.commands.send(Command::Request(request)).is_ok() {
+            self.inflight.insert(key, now);
+        }
     }
 
     fn touch(&mut self, key: &str) {
@@ -567,9 +596,14 @@ fn worker(
             .map(|(index, _)| index)
             .unwrap_or(0)
             .max(last_image);
-        // Keyframe seek: this is a preview, immediacy beats the exact frame
-        // (the final seek on release is exact).
-        if mpv::command(handle, &["seek", time.as_str(), "absolute+keyframes"]) < 0 {
+        // Keyframe for the fast background preload, exact for the interactive
+        // hover image (the user compares it with the frame after clicking).
+        let mode = if request.exact {
+            "absolute"
+        } else {
+            "absolute+keyframes"
+        };
+        if mpv::command(handle, &["seek", time.as_str(), mode]) < 0 {
             continue;
         }
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -688,6 +722,17 @@ mod tests {
     }
 
     #[test]
+    fn precise_key_is_quarter_second_granular() {
+        let file = std::env::temp_dir().join("thumbnail-precise.mkv");
+        assert_eq!(precise_cache_key(&file, 10.0), precise_cache_key(&file, 10.2));
+        assert_ne!(precise_cache_key(&file, 10.0), precise_cache_key(&file, 10.3));
+        assert_ne!(
+            precise_cache_key(&file, 10.0),
+            precise_cache_key(Path::new("/other.mkv"), 10.0)
+        );
+    }
+
+    #[test]
     fn disk_cache_roundtrip_and_lru_eviction() {
         let dir = temp_dir("cache");
         let thumbnail = Thumbnail {
@@ -757,6 +802,7 @@ mod tests {
                 key: "probe".to_string(),
                 path: path.clone(),
                 time: 2.0,
+                exact: true,
             }))
             .unwrap();
         let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -773,11 +819,13 @@ mod tests {
                     key: "probe-pre-1".to_string(),
                     path: path.clone(),
                     time: 0.5,
+                    exact: false,
                 },
                 Request {
                     key: "probe-pre-2".to_string(),
                     path,
                     time: 1.5,
+                    exact: false,
                 },
             ]))
             .unwrap();
