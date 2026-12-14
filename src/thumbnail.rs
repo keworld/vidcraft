@@ -822,7 +822,8 @@ fn worker(
         // right size. Only on transitions (the chain is reinitialized).
         if request.hd == scaled {
             let switched = if request.hd {
-                mpv::command(handle, &["vf", "clr"])
+                // mpv requires the value argument even for `clr`.
+                mpv::command(handle, &["vf", "clr", ""])
             } else {
                 mpv::command(handle, &["vf", "set", scale.as_str()])
             };
@@ -1246,7 +1247,12 @@ mod tests {
                 }],
             );
             let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert!(generated.thumbnail.is_some(), "decode {key}");
+            let thumbnail = generated.thumbnail.expect("decoded thumbnail");
+            if hd {
+                assert_eq!(thumbnail.width, 64, "native resolution for {key}");
+            } else {
+                assert_eq!(thumbnail.width, THUMB_WIDTH, "scaled for {key}");
+            }
         }
         stop_probe_workers(&shared, &stop, handles);
         let _ = fs::remove_dir_all(&dir);
