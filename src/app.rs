@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::actions::CheckableState;
+use crate::input_flow::{self, InputFacts, InputFlow};
 use crate::jobs::{JobRequest, JobResult, Jobs};
 use crate::library::folder_scan::ScanError;
 use crate::library::recent_files::{self, RecentFiles};
@@ -138,14 +139,12 @@ pub struct VidCraftApp {
     dialogs: DialogsState,
     last_ui_persist: Instant,
     last_window_rect: Option<egui::Rect>,
-    /// Last outer rect, only for native-move detection (maximized included).
-    window_move: WindowMoveTracker,
     window_maximized: bool,
     pause_at_startup: bool,
     context_menu: Option<ContextMenuState>,
     control_panel_state: ControlPanelState,
-    /// Focus-follows-pointer policy of the control panel.
-    panel_focus: control_panel::PanelFocus,
+    /// Per-frame input normalization and focus/shortcut policy.
+    input_flow: InputFlow,
     perf: Option<crate::perf::PerfRecorder>,
     subtitle_prefs: SubtitlePrefs,
     subtitle_tracks: Vec<SubtitleTrack>,
@@ -161,22 +160,6 @@ pub struct VidCraftApp {
 const ZOOM_STEP: f64 = 1.25;
 /// Bounds of the zoom factor (1.0 = fit).
 const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
-
-/// Seek actions handled by the keyboard shortcut layer. The ids are bound in
-/// the action table, so every key is rebindable through `shortcuts/<id>`.
-const SEEK_ACTION_IDS: &[&str] = &[
-    "playback.seekBack5",
-    "playback.seekForward5",
-    "playback.seekBack1",
-    "playback.seekForward1",
-    "playback.seekStart",
-    "playback.seekEnd",
-    "playback.frameBack",
-    "playback.frameForward",
-    "playback.chapterPrev",
-    "playback.chapterNext",
-    "playback.abLoop",
-];
 
 fn shuffle_seed() -> u32 {
     std::time::SystemTime::now()
@@ -288,12 +271,11 @@ impl VidCraftApp {
             dialogs: DialogsState::default(),
             last_ui_persist: Instant::now(),
             last_window_rect: None,
-            window_move: WindowMoveTracker::default(),
             window_maximized: false,
             pause_at_startup: false,
             context_menu: None,
             control_panel_state: ControlPanelState::default(),
-            panel_focus: control_panel::PanelFocus::default(),
+            input_flow: InputFlow::default(),
             perf: crate::perf::PerfRecorder::from_env(),
             subtitle_prefs,
             subtitle_tracks: Vec::new(),
@@ -1001,7 +983,7 @@ impl VidCraftApp {
 
     /// Contents shared by the stacked panel and the overlay area: the seek bar
     /// above the transport row, then volume/mute handling.
-    fn control_panel_contents(&mut self, ui: &mut egui::Ui, now: Instant) {
+    fn control_panel_contents(&mut self, ui: &mut egui::Ui, now: Instant, facts: InputFacts) {
         let duration = self.player.duration();
         let known = duration.is_finite() && duration > 0.0;
         let seekable = self.player.is_seekable();
@@ -1014,27 +996,7 @@ impl VidCraftApp {
             ""
         };
         let config = self.seek_config();
-        // Focus-follows-pointer policy inputs: only while the panel is really
-        // under the pointer and no dialog/menu owns the interaction.
         let panel_rect = self.control_panel_state.last_panel_rect();
-        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
-        let pointer_in_panel = pointer
-            .is_some_and(|pos| panel_rect.is_some_and(|rect| rect.contains(pos)))
-            && !self.dialogs.any_open()
-            && self.dialog_purpose.is_none()
-            && self.context_menu.is_none();
-        let keyboard_navigation = ui.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: egui::Key::Tab,
-                        pressed: true,
-                        ..
-                    }
-                )
-            })
-        });
         let chapters: Vec<seek_bar::ChapterMark> = self
             .chapters
             .iter()
@@ -1085,29 +1047,14 @@ impl VidCraftApp {
                 now,
             },
         );
-        // Focus-follows-pointer policy lives in control_panel; the app only
-        // feeds it the frame's facts and applies the resulting action.
+        // Focus-follows-pointer policy lives in input_flow; the app only
+        // feeds it this frame's facts.
         let hovering_track = output
             .track_id
             .and_then(|id| ui.ctx().read_response(id))
             .is_some_and(|response| response.hovered());
-        let focus_action = self.panel_focus.update(control_panel::FocusInput {
-            pointer_in_panel,
-            hovering_track,
-            keyboard_navigation,
-            text_input: ui.ctx().egui_wants_keyboard_input(),
-            focused: ui.ctx().memory(|memory| memory.focused()),
-            track: output.track_id,
-        });
-        match focus_action {
-            control_panel::PanelFocusAction::Focus(id) => {
-                ui.ctx().memory_mut(|memory| memory.request_focus(id));
-            }
-            control_panel::PanelFocusAction::Surrender(id) => {
-                ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
-            }
-            control_panel::PanelFocusAction::None => {}
-        }
+        self.input_flow
+            .settle_focus(ui.ctx(), facts, hovering_track, output.track_id);
         if output.toggle_remaining {
             let next = !show_remaining;
             self.ui_state
@@ -1619,35 +1566,12 @@ impl VidCraftApp {
         }
     }
 
-    /// Dispatch the subtitle and seek actions bound in the shortcut table
-    /// (all rebindable through `shortcuts/<id>` settings).
+    /// Dispatch the media actions bound in the shortcut table. Resolution and
+    /// key consumption are owned by input_flow; only the effect stays here.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input()
-            || self.dialogs.any_open()
-            || self.dialog_purpose.is_some()
-        {
-            return;
-        }
-        let mut candidates = Vec::new();
-        for (id, specs) in crate::shortcuts::bindings_with_overrides(&self.settings) {
-            if !(id.starts_with("subtitle.") || SEEK_ACTION_IDS.contains(&id.as_str())) {
-                continue;
-            }
-            for spec in specs {
-                candidates.push((id.clone(), spec));
-            }
-        }
-        // More specific shortcuts first: Shift+J must win over J.
-        candidates.sort_by_key(|(_, spec)| std::cmp::Reverse(spec.modifiers.len()));
-        for (id, spec) in candidates {
-            let Some(key) = egui::Key::from_name(&spec.key) else {
-                continue;
-            };
-            let modifiers = modifiers_from_spec(&spec);
-            if ctx.input_mut(|input| input.consume_key(modifiers, key)) {
-                crate::actions::dispatch(&id, &mut self.checkables, true);
-                return;
-            }
+        let blocked = self.dialogs.any_open() || self.dialog_purpose.is_some();
+        if let Some(id) = input_flow::take_shortcut(ctx, &self.settings, blocked) {
+            crate::actions::dispatch(&id, &mut self.checkables, true);
         }
     }
 
@@ -1681,19 +1605,16 @@ impl VidCraftApp {
 impl eframe::App for VidCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let now = Instant::now();
-        // A native window move (title bar / Alt+drag) is owned by the window
-        // manager, which consumes the pointer release: egui would keep the
-        // button pressed forever, disabling hover and autohide until the next
-        // click. Detect the move and restart from a clean pointer state.
-        let outer_rect = ui.input(|input| input.viewport().outer_rect);
-        if self
-            .window_move
-            .update(outer_rect, ui.input(|input| input.pointer.any_down()))
-        {
-            ui.ctx()
-                .input_mut(|input| input.pointer = egui::PointerState::default());
-            self.panel_focus.reset();
-        }
+        // One normalization point per frame: window moves, focus and shortcut
+        // policy all live in input_flow.
+        let interaction_owned_elsewhere = self.dialogs.any_open()
+            || self.dialog_purpose.is_some()
+            || self.context_menu.is_some();
+        let facts = self.input_flow.begin_frame(
+            ui.ctx(),
+            self.control_panel_state.last_panel_rect(),
+            interaction_owned_elsewhere,
+        );
         if let Some(perf) = &mut self.perf {
             perf.begin_frame(ui.ctx().cumulative_pass_nr());
         }
@@ -1799,10 +1720,9 @@ impl eframe::App for VidCraftApp {
                 .max(0) as u64,
         );
         let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
-        let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
         let panel_rect = self.control_panel_state.last_panel_rect();
-        let interaction_blocked = pointer_down
-            || panel_has_focus(ui.ctx(), panel_rect)
+        let interaction_blocked = facts.pointer_down
+            || input_flow::panel_has_focus(ui.ctx(), panel_rect)
             || self.context_menu.is_some()
             || self.dialog_purpose.is_some()
             || self.dialogs.any_open();
@@ -1829,7 +1749,7 @@ impl eframe::App for VidCraftApp {
             let background = control_panel::panel_background(self.tokens.chrome, mode, 1.0);
             let panel = egui::Panel::bottom("control-panel").show(ui, |ui| {
                 control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                    self.control_panel_contents(ui, now);
+                    self.control_panel_contents(ui, now, facts);
                 });
             });
             control_rect = panel.response.rect;
@@ -1942,7 +1862,7 @@ impl eframe::App for VidCraftApp {
                 .show(ui.ctx(), |ui| {
                     ui.set_width(video_rect.width());
                     control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                        self.control_panel_contents(ui, now);
+                        self.control_panel_contents(ui, now, facts);
                     });
                 });
             control_rect = area.response.rect;
@@ -2166,38 +2086,6 @@ impl eframe::App for VidCraftApp {
     }
 }
 
-/// Tracks the window position frame to frame to detect a native window move.
-///
-/// It must always store the current rect: the geometry persisted for the next
-/// launch intentionally keeps the *normal* (unmaximized) rect, so comparing
-/// against that made every frame look like a move while maximized - and the
-/// pointer reset killed every click in the title bar.
-#[derive(Debug, Default)]
-struct WindowMoveTracker {
-    last_outer: Option<egui::Rect>,
-}
-
-impl WindowMoveTracker {
-    /// Returns true when the window moved since the previous call while a
-    /// pointer button was held (the window manager then swallowed the release).
-    fn update(&mut self, outer: Option<egui::Rect>, pointer_down: bool) -> bool {
-        let moved = window_position_changed(self.last_outer, outer);
-        if outer.is_some() {
-            self.last_outer = outer;
-        }
-        moved && pointer_down
-    }
-}
-
-/// Whether the window actually moved between two frames (position only,
-/// tolerant to sub-pixel noise). A resize does not count.
-fn window_position_changed(previous: Option<egui::Rect>, current: Option<egui::Rect>) -> bool {
-    match (previous, current) {
-        (Some(previous), Some(current)) => (current.min - previous.min).length() > 0.5,
-        _ => false,
-    }
-}
-
 /// Playlist entry to reload when an action needs a loaded file again
 /// (`current`, else the first entry), or None when idle with nothing to play.
 fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Option<usize> {
@@ -2214,39 +2102,6 @@ fn pending_seek_target(pending: Option<(usize, f64)>, current: Option<usize>) ->
         Some((index, target)) if Some(index) == current => Some(target),
         _ => None,
     }
-}
-
-/// Whether a widget inside `panel` currently owns keyboard focus. Hiding the
-/// panel then would yank focus away from a control the user is navigating
-/// with the keyboard (the seek bar alone is not enough: sliders, buttons and
-/// drag values can be focused too).
-fn panel_has_focus(ctx: &egui::Context, panel: Option<egui::Rect>) -> bool {
-    let (Some(id), Some(panel)) = (ctx.memory(|memory| memory.focused()), panel) else {
-        return false;
-    };
-    ctx.read_response(id)
-        .is_some_and(|response| panel.contains_rect(response.rect))
-}
-
-/// Convert a parsed shortcut into egui modifiers.
-fn modifiers_from_spec(spec: &crate::shortcuts::KeySpec) -> egui::Modifiers {
-    let mut modifiers = egui::Modifiers::NONE;
-    for modifier in &spec.modifiers {
-        match modifier.as_str() {
-            "Ctrl" => {
-                modifiers.ctrl = true;
-                modifiers.command = true;
-            }
-            "Alt" => modifiers.alt = true,
-            "Shift" => modifiers.shift = true,
-            "Meta" => {
-                modifiers.mac_cmd = true;
-                modifiers.command = true;
-            }
-            _ => {}
-        }
-    }
-    modifiers
 }
 
 /// Parse a stored `x,y,w,h` window geometry.
@@ -2367,67 +2222,4 @@ mod tests {
         assert_eq!(pending_seek_target(None, Some(2)), None);
     }
 
-    #[test]
-    fn window_move_detection_compares_positions() {
-        let a = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
-        let moved = egui::Rect::from_min_size(egui::pos2(110.0, 25.0), egui::vec2(800.0, 600.0));
-        let resized = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(900.0, 600.0));
-        assert!(window_position_changed(Some(a), Some(moved)));
-        assert!(!window_position_changed(Some(a), Some(resized)));
-        assert!(!window_position_changed(Some(a), Some(a)));
-        assert!(!window_position_changed(None, Some(a)));
-    }
-
-    #[test]
-    fn window_move_tracker_does_not_reset_every_frame_when_maximized() {
-        // Regression: the persisted geometry keeps the NORMAL rect while
-        // maximized, so comparing against it made every frame look like a
-        // move and the pointer reset killed all title-bar clicks.
-        let normal = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
-        let maximized =
-            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
-        let mut tracker = WindowMoveTracker::default();
-        assert!(!tracker.update(Some(normal), true), "first frame: no previous rect");
-        assert!(!tracker.update(Some(normal), true), "no movement");
-        // A real move while the button is held triggers the reset once.
-        let moved = egui::Rect::from_min_size(egui::pos2(140.0, 120.0), egui::vec2(800.0, 600.0));
-        assert!(tracker.update(Some(moved), true));
-        assert!(!tracker.update(Some(moved), true), "no repeat after the move");
-        // Maximizing changes the rect once...
-        assert!(tracker.update(Some(maximized), true));
-        // ...but afterwards the same maximized rect must never reset again.
-        for _ in 0..5 {
-            assert!(
-                !tracker.update(Some(maximized), true),
-                "a maximized window must not look like a move every frame"
-            );
-        }
-        // With the button up nothing is ever reset.
-        assert!(!tracker.update(Some(normal), false));
-    }
-
-    #[test]
-    fn keyboard_focus_is_located_in_its_panel() {
-        let ctx = egui::Context::default();
-        let mut widget_rect = egui::Rect::NOTHING;
-        // Focus takes effect on the next pass.
-        for _ in 0..3 {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let response =
-                    ui.allocate_response(egui::vec2(100.0, 20.0), egui::Sense::click());
-                widget_rect = response.rect;
-                response.request_focus();
-            });
-            output.textures_delta.clear();
-        }
-        assert!(panel_has_focus(&ctx, Some(widget_rect)));
-        assert!(!panel_has_focus(
-            &ctx,
-            Some(egui::Rect::from_min_size(
-                egui::pos2(500.0, 500.0),
-                egui::vec2(10.0, 10.0)
-            ))
-        ));
-        assert!(!panel_has_focus(&ctx, None));
-    }
 }

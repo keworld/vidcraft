@@ -13,6 +13,7 @@
 
 mod actions;
 mod fonts;
+mod input_flow;
 mod jobs;
 mod library;
 mod playlist;
