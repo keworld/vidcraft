@@ -739,6 +739,15 @@ struct SeekTooltip<'a> {
     accent: Color32,
 }
 
+/// Golden-ratio corner radius: a small fraction of the short side
+/// (`phi^-6` ≈ 5.6 %) so the rounding stays subtle and balanced at any size,
+/// clamped to half the short side.
+pub fn golden_radius(size: Vec2) -> f32 {
+    let phi = std::f32::consts::GOLDEN_RATIO;
+    let short = size.x.min(size.y).max(0.0);
+    (short * phi.powi(-6)).clamp(0.0, short / 2.0)
+}
+
 /// Tooltip rect: a 1:5 miniature of the video surface, centered on
 /// `anchor_x`, with its bottom edge at `bottom`, kept inside `screen`.
 pub fn tooltip_rect(video_rect: Rect, anchor_x: f32, bottom: f32, screen: Rect) -> Rect {
@@ -791,8 +800,14 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
     // side bars for portrait video.
     let surface = video_rect.unwrap_or(screen);
     let rect = tooltip_rect(surface, anchor.x, bottom, screen);
-    painter.rect_filled(rect, 0.0, Color32::BLACK);
-    let fitted = crate::ui::video_surface::fit_contain(rect, texture.size_vec2());
+    // Only the OUTER frame is rounded; the image and the time chip inside keep
+    // square corners. The radius is a small golden-ratio fraction of the size.
+    let radius = golden_radius(rect.size());
+    painter.rect_filled(rect, radius, Color32::BLACK);
+    // Inset past the border and the rounded corner so the frame never cuts
+    // into the image (the image itself keeps square corners).
+    let inset = (radius * 0.35).max(3.0);
+    let fitted = crate::ui::video_surface::fit_contain(rect.shrink(inset), texture.size_vec2());
     painter.image(
         texture.id(),
         fitted,
@@ -802,7 +817,7 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
     // 2 px border in the active theme accent (same as the seek fill).
     painter.rect_stroke(
         rect,
-        0.0,
+        radius,
         Stroke::new(2.0, accent),
         egui::StrokeKind::Inside,
     );
@@ -812,7 +827,7 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
     let text_pos = Pos2::new(rect.left() + 6.0, rect.bottom() - galley.size().y - 6.0);
     painter.rect_filled(
         Rect::from_min_size(text_pos, galley.size()).expand2(egui::vec2(4.0, 2.0)),
-        3.0,
+        0.0,
         Color32::from_black_alpha(180),
     );
     painter.galley(text_pos, galley, Color32::WHITE);
@@ -1706,5 +1721,24 @@ mod tests {
         let portrait = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 800.0));
         let rect = tooltip_rect(portrait, 300.0, bottom, screen);
         assert_eq!(rect.size(), portrait.size() / 5.0);
+    }
+
+    #[test]
+    fn golden_radius_is_a_small_scaled_fraction() {
+        // Proportional to the size...
+        let small = golden_radius(Vec2::new(200.0, 100.0));
+        let large = golden_radius(Vec2::new(400.0, 200.0));
+        assert!((large - 2.0 * small).abs() < 1e-3);
+        // ...based on the short side...
+        assert_eq!(
+            golden_radius(Vec2::new(300.0, 100.0)),
+            golden_radius(Vec2::new(100.0, 300.0))
+        );
+        // ...subtle (a few percent, not a pill)...
+        assert!(small > 100.0 * 0.03 && small < 100.0 * 0.1, "radius = {small}");
+        // ...and exactly the golden fraction.
+        let expected = 216.0 * std::f32::consts::GOLDEN_RATIO.powi(-6);
+        assert!((golden_radius(Vec2::new(216.0, 216.0)) - expected).abs() < 1e-2);
+        assert_eq!(golden_radius(Vec2::ZERO), 0.0);
     }
 }
