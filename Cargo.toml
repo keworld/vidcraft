@@ -13,15 +13,6 @@ egui-file-dialog = "0.15"
 # PNG decoding of the seek-bar thumbnails written by libmpv's image output.
 # The crate is already in the build graph (eframe/arboard enable its png
 # feature), so this adds no new dependency.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 usvg = { version = "0.50", default-features = false }
 tiny-skia-path = "0.12"
 
-# The debug binary is what gets tested interactively: optimize only the image
-# decoding crates so full-resolution thumbnail PNGs decode at release speed
-# while the rest of the app stays fast to compile and debuggable.
-[profile.dev.package.image]
-opt-level = 3
-
-[profile.dev.package.png]
-opt-level = 3

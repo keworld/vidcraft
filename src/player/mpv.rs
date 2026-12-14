@@ -37,6 +37,40 @@ pub const MPV_FORMAT_STRING: mpv_format = 1;
 pub const MPV_FORMAT_FLAG: mpv_format = 3;
 pub const MPV_FORMAT_INT64: mpv_format = 4;
 pub const MPV_FORMAT_DOUBLE: mpv_format = 5;
+pub const MPV_FORMAT_NODE_ARRAY: mpv_format = 7;
+pub const MPV_FORMAT_NODE_MAP: mpv_format = 8;
+pub const MPV_FORMAT_BYTE_ARRAY: mpv_format = 9;
+
+/// `mpv_node` (client.h): a tagged union used by commands with structured
+/// arguments/results (e.g. `screenshot-raw`).
+#[repr(C)]
+pub struct mpv_node {
+    pub u: mpv_node_union,
+    pub format: mpv_format,
+}
+
+#[repr(C)]
+pub union mpv_node_union {
+    pub string: *mut c_char,
+    pub flag: c_int,
+    pub int64: i64,
+    pub double_: f64,
+    pub list: *mut mpv_node_list,
+    pub ba: *mut mpv_byte_array,
+}
+
+#[repr(C)]
+pub struct mpv_node_list {
+    pub num: c_int,
+    pub values: *mut mpv_node,
+    pub keys: *mut *mut c_char,
+}
+
+#[repr(C)]
+pub struct mpv_byte_array {
+    pub data: *mut u8,
+    pub size: usize,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +111,8 @@ extern "C" {
         value: *const c_char,
     ) -> c_int;
     pub fn mpv_command(mpv_handle: *mut c_void, args: *const *const c_char) -> c_int;
+    pub fn mpv_command_node(mpv_handle: *mut c_void, args: *mut mpv_node, result: *mut mpv_node) -> c_int;
+    pub fn mpv_free_node_contents(node: *mut mpv_node);
     pub fn mpv_set_property(
         mpv_handle: *mut c_void,
         name: *const c_char,
@@ -312,6 +348,173 @@ pub fn set_property_int64(handle: *mut c_void, name: &str, value: i64) -> c_int 
             MPV_FORMAT_INT64,
             std::ptr::addr_of_mut!(data) as *mut c_void,
         )
+    }
+}
+
+// ----- structured command results ------------------------------------------
+
+/// Owned copy of an `mpv_node` tree; the C memory is freed right after.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodeValue {
+    None,
+    String(String),
+    Flag(bool),
+    Int(i64),
+    Double(f64),
+    Array(Vec<NodeValue>),
+    Map(Vec<(String, NodeValue)>),
+    Bytes(Vec<u8>),
+}
+
+impl NodeValue {
+    /// Map entry by key (None for other node kinds).
+    pub fn get(&self, key: &str) -> Option<&NodeValue> {
+        match self {
+            Self::Map(entries) => entries
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// Copy an mpv node into Rust-owned data (bounded depth; unknown kinds are
+/// dropped). The caller keeps the C node alive until this returns.
+fn node_to_owned(node: &mpv_node, depth: usize) -> NodeValue {
+    if depth > 8 {
+        return NodeValue::None;
+    }
+    match node.format {
+        MPV_FORMAT_STRING => {
+            let ptr = unsafe { node.u.string };
+            if ptr.is_null() {
+                NodeValue::None
+            } else {
+                NodeValue::String(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+            }
+        }
+        MPV_FORMAT_FLAG => NodeValue::Flag(unsafe { node.u.flag } != 0),
+        MPV_FORMAT_INT64 => NodeValue::Int(unsafe { node.u.int64 }),
+        MPV_FORMAT_DOUBLE => NodeValue::Double(unsafe { node.u.double_ }),
+        MPV_FORMAT_NODE_ARRAY => {
+            let list = unsafe { node.u.list };
+            if list.is_null() {
+                return NodeValue::Array(Vec::new());
+            }
+            let list = unsafe { &*list };
+            let count = list.num.max(0) as usize;
+            let mut values = Vec::with_capacity(count);
+            for index in 0..count {
+                values.push(node_to_owned(unsafe { &*list.values.add(index) }, depth + 1));
+            }
+            NodeValue::Array(values)
+        }
+        MPV_FORMAT_NODE_MAP => {
+            let list = unsafe { node.u.list };
+            if list.is_null() {
+                return NodeValue::Map(Vec::new());
+            }
+            let list = unsafe { &*list };
+            let count = list.num.max(0) as usize;
+            let mut entries = Vec::with_capacity(count);
+            for index in 0..count {
+                let key = unsafe { *list.keys.add(index) };
+                if key.is_null() {
+                    continue;
+                }
+                let key = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+                entries.push((key, node_to_owned(unsafe { &*list.values.add(index) }, depth + 1)));
+            }
+            NodeValue::Map(entries)
+        }
+        MPV_FORMAT_BYTE_ARRAY => {
+            let bytes = unsafe { node.u.ba };
+            if bytes.is_null() {
+                return NodeValue::Bytes(Vec::new());
+            }
+            let bytes = unsafe { &*bytes };
+            if bytes.data.is_null() || bytes.size == 0 {
+                NodeValue::Bytes(Vec::new())
+            } else {
+                NodeValue::Bytes(unsafe { std::slice::from_raw_parts(bytes.data, bytes.size) }.to_vec())
+            }
+        }
+        _ => NodeValue::None,
+    }
+}
+
+/// Run an mpv command whose result is a node (e.g. `screenshot-raw`) and
+/// return it as owned data. Returns None on command error.
+pub fn command_node(handle: *mut c_void, args: &[&str]) -> Option<NodeValue> {
+    let cstrings: Vec<CString> = args.iter().map(|arg| cstr(arg)).collect();
+    let mut values: Vec<mpv_node> = cstrings
+        .iter()
+        .map(|arg| mpv_node {
+            u: mpv_node_union {
+                string: arg.as_ptr() as *mut c_char,
+            },
+            format: MPV_FORMAT_STRING,
+        })
+        .collect();
+    let mut list = mpv_node_list {
+        num: values.len() as c_int,
+        values: values.as_mut_ptr(),
+        keys: std::ptr::null_mut(),
+    };
+    let mut args_node = mpv_node {
+        u: mpv_node_union { list: &mut list },
+        format: MPV_FORMAT_NODE_ARRAY,
+    };
+    let mut result = mpv_node {
+        u: mpv_node_union { int64: 0 },
+        format: MPV_FORMAT_NONE,
+    };
+    let rc = unsafe { mpv_command_node(handle, &mut args_node, &mut result) };
+    if rc < 0 {
+        return None;
+    }
+    let owned = node_to_owned(&result, 0);
+    unsafe { mpv_free_node_contents(&mut result) };
+    Some(owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_value_accessors() {
+        let value = NodeValue::Map(vec![
+            ("w".to_string(), NodeValue::Int(1920)),
+            ("format".to_string(), NodeValue::String("bgra".to_string())),
+        ]);
+        assert_eq!(value.get("w").and_then(NodeValue::as_int), Some(1920));
+        assert_eq!(value.get("format").and_then(NodeValue::as_str), Some("bgra"));
+        assert_eq!(value.get("missing"), None);
+        assert_eq!(NodeValue::Bytes(vec![1, 2]).as_bytes(), Some(&[1u8, 2][..]));
+        assert_eq!(NodeValue::None.as_int(), None);
     }
 }
 

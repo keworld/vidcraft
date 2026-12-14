@@ -291,26 +291,42 @@ fn boost_preload(preload: &mut VecDeque<Request>, list: Vec<Request>) {
 
 /// Newest numbered image (`NNNNNNNN.png|jpg`) in `dir` with an index above
 /// `after`.
-fn newest_frame(dir: &Path, after: u64) -> Option<(u64, PathBuf)> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if !matches!(path.extension().and_then(|ext| ext.to_str()), Some("png" | "jpg")) {
-            continue;
-        }
-        let Some(index) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|stem| stem.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        if index > after && best.as_ref().is_none_or(|(seen, _)| index > *seen) {
-            best = Some((index, path));
+/// Convert mpv `screenshot-raw` pixel data (`bgr0`, `bgra`, `rgba`, `rgb0`,
+/// `argb`) to RGBA, honoring the row stride.
+pub fn raw_to_rgba(
+    format: &str,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let row = stride.max(w * 4);
+    if data.len() < row.checked_mul(h)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let line = &data[y * row..y * row + w * 4];
+        let (pixels, _) = line.as_chunks::<4>();
+        for pixel in pixels {
+            match format {
+                "bgr0" => out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]),
+                "rgb0" => out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
+                "bgra" => out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]),
+                "rgba" => out.extend_from_slice(pixel),
+                "argb" => out.extend_from_slice(&[pixel[1], pixel[2], pixel[3], pixel[0]]),
+                _ => return None,
+            }
         }
     }
-    best
+    Some(out)
 }
+
 
 /// One thumbnail request (latest wins in the worker).
 #[derive(Debug, Clone, PartialEq)]
@@ -475,9 +491,9 @@ impl ThumbnailService {
             let results = self.result_tx.clone();
             let stop = self.stop.clone();
             let ctx = ctx.clone();
-            let frame_dir = self.cache_root.join(format!("frames-{index}"));
+            let _ = index;
             self.workers.push(thread::spawn(move || {
-                worker(ctx, shared, cache, frame_dir, results, stop)
+                worker(ctx, shared, cache, results, stop)
             }));
         }
     }
@@ -743,18 +759,16 @@ fn wait_for_event(handle: *mut std::ffi::c_void, wanted: i32, timeout: Duration)
     false
 }
 
-/// Background decoder: its own paused libmpv instance with the image output,
-/// pulling claimed work from the shared queue.
+/// Background decoder: its own paused libmpv instance pulling claimed work
+/// from the shared queue. Frames are read with `screenshot-raw` (raw pixels:
+/// no image file, no encode/decode round trip).
 fn worker(
     ctx: egui::Context,
     shared: Arc<(Mutex<WorkQueue>, Condvar)>,
     cache: Arc<Mutex<DiskCache>>,
-    frame_dir: PathBuf,
     results: Sender<Generated>,
     stop: Arc<AtomicBool>,
 ) {
-    let _ = fs::create_dir_all(&frame_dir);
-    let outdir = frame_dir.to_string_lossy().into_owned();
     let handle = mpv::create();
     if handle.is_null() {
         return;
@@ -762,10 +776,7 @@ fn worker(
     let scale = format!("scale={THUMB_WIDTH}:-2");
     let options = [
         ("config", "no"),
-        ("vo", "image"),
-        ("vo-image-outdir", outdir.as_str()),
-        ("vo-image-format", "jpg"),
-        ("vf", scale.as_str()),
+        ("vo", "null"),
         ("audio", "no"),
         ("sub", "no"),
         ("osc", "no"),
@@ -788,7 +799,6 @@ fn worker(
     let _ = mpv::request_event(handle, mpv::MPV_EVENT_FILE_LOADED, 1);
     let _ = mpv::request_event(handle, mpv::MPV_EVENT_PLAYBACK_RESTART, 1);
     let mut loaded: Option<String> = None;
-    let mut last_image = 0u64;
     let mut scaled = true;
 
     'work: loop {
@@ -852,9 +862,8 @@ fn worker(
             continue;
         }
         if loaded.as_deref() != Some(request.path.as_str()) {
-            let _ = fs::remove_dir_all(&frame_dir);
-            let _ = fs::create_dir_all(&frame_dir);
-            last_image = 0;
+            let mut flag = 0;
+            let _ = mpv::get_property_flag(handle, "idle-active", &mut flag);
             if mpv::command(handle, &["loadfile", request.path.as_str(), "replace"]) < 0 {
                 complete(&shared, &request.key, false);
                 continue;
@@ -866,11 +875,6 @@ fn worker(
             loaded = Some(request.path.clone());
         }
         let time = format!("{:.3}", request.time);
-        // Frames already present belong to the load/previous seek.
-        let after = newest_frame(&frame_dir, 0)
-            .map(|(index, _)| index)
-            .unwrap_or(0)
-            .max(last_image);
         // Keyframe for the fast background preload, exact for the interactive
         // hover image (the user compares it with the frame after clicking).
         let mode = if request.exact {
@@ -882,51 +886,23 @@ fn worker(
             complete(&shared, &request.key, false);
             continue;
         }
-        // The seek is finished when mpv says playback restarted; the image
-        // output may still be flushing, so decoding is retried until the PNG
-        // is complete (no fixed stability sleep).
         let _ = wait_for_event(
             handle,
             mpv::MPV_EVENT_PLAYBACK_RESTART,
             Duration::from_secs(2),
         );
-        let deadline = Instant::now()
-            + if request.hd {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_millis(500)
-            };
-        let mut decoded = None;
+        // Raw pixels of the displayed frame; retried until a frame exists.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut generated = None;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-            if let Some((index, path)) = newest_frame(&frame_dir, after) {
-                match image::open(&path) {
-                    Ok(image) => {
-                        last_image = index;
-                        decoded = Some((path, image));
-                        break;
-                    }
-                    // Partially written: retry shortly.
-                    Err(_) => thread::sleep(Duration::from_millis(2)),
+            if let Some(node) = mpv::command_node(handle, &["screenshot-raw"]) {
+                generated = thumbnail_from_node(&node, handle, request.time);
+                if generated.is_some() {
+                    break;
                 }
-            } else {
-                thread::sleep(Duration::from_millis(2));
             }
-            let _ = mpv::wait_event(handle, 0.0);
+            thread::sleep(Duration::from_millis(5));
         }
-        let generated = decoded.map(|(path, image)| {
-            let _ = fs::remove_file(&path);
-            let rgba = image.to_rgba8();
-            // The frame really shown: a keyframe seek lands before the
-            // requested time, and the tooltip must claim the real one.
-            let mut actual = request.time;
-            let _ = mpv::get_property_double(handle, "time-pos", &mut actual);
-            Thumbnail {
-                width: rgba.width(),
-                height: rgba.height(),
-                rgba: rgba.into_raw(),
-                time: Some(if actual.is_finite() { actual } else { request.time }),
-            }
-        });
         if let Some(thumbnail) = &generated {
             if !request.hd {
                 if let Ok(mut cache) = cache.lock() {
@@ -950,7 +926,29 @@ fn worker(
         ctx.request_repaint();
     }
     mpv::destroy(handle);
-    let _ = fs::remove_dir_all(&frame_dir);
+}
+
+/// Build a thumbnail from a `screenshot-raw` node (w, h, stride, format, data).
+fn thumbnail_from_node(
+    node: &mpv::NodeValue,
+    handle: *mut std::ffi::c_void,
+    requested: f64,
+) -> Option<Thumbnail> {
+    let width = node.get("w")?.as_int()?.max(0) as u32;
+    let height = node.get("h")?.as_int()?.max(0) as u32;
+    let stride = node.get("stride")?.as_int()?.max(0) as usize;
+    let format = node.get("format")?.as_str()?;
+    let data = node.get("data")?.as_bytes()?;
+    let rgba = raw_to_rgba(format, data, width, height, stride)?;
+    // The frame really shown (a keyframe seek lands before the request).
+    let mut actual = requested;
+    let _ = mpv::get_property_double(handle, "time-pos", &mut actual);
+    Some(Thumbnail {
+        width,
+        height,
+        rgba,
+        time: Some(if actual.is_finite() { actual } else { requested }),
+    })
 }
 
 /// Mark a claimed request finished (and decoded, if it produced an image).
@@ -1097,23 +1095,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn newest_frame_picks_the_highest_new_index() {
-        let dir = temp_dir("frames");
-        for name in [
-            "00000001.png",
-            "00000005.jpg",
-            "00000003.png",
-            "junk.png",
-            "00000002.txt",
-        ] {
-            fs::write(dir.join(name), b"x").unwrap();
-        }
-        assert_eq!(newest_frame(&dir, 0).map(|(index, _)| index), Some(5));
-        assert_eq!(newest_frame(&dir, 5), None);
-        assert_eq!(newest_frame(&dir, 2).map(|(index, _)| index), Some(5));
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     type SharedWork = Arc<(Mutex<WorkQueue>, Condvar)>;
 
@@ -1139,13 +1120,12 @@ mod tests {
             let worker_stop = stop.clone();
             let worker_cache = cache.clone();
             let worker_results = result_tx.clone();
-            let frames = dir.join(format!("frames-{index}"));
+            let _ = index;
             handles.push(thread::spawn(move || {
                 worker(
                     egui::Context::default(),
                     worker_shared,
                     worker_cache,
-                    frames,
                     worker_results,
                     worker_stop,
                 )
@@ -1260,6 +1240,30 @@ mod tests {
     }
 
     #[test]
+    fn raw_pixels_convert_to_rgba_with_stride() {
+        // 2x2 bgr0 with one padded pixel per row (stride 12 instead of 8).
+        let data = [
+            0, 0, 255, 0, 0, 255, 0, 0, 9, 9, 9, 9, // row 0: red, green
+            255, 0, 0, 0, 0, 0, 255, 0, 9, 9, 9, 9, // row 1: blue, red
+        ];
+        let rgba = raw_to_rgba("bgr0", &data, 2, 2, 12).unwrap();
+        assert_eq!(
+            rgba,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, // red, green
+                0, 0, 255, 255, 255, 0, 0, 255, // blue, red
+            ]
+        );
+        // Alpha is kept for bgra.
+        let rgba = raw_to_rgba("bgra", &[1, 2, 3, 4], 1, 1, 4).unwrap();
+        assert_eq!(rgba, vec![3, 2, 1, 4]);
+        // Unknown format or truncated data is rejected.
+        assert_eq!(raw_to_rgba("nv12", &[0; 8], 1, 1, 4), None);
+        assert_eq!(raw_to_rgba("bgr0", &[0; 3], 1, 1, 4), None);
+        assert_eq!(raw_to_rgba("bgr0", &[], 0, 0, 0), None);
+    }
+
+    #[test]
     #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
     fn probe_worker_throughput() {
         let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
@@ -1347,6 +1351,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
+    fn probe_screenshot_raw() {
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let dir = temp_dir("shot");
+        let outdir = dir.to_string_lossy().into_owned();
+        for vo in ["image", "null"] {
+            let handle = mpv::create();
+            let options = [
+                ("config", "no"),
+                ("vo", vo),
+                ("vo-image-outdir", outdir.as_str()),
+                ("audio", "no"),
+                ("pause", "yes"),
+                ("idle", "yes"),
+                ("keep-open", "yes"),
+                ("hr-seek", "yes"),
+            ];
+            for (name, value) in options {
+                let _ = mpv::set_option_string(handle, name, value);
+            }
+            if mpv::initialize(handle) < 0 {
+                eprintln!("{vo}: init failed");
+                mpv::destroy(handle);
+                continue;
+            }
+            let _ = mpv::request_event(handle, mpv::MPV_EVENT_FILE_LOADED, 1);
+            let _ = mpv::request_event(handle, mpv::MPV_EVENT_PLAYBACK_RESTART, 1);
+            let _ = mpv::command(handle, &["loadfile", path.as_str(), "replace"]);
+            let _ = wait_for_event(handle, mpv::MPV_EVENT_FILE_LOADED, Duration::from_secs(5));
+            let _ = mpv::command(handle, &["seek", "2.0", "absolute+keyframes"]);
+            let _ = wait_for_event(
+                handle,
+                mpv::MPV_EVENT_PLAYBACK_RESTART,
+                Duration::from_secs(3),
+            );
+            match mpv::command_node(handle, &["screenshot-raw"]) {
+                Some(node) => eprintln!(
+                    "{vo}: w={:?} h={:?} stride={:?} format={:?} bytes={:?}",
+                    node.get("w").and_then(mpv::NodeValue::as_int),
+                    node.get("h").and_then(mpv::NodeValue::as_int),
+                    node.get("stride").and_then(mpv::NodeValue::as_int),
+                    node.get("format").and_then(mpv::NodeValue::as_str),
+                    node.get("data")
+                        .and_then(mpv::NodeValue::as_bytes)
+                        .map(|bytes| bytes.len()),
+                ),
+                None => eprintln!("{vo}: screenshot-raw failed"),
+            }
+            mpv::destroy(handle);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn boosting_moves_the_hover_neighborhood_first() {
         let request = |key: &str| Request {
             key: key.to_string(),
@@ -1372,25 +1430,6 @@ mod tests {
         assert_eq!(queue.preload.len(), 5);
     }
 
-    #[test]
-    #[ignore = "manual probe: prints PNG encode/decode cost"]
-    fn probe_png_cost() {
-        let rgba = image::RgbaImage::from_raw(THUMB_WIDTH, THUMB_WIDTH * 9 / 16, vec![128u8; (THUMB_WIDTH * THUMB_WIDTH * 9 / 16 * 4) as usize]).unwrap();
-        let mut bytes = Vec::new();
-        let start = Instant::now();
-        for _ in 0..100 {
-            bytes.clear();
-            image::DynamicImage::ImageRgba8(rgba.clone())
-                .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-                .unwrap();
-        }
-        eprintln!("png encode x100: {:?}", start.elapsed());
-        let start = Instant::now();
-        for _ in 0..100 {
-            let _ = image::load_from_memory(&bytes).unwrap();
-        }
-        eprintln!("png decode x100: {:?}", start.elapsed());
-    }
 
     #[test]
     fn a_frame_is_claimed_by_one_worker_only() {
