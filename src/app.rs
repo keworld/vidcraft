@@ -1021,12 +1021,34 @@ impl VidCraftApp {
                 let _ = self.player.play();
             }
         }
-        if let Some(target) = output.preview {
-            if target.exact {
-                self.seek_queue.request_exact(target.target);
-            } else {
-                self.seek_queue.request(target.target);
+        if let Some(preview) = output.preview {
+            // One preview value feeds both features: the video seek queue...
+            if preview.seek {
+                if preview.exact {
+                    self.seek_queue.request_exact(preview.time);
+                } else {
+                    self.seek_queue.request(preview.time);
+                }
             }
+            // ...and the tooltip thumbnail, for exactly the same time.
+            let bucket = thumbnail::bucket_for(preview.time, duration);
+            if self.hover_thumbnail.as_ref().map(|(b, _)| *b) != Some(bucket) {
+                self.hover_thumbnail = None;
+            }
+            if self.hover_thumbnail.is_none() {
+                if let Some(path) = self.current_media_path() {
+                    if let Some(texture) = self.thumbnails.texture_for(
+                        ui.ctx(),
+                        Path::new(&path),
+                        preview.time,
+                        duration,
+                    ) {
+                        self.hover_thumbnail = Some((bucket, texture));
+                    }
+                }
+            }
+        } else {
+            self.hover_thumbnail = None;
         }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
@@ -1034,25 +1056,6 @@ impl VidCraftApp {
             if output.drag_released && self.seek_drag_resume.take().unwrap_or(false) {
                 let _ = self.player.play();
             }
-        }
-        // Hover thumbnail for the tooltip (decoded off the playback path).
-        if let Some(time) = output.tooltip_time {
-            let bucket = thumbnail::bucket_for(time, duration);
-            if self.hover_thumbnail.as_ref().map(|(b, _)| *b) != Some(bucket) {
-                self.hover_thumbnail = None;
-            }
-            if self.hover_thumbnail.is_none() {
-                if let Some(path) = self.current_media_path() {
-                    if let Some(texture) =
-                        self.thumbnails
-                            .texture_for(ui.ctx(), Path::new(&path), time, duration)
-                    {
-                        self.hover_thumbnail = Some((bucket, texture));
-                    }
-                }
-            }
-        } else {
-            self.hover_thumbnail = None;
         }
         // Offer to start over when the file resumes at a remembered position.
         if let Some(position) = self.resume_offer {
@@ -1121,6 +1124,9 @@ impl VidCraftApp {
             .seek_queue
             .poll(self.player.position(), now, throttle)
         {
+            // Same end guard as the exact commits (seek to the end stays on
+            // the last frame instead of closing the file).
+            let target = seek_bar::clamp_seek_target(target, self.player.duration());
             if self.player.seek_absolute(target, !exact).is_err() {
                 self.notify_error("Seek failed");
             }

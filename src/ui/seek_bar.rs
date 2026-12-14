@@ -344,6 +344,9 @@ pub fn ab_cycle_step(ab: Option<AbLoop>) -> AbCycleStep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Drag {
     origin: f64,
+    /// Absolute cursor target (what a release commits).
+    target: f64,
+    /// Last position painted/sent as a preview.
     preview: f64,
     last_emit: Option<Instant>,
 }
@@ -393,6 +396,7 @@ impl SeekBarState {
     pub fn begin(&mut self, origin: f64) {
         self.drag = Some(Drag {
             origin,
+            target: origin,
             preview: origin,
             last_emit: None,
         });
@@ -435,8 +439,9 @@ impl SeekBarState {
         self.shown_fraction
     }
 
-    /// Move the drag to the absolute cursor position. Returns a preview
-    /// request: keyframe while the hand moves, one exact seek once it settles.
+    /// Move the drag to the absolute cursor position. Returns the one preview
+    /// value shared by the video seek (`seek`) and the tooltip/thumbnail
+    /// (`time`): keyframe while the hand moves, one exact seek once it settles.
     pub fn update(
         &mut self,
         pointer: Option<Pos2>,
@@ -444,11 +449,11 @@ impl SeekBarState {
         duration: f64,
         now: Instant,
         throttle: Duration,
-    ) -> Option<PreviewRequest> {
+    ) -> Option<SeekPreview> {
         self.drag?;
         let cursor = self.cursor.update(pointer)?;
         let location = seek_pointer::locate(geometry, cursor.x, duration);
-        self.smooth(location.fraction, now);
+        let shown = self.smooth(location.fraction, now);
 
         let moved = match self.last_fraction {
             Some(last) => (last - location.fraction).abs() > 1e-4,
@@ -462,36 +467,42 @@ impl SeekBarState {
         let settled = self
             .last_move
             .is_some_and(|last| now.saturating_duration_since(last) >= PREVIEW_SETTLE);
+        if settled {
+            // The cursor stopped: snap the painted thumb too, so the exact
+            // frame and the thumb agree exactly.
+            self.shown_fraction = location.fraction;
+            self.shown_velocity = 0.0;
+        }
 
-        let target = clamp_seek_target(location.target, duration);
         let drag = self.drag.as_mut()?;
-        drag.preview = location.target;
+        drag.target = location.target;
+        let mut preview = SeekPreview {
+            time: if settled {
+                location.target
+            } else {
+                position_from_fraction(shown, duration)
+            },
+            seek: false,
+            exact: settled,
+        };
+        drag.preview = preview.time;
         if settled {
             // Refine the frame exactly once per settled position.
             if self.last_exact != Some(location.fraction) {
                 self.last_exact = Some(location.fraction);
-                return Some(PreviewRequest {
-                    target,
-                    exact: true,
-                });
+                preview.seek = true;
             }
-            return None;
-        }
-        if should_emit(drag.last_emit, now, throttle) {
+        } else if should_emit(drag.last_emit, now, throttle) {
             drag.last_emit = Some(now);
-            Some(PreviewRequest {
-                target,
-                exact: false,
-            })
-        } else {
-            None
+            preview.seek = true;
         }
+        Some(preview)
     }
 
     /// Release: the exact target of a finished drag.
     pub fn finish(&mut self) -> Option<f64> {
         self.last_frame = None;
-        self.drag.take().map(|drag| drag.preview)
+        self.drag.take().map(|drag| drag.target)
     }
 
     /// Esc: drop the drag and return the position to restore.
@@ -501,10 +512,16 @@ impl SeekBarState {
     }
 }
 
-/// A preview seek request: target plus whether it must land exactly on it.
+/// A preview position produced once per frame and consumed by BOTH preview
+/// features: the video seek queue and the tooltip/thumbnail. Single source of
+/// truth for "what time is being previewed".
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PreviewRequest {
-    pub target: f64,
+pub struct SeekPreview {
+    /// Time under the painted thumb (smoothed while dragging, exact on hover).
+    pub time: f64,
+    /// The video player should seek to `time` (drag only, never on hover).
+    pub seek: bool,
+    /// The seek must be exact (settled refinement).
     pub exact: bool,
 }
 
@@ -608,8 +625,9 @@ pub struct SeekBarInput<'a> {
 /// What the user did on the bar this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SeekBarOutput {
-    /// Preview while dragging: keyframe while moving, exact once settled.
-    pub preview: Option<PreviewRequest>,
+    /// The one preview value of this frame, shared by the video seek and the
+    /// tooltip/thumbnail (hover: `seek` false; drag: keyframe or exact).
+    pub preview: Option<SeekPreview>,
     /// Exact seek (click, release, wheel).
     pub commit: Option<f64>,
     /// Drag cancelled with Esc: seek back to this position.
@@ -618,8 +636,6 @@ pub struct SeekBarOutput {
     pub toggle_remaining: bool,
     /// The slider currently holds keyboard focus (the panel must not hide).
     pub focused: bool,
-    /// Time under the tooltip this frame (thumbnail lookup for the app).
-    pub tooltip_time: Option<f64>,
     /// A drag just began: the app pauses and remembers the play state.
     pub drag_started: bool,
     /// The exact seek comes from releasing a drag: the app restores playback.
@@ -1024,7 +1040,16 @@ pub fn seek_bar_ui_ex(
             };
             if seeking {
                 if let Some((x, time)) = tooltip {
-                    output.tooltip_time = Some(time);
+                    // Hover previews only inform the tooltip/thumbnail; the
+                    // video is never seeked just because the pointer is over
+                    // the bar. Dragging publishes its preview in `update`.
+                    if !state.is_dragging() {
+                        output.preview = Some(SeekPreview {
+                            time,
+                            seek: false,
+                            exact: false,
+                        });
+                    }
                     show_seek_tooltip(
                         ui.ctx(),
                         Pos2::new(x, rect.top()),
@@ -1228,18 +1253,18 @@ mod tests {
             )
             .unwrap();
         assert!(settled.exact);
-        assert!((settled.target - 40.0).abs() < 1e-3);
-        // Not repeated while the cursor stays.
-        assert_eq!(
-            state.update(
+        assert!((settled.time - 40.0).abs() < 1e-3);
+        // The refinement is not repeated while the cursor stays.
+        let next = state
+            .update(
                 Some(Pos2::new(400.0, 13.0)),
                 geometry(),
                 100.0,
                 later + Duration::from_millis(16),
-                Duration::ZERO
-            ),
-            None
-        );
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(!next.seek);
     }
 
     fn geometry() -> TrackGeometry {
@@ -1262,7 +1287,7 @@ mod tests {
             let pointer = Some(Pos2::new(500.0 + i as f32, 13.0));
             if state
                 .update(pointer, geometry(), 100.0, now, Duration::from_millis(250))
-                .is_some()
+                .is_some_and(|preview| preview.seek)
             {
                 previews += 1;
             }
@@ -1287,18 +1312,18 @@ mod tests {
     }
 
     #[test]
-    fn drag_thumb_is_the_cursor_x_fast_or_slow() {
-        let now = Instant::now();
+    fn drag_thumb_lands_on_the_cursor_fast_or_slow() {
+        let start = Instant::now();
         let mut slow = SeekBarState::default();
         slow.begin(0.0);
         let mut fast = SeekBarState::default();
         fast.begin(0.0);
-        for x in (200..=700).step_by(5) {
+        for (i, x) in (200..=700).step_by(5).enumerate() {
             slow.update(
                 Some(Pos2::new(x as f32, 13.0)),
                 geometry(),
                 100.0,
-                now,
+                start + Duration::from_millis(16 * i as u64),
                 Duration::ZERO,
             );
         }
@@ -1306,12 +1331,51 @@ mod tests {
             Some(Pos2::new(700.0, 13.0)),
             geometry(),
             100.0,
-            now,
+            start,
             Duration::ZERO,
         );
-        // Same final cursor -> same thumb, however many events it took.
-        assert_eq!(slow.preview(), fast.preview());
-        assert!((slow.preview().unwrap() - 70.0).abs() < 1e-3);
+        // Hold the cursor still: both converge to the same absolute x.
+        for i in 0..10 {
+            let now = start + Duration::from_millis(2000 + 16 * i);
+            slow.update(Some(Pos2::new(700.0, 13.0)), geometry(), 100.0, now, Duration::ZERO);
+            fast.update(Some(Pos2::new(700.0, 13.0)), geometry(), 100.0, now, Duration::ZERO);
+        }
+        assert_eq!(slow.shown(), fast.shown());
+        assert!((slow.shown().unwrap() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preview_time_is_the_single_value_for_seek_and_tooltip() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        state.begin(0.0);
+        // While moving, the seek target is exactly the painted thumb time.
+        let moving = state
+            .update(
+                Some(Pos2::new(500.0, 13.0)),
+                geometry(),
+                100.0,
+                start,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(moving.seek);
+        assert!(!moving.exact);
+        let painted = position_from_fraction(state.shown().unwrap(), 100.0);
+        assert!((moving.time - painted).abs() < 1e-4);
+        // Once settled, both snap to the absolute cursor target.
+        let settled = state
+            .update(
+                Some(Pos2::new(500.0, 13.0)),
+                geometry(),
+                100.0,
+                start + PREVIEW_SETTLE + Duration::from_millis(1),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(settled.exact);
+        assert_eq!(settled.time, 50.0);
+        assert_eq!(state.shown().unwrap(), 0.5);
     }
 
     #[test]
@@ -1468,9 +1532,10 @@ mod tests {
         let output = drive(&ctx, &mut state, vec![button(at(600.0), false)], 100.0);
         let target = output.commit.expect("a click commits an exact seek");
         assert!(target > 50.0 && target <= 100.0, "target = {target}");
-        // No further seek after the release.
+        // No further seek after the release (hover may still show a tooltip).
         let idle = drive(&ctx, &mut state, vec![], 100.0);
-        assert_eq!((idle.preview, idle.commit, idle.cancel_restore), (None, None, None));
+        assert!(idle.preview.is_none_or(|preview| !preview.seek));
+        assert_eq!((idle.commit, idle.cancel_restore), (None, None));
     }
 
     #[test]
@@ -1489,7 +1554,8 @@ mod tests {
         assert!(output.drag_released, "the release is reported so playback can resume");
         assert!(!state.is_dragging());
         let idle = drive(&ctx, &mut state, vec![], 100.0);
-        assert_eq!((idle.preview, idle.commit, idle.cancel_restore), (None, None, None));
+        assert!(idle.preview.is_none_or(|preview| !preview.seek));
+        assert_eq!((idle.commit, idle.cancel_restore), (None, None));
     }
 
     #[test]

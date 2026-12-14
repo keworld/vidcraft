@@ -242,7 +242,7 @@ pub struct ThumbnailService {
     stop: Arc<AtomicBool>,
     textures: HashMap<String, egui::TextureHandle>,
     order: VecDeque<String>,
-    inflight: HashSet<String>,
+    inflight: HashMap<String, Instant>,
     failed: HashSet<String>,
     cache_root: PathBuf,
     cache_bytes: u64,
@@ -261,7 +261,7 @@ impl ThumbnailService {
             stop: Arc::new(AtomicBool::new(false)),
             textures: HashMap::new(),
             order: VecDeque::new(),
-            inflight: HashSet::new(),
+            inflight: HashMap::new(),
             failed: HashSet::new(),
             cache_root: cache_root(),
             cache_bytes,
@@ -300,15 +300,31 @@ impl ThumbnailService {
             self.touch(&key);
             return Some(texture);
         }
-        if !self.inflight.contains(&key) && !self.failed.contains(&key) {
+        // A request that never answered (its target was superseded in the
+        // worker) must not block this bucket forever.
+        let now = Instant::now();
+        if let Some(sent) = self.inflight.get(&key) {
+            if now.duration_since(*sent) < Duration::from_secs(3) {
+                return None;
+            }
+            self.inflight.remove(&key);
+        }
+        if !self.failed.contains(&key) {
             self.ensure_worker(ctx);
             let request = Request {
                 key: key.clone(),
                 path: path.to_string_lossy().into_owned(),
-                time: bucket_time(bucket, duration),
+                // Decode the exact requested time; the bucket key only decides
+                // how many images a video keeps. The first visit of a bucket
+                // therefore shows exactly the same frame as the video preview.
+                time: if time.is_finite() {
+                    time
+                } else {
+                    bucket_time(bucket, duration)
+                },
             };
             if self.commands.send(Command::Request(request)).is_ok() {
-                self.inflight.insert(key);
+                self.inflight.insert(key, now);
             }
         }
         None
