@@ -29,7 +29,7 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("loopMode", "0".to_string()),
         ("playback/defaultSpeed", "1.0".to_string()),
         ("playback/seekStep", "5".to_string()),
-        ("playback/seekThrottleMs", "100".to_string()),
+        ("playback/seekThrottleMs", "0".to_string()),
         ("playback/resumeEnabled", "true".to_string()),
         ("audio/volumeStep", "5".to_string()),
         ("autoScanFolder", "true".to_string()),

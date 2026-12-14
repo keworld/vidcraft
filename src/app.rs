@@ -1062,7 +1062,7 @@ impl VidCraftApp {
             drag_throttle: Duration::from_millis(
                 self.settings
                     .get_int("playback/seekThrottleMs")
-                    .unwrap_or(100)
+                    .unwrap_or(0)
                     .max(0) as u64,
             ),
             ..seek_bar::SeekBarConfig::default()

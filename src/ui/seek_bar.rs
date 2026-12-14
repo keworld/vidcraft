@@ -179,9 +179,10 @@ pub const THUMB_RADIUS_ACTIVE: f32 = 8.0;
 pub const END_GUARD_SECONDS: f64 = 0.05;
 /// Chapter ticks closer than this on screen are merged (spec §5).
 pub const CHAPTER_MERGE_PX: f32 = 4.0;
-/// Time constant (seconds) of the thumb's visual follow. Short enough to feel
-/// instant, long enough to turn sparse pointer samples into smooth motion.
-pub const THUMB_SMOOTHING_TAU: f32 = 0.03;
+/// Time constant (seconds) of the thumb's spring follow. The spring starts
+/// from rest (ease-in), glides and settles without overshoot, so a fast cursor
+/// jump is seen sliding instead of teleporting.
+pub const THUMB_SPRING_TAU: f32 = 0.07;
 
 /// Configurable thresholds of the seek bar. The app fills them from settings;
 /// the defaults match the specification.
@@ -350,6 +351,8 @@ pub struct SeekBarState {
     cursor: SeekCursorTracker,
     /// Smoothed thumb fraction actually painted while dragging.
     shown_fraction: f32,
+    /// Spring velocity of the painted thumb (fraction per second).
+    shown_velocity: f32,
     last_frame: Option<Instant>,
 }
 
@@ -385,32 +388,40 @@ impl SeekBarState {
             preview: origin,
             last_emit: None,
         });
-        // Snap on the first frame, then smooth.
+        // Snap on the first frame, then glide.
         self.last_frame = None;
+        self.shown_velocity = 0.0;
     }
 
-    /// Exponential follow of the painted thumb towards the absolute cursor
-    /// fraction: no overshoot, exact once it is close enough.
+    /// Critically damped spring towards the absolute cursor fraction: it
+    /// starts from rest (ease-in), never overshoots and snaps once close.
     fn smooth(&mut self, target: f32, now: Instant) -> f32 {
-        let shown = match self.last_frame {
-            None => target,
-            Some(last) => {
-                let dt = now
-                    .saturating_duration_since(last)
-                    .as_secs_f32()
-                    .clamp(0.0, 0.1);
-                let alpha = 1.0 - (-dt / THUMB_SMOOTHING_TAU).exp();
-                let next = self.shown_fraction + (target - self.shown_fraction) * alpha;
-                if (target - next).abs() < 0.001 {
-                    target
-                } else {
-                    next
-                }
-            }
+        let Some(last) = self.last_frame else {
+            self.shown_fraction = target;
+            self.shown_velocity = 0.0;
+            self.last_frame = Some(now);
+            return target;
         };
-        self.shown_fraction = shown;
+        let dt = now
+            .saturating_duration_since(last)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
         self.last_frame = Some(now);
-        shown
+        if dt <= 0.0 {
+            return self.shown_fraction;
+        }
+        let omega = 1.0 / THUMB_SPRING_TAU;
+        let offset = self.shown_fraction - target;
+        let velocity = self.shown_velocity;
+        let decay = (-omega * dt).exp();
+        let next_offset = (offset + (velocity + omega * offset) * dt) * decay;
+        self.shown_velocity = (velocity - omega * (velocity + omega * offset) * dt) * decay;
+        self.shown_fraction = target + next_offset;
+        if next_offset.abs() < 0.0005 && self.shown_velocity.abs() < 0.05 {
+            self.shown_fraction = target;
+            self.shown_velocity = 0.0;
+        }
+        self.shown_fraction
     }
 
     /// Move the drag to the absolute cursor position. Returns a throttled
@@ -498,7 +509,7 @@ impl SeekQueue {
             // may land before the exact target), or on the short fallback.
             let settled = position != position_at_send
                 || (position - target).abs() <= 0.5
-                || now.duration_since(sent) >= Duration::from_millis(250);
+                || now.duration_since(sent) >= Duration::from_millis(50);
             if !settled {
                 return None;
             }
@@ -1222,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    fn thumb_smoothing_converges_to_the_cursor_without_overshoot() {
+    fn thumb_glides_to_the_cursor_without_teleporting() {
         let start = Instant::now();
         let mut state = SeekBarState::default();
         state.begin(0.0);
@@ -1235,9 +1246,11 @@ mod tests {
             Duration::ZERO,
         );
         assert!((state.shown().unwrap() - 0.5).abs() < 1e-6);
-        // A jump is followed smoothly, monotonically, and never overshoots.
+        // A jump to 900 px is seen sliding: a few frames later it is on its
+        // way, neither stuck nor teleported, and it never overshoots.
         let mut previous = state.shown().unwrap();
-        for i in 1..=30 {
+        let mut early = None;
+        for i in 1..=90 {
             let now = start + Duration::from_millis(16 * i);
             state.update(
                 Some(Pos2::new(900.0, 13.0)),
@@ -1249,9 +1262,14 @@ mod tests {
             let shown = state.shown().unwrap();
             assert!(shown >= previous, "the thumb must not jump back");
             assert!(shown <= 0.9 + f32::EPSILON, "no overshoot: {shown}");
+            if i == 5 {
+                early = Some(shown);
+            }
             previous = shown;
         }
-        // After ~0.5 s it sits exactly at the cursor x.
+        let early = early.unwrap();
+        assert!(early > 0.5 && early < 0.9, "the thumb glides: {early}");
+        // Once the cursor stops it settles exactly on the cursor x.
         assert!((state.shown().unwrap() - 0.9).abs() < 1e-6);
     }
 
