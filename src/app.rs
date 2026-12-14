@@ -104,7 +104,7 @@ pub struct VidCraftApp {
     /// Video surface rect of the last frame (tooltip miniature sizing).
     last_video_rect: Option<egui::Rect>,
     /// Play state before a cursor drag paused the file (`Some` while dragging).
-    seek_drag_resume: Option<bool>,
+    scrub_resume: Option<bool>,
     chapters: Vec<Chapter>,
     resume_offer: Option<f64>,
     resume_check_pending: bool,
@@ -112,6 +112,8 @@ pub struct VidCraftApp {
     thumbnails: thumbnail::ThumbnailService,
     /// Last decoded thumbnail (tooltip and full-video overlay share it).
     hover_thumbnail: Option<thumbnail::ThumbnailHit>,
+    /// Thumbnail painted over the whole video surface while scrubbing.
+    overlay_thumbnail: Option<thumbnail::ThumbnailHit>,
     /// A preload for the current file is waiting for its duration.
     preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
@@ -241,13 +243,14 @@ impl VidCraftApp {
             seek_bar: seek_bar::SeekBarState::default(),
             seek_queue: seek_bar::SeekQueue::default(),
             last_video_rect: None,
-            seek_drag_resume: None,
+            scrub_resume: None,
             chapters: Vec::new(),
             resume_offer: None,
             resume_check_pending: false,
             last_resume_save: Instant::now(),
             thumbnails: thumbnail::ThumbnailService::new(thumbnail_cache_bytes),
             hover_thumbnail: None,
+            overlay_thumbnail: None,
             preload_pending: false,
             seek_handoff: None,
             pending_seek_after_load: None,
@@ -1060,46 +1063,50 @@ impl VidCraftApp {
             self.ui_state
                 .set(ui_state::SHOW_REMAINING, UiValue::Bool(next));
         }
-        // A cursor drag freezes the picture: pause once, remember whether it
-        // was playing, and resume only on release (YouTube-style scrubbing).
-        if output.drag_started && self.seek_drag_resume.is_none() {
+        // A scrub (drag or wheel) freezes the picture: pause once, remember
+        // whether it was playing, and resume when the scrub commits.
+        if (output.drag_started || output.wheel_started) && self.scrub_resume.is_none() {
             // A previous release may still be waiting to hand the screen back:
             // keep its resume intent.
             let pending_resume = self.seek_handoff.take().map(|handoff| handoff.resume);
             let playing =
                 pending_resume.unwrap_or(self.player.state() == PlaybackState::Playing);
-            self.seek_drag_resume = Some(playing);
+            self.scrub_resume = Some(playing);
             let _ = self.player.pause();
         }
         if let Some(origin) = output.cancel_restore {
             self.seek_queue.cancel();
             self.seek_handoff = None;
+            self.overlay_thumbnail = None;
             let _ = self.player.seek_absolute(origin, false);
-            if self.seek_drag_resume.take().unwrap_or(false) {
+            if self.scrub_resume.take().unwrap_or(false) {
                 let _ = self.player.play();
             }
         }
+        // One preview value per source: the overlay follows the painted thumb,
+        // the tooltip follows the pointer (they are the same while dragging).
         if let Some(preview) = output.preview {
-            // One preview value drives the thumbnail shown by the tooltip and
-            // by the full-video overlay. No player seek happens while dragging:
-            // the overlay hides the video, so the only seek is the exact one
-            // on release.
-            if let Some(path) = self.current_media_path() {
-                if let Some(texture) = self.thumbnails.texture_for(
-                    ui.ctx(),
-                    Path::new(&path),
-                    preview.time,
-                    duration,
-                ) {
-                    self.hover_thumbnail = Some(texture);
-                }
+            if let Some(hit) = self.thumbnail_for(ui.ctx(), preview.time, duration) {
+                self.overlay_thumbnail = Some(hit);
             }
+        }
+        if let Some(time) = output.cursor_time {
+            if let Some(hit) = self.thumbnail_for(ui.ctx(), time, duration) {
+                self.hover_thumbnail = Some(hit);
+            }
+        }
+        if self.seek_bar.is_dragging() {
+            // Contract: dragging shows the SAME image in tooltip and overlay.
+            self.overlay_thumbnail = self.hover_thumbnail.clone();
+        }
+        if !self.seek_bar.is_scrubbing() && self.seek_handoff.is_none() {
+            self.overlay_thumbnail = None;
         }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             self.seek_to_exact(target);
-            if output.drag_released {
-                let resume = self.seek_drag_resume.take().unwrap_or(false);
+            if output.drag_released || output.wheel_released {
+                let resume = self.scrub_resume.take().unwrap_or(false);
                 // Keep the thumbnail overlay until the exact frame is on screen.
                 self.seek_handoff = Some(SeekHandoff::new(target, now, resume));
             }
@@ -1156,6 +1163,19 @@ impl VidCraftApp {
         };
         self.thumbnails.preload(ctx, Path::new(&path), duration);
         self.preload_pending = false;
+    }
+
+    /// Thumbnail for a time, requesting it when missing. Returns None while
+    /// nothing is available yet (callers keep the previous image).
+    fn thumbnail_for(
+        &mut self,
+        ctx: &egui::Context,
+        time: f64,
+        duration: f64,
+    ) -> Option<thumbnail::ThumbnailHit> {
+        let path = self.current_media_path()?;
+        self.thumbnails
+            .texture_for(ctx, Path::new(&path), time, duration)
     }
 
     /// Seek bar thresholds: wheel step and drag throttle from settings, the
@@ -1412,8 +1432,9 @@ impl VidCraftApp {
         self.resume_offer = None;
         self.resume_check_pending = true;
         self.last_resume_save = Instant::now();
-        self.seek_drag_resume = None;
+        self.scrub_resume = None;
         self.hover_thumbnail = None;
+        self.overlay_thumbnail = None;
         self.seek_handoff = None;
         // Thumbnails of the previous file are useless now: stop its preload
         // and start the new one once the duration is known.
@@ -1722,6 +1743,7 @@ impl eframe::App for VidCraftApp {
         let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
         let panel_rect = self.control_panel_state.last_panel_rect();
         let interaction_blocked = facts.pointer_down
+            || self.seek_bar.is_scrubbing()
             || input_flow::panel_has_focus(ui.ctx(), panel_rect)
             || self.context_menu.is_some()
             || self.dialog_purpose.is_some()
@@ -1805,8 +1827,11 @@ impl eframe::App for VidCraftApp {
         let mut video_input = None;
         // While scrubbing (and until the exact frame is ready) the thumbnail
         // takes the video's place, covering exactly the same rect.
-        let overlay_texture = if self.seek_bar.is_dragging() || self.seek_handoff.is_some() {
-            self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone())
+        let overlay_texture = if self.seek_bar.is_scrubbing() || self.seek_handoff.is_some() {
+            self.overlay_thumbnail
+                .as_ref()
+                .map(|hit| hit.texture.clone())
+                .or_else(|| self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone()))
         } else {
             None
         };
@@ -2022,6 +2047,7 @@ impl eframe::App for VidCraftApp {
             if handoff.ready(now, self.player.position()) {
                 self.seek_handoff = None;
                 self.hover_thumbnail = None;
+                self.overlay_thumbnail = None;
                 if handoff.resume {
                     let _ = self.player.play();
                 }

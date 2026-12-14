@@ -341,44 +341,80 @@ pub fn ab_cycle_step(ab: Option<AbLoop>) -> AbCycleStep {
 /// it left the window. The painted thumb eases toward that target for a few
 /// frames (smooth motion from sparse pointer samples); seek commands are
 /// throttled separately.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Drag {
-    origin: f64,
-    /// Absolute cursor target (what a release commits).
-    target: f64,
-    /// Last position painted/sent as a preview.
-    preview: f64,
+/// How a scrub started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrubSource {
+    Drag,
+    Wheel,
 }
+
+/// One scrub session (pointer drag or wheel). `target` is the commit value;
+/// `preview` is the painted thumb time that both preview features consume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Scrub {
+    source: ScrubSource,
+    origin: f64,
+    /// Absolute target (what a release/settle commits).
+    target: f64,
+    /// Last painted preview time.
+    preview: f64,
+    /// Wheel only: arrival of the last notch (the session ends on idle).
+    last_notch: Option<Instant>,
+}
+
+/// One frame of a scrub.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrubUpdate {
+    /// Time under the painted thumb.
+    pub time: f64,
+    /// A wheel session went idle and must commit now.
+    pub released: bool,
+}
+
+/// A wheel scrub ends after this idle time (like releasing a drag).
+pub const WHEEL_SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Default)]
 pub struct SeekBarState {
-    drag: Option<Drag>,
+    scrub: Option<Scrub>,
     cursor: SeekCursorTracker,
-    /// Smoothed thumb fraction actually painted while dragging.
+    /// Smoothed thumb fraction actually painted while scrubbing.
     shown_fraction: f32,
     /// Spring velocity of the painted thumb (fraction per second).
     shown_velocity: f32,
     last_frame: Option<Instant>,
-    /// Cursor fraction of the last update and when it last moved, to know when
-    /// the hand has settled (then the thumb snaps exactly to the cursor).
+    /// Target fraction of the last update and when it last moved, to know when
+    /// the hand has settled (then the thumb snaps exactly).
     last_fraction: Option<f32>,
     last_move: Option<Instant>,
 }
 
 impl SeekBarState {
+    /// A scrub of any source is active.
+    pub fn is_scrubbing(&self) -> bool {
+        self.scrub.is_some()
+    }
+
+    /// A pointer drag (not a wheel scrub) is active.
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        matches!(
+            self.scrub,
+            Some(Scrub {
+                source: ScrubSource::Drag,
+                ..
+            })
+        )
     }
 
-    /// Thumb position while dragging (overrides engine updates, spec C2).
+    /// Thumb position while scrubbing (overrides engine updates, spec C2).
     pub fn preview(&self) -> Option<f64> {
-        self.drag.map(|drag| drag.preview)
+        self.scrub.map(|scrub| scrub.preview)
     }
 
-    /// Smoothed thumb fraction painted this frame (converges to the cursor).
+    /// Smoothed thumb fraction painted this frame.
     pub fn shown(&self) -> Option<f32> {
         self.last_frame?;
-        self.drag.map(|_| self.shown_fraction)
+        self.scrub.map(|_| self.shown_fraction)
     }
 
     /// Last known cursor x, kept even when the pointer leaves the window.
@@ -386,16 +422,19 @@ impl SeekBarState {
         self.cursor.last().map(|cursor| cursor.x)
     }
 
-    /// Position before the drag, for Esc cancellation.
+    /// Position before the scrub, for Esc cancellation.
     pub fn origin(&self) -> Option<f64> {
-        self.drag.map(|drag| drag.origin)
+        self.scrub.map(|scrub| scrub.origin)
     }
 
+    /// Start a pointer drag at `origin` (the current playback position).
     pub fn begin(&mut self, origin: f64) {
-        self.drag = Some(Drag {
+        self.scrub = Some(Scrub {
+            source: ScrubSource::Drag,
             origin,
             target: origin,
             preview: origin,
+            last_notch: None,
         });
         // Snap on the first frame, then glide.
         self.last_frame = None;
@@ -404,8 +443,44 @@ impl SeekBarState {
         self.last_move = None;
     }
 
-    /// Critically damped spring towards the absolute cursor fraction: it
-    /// starts from rest (ease-in), never overshoots and snaps once close.
+    /// Feed a wheel notch. The first one starts a wheel scrub at `position`;
+    /// later ones accumulate from the session target. Returns false when a
+    /// pointer drag owns the bar.
+    pub fn wheel_notch(
+        &mut self,
+        position: f64,
+        duration: f64,
+        delta: f64,
+        now: Instant,
+    ) -> bool {
+        match self.scrub.as_mut() {
+            Some(scrub) if scrub.source == ScrubSource::Wheel => {
+                scrub.target = step_target(scrub.target, delta, duration);
+                scrub.last_notch = Some(now);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.scrub = Some(Scrub {
+                    source: ScrubSource::Wheel,
+                    origin: position,
+                    target: step_target(position, delta, duration),
+                    preview: position,
+                    last_notch: Some(now),
+                });
+                // Glide from the current position instead of snapping.
+                self.shown_fraction = fraction(position, duration);
+                self.shown_velocity = 0.0;
+                self.last_frame = Some(now);
+                self.last_fraction = None;
+                self.last_move = Some(now);
+                true
+            }
+        }
+    }
+
+    /// Critically damped spring towards the target fraction: it starts from
+    /// rest (ease-in), never overshoots and snaps once close.
     fn smooth(&mut self, target: f32, now: Instant) -> f32 {
         let Some(last) = self.last_frame else {
             self.shown_fraction = target;
@@ -435,60 +510,80 @@ impl SeekBarState {
         self.shown_fraction
     }
 
-    /// Move the drag to the absolute cursor position. Returns the preview
-    /// time shared by the tooltip, the thumbnail and the seek overlay.
+    /// Tick the active scrub. A drag follows the absolute cursor; a wheel
+    /// scrub follows its accumulated target and ends after [`WHEEL_SETTLE`].
     pub fn update(
         &mut self,
         pointer: Option<Pos2>,
         geometry: TrackGeometry,
         duration: f64,
         now: Instant,
-        throttle: Duration,
-    ) -> Option<SeekPreview> {
-        self.drag?;
-        let cursor = self.cursor.update(pointer)?;
-        let location = seek_pointer::locate(geometry, cursor.x, duration);
-        let shown = self.smooth(location.fraction, now);
+    ) -> Option<ScrubUpdate> {
+        let source = self.scrub?.source;
+        let target_fraction = match source {
+            ScrubSource::Drag => {
+                let cursor = self.cursor.update(pointer)?;
+                let location = seek_pointer::locate(geometry, cursor.x, duration);
+                self.scrub.as_mut()?.target = location.target;
+                location.fraction
+            }
+            ScrubSource::Wheel => {
+                self.cursor.update(pointer);
+                fraction(self.scrub?.target, duration)
+            }
+        };
 
         let moved = match self.last_fraction {
-            Some(last) => (last - location.fraction).abs() > 1e-4,
+            Some(last) => (last - target_fraction).abs() > 1e-4,
             None => true,
         };
         if moved {
-            self.last_fraction = Some(location.fraction);
+            self.last_fraction = Some(target_fraction);
             self.last_move = Some(now);
         }
-        let settled = self
-            .last_move
-            .is_some_and(|last| now.saturating_duration_since(last) >= PREVIEW_SETTLE);
-        if settled {
-            // The cursor stopped: snap the painted thumb too.
-            self.shown_fraction = location.fraction;
+        let shown = self.smooth(target_fraction, now);
+
+        let released = source == ScrubSource::Wheel
+            && self
+                .scrub
+                .and_then(|scrub| scrub.last_notch)
+                .is_some_and(|last| now.saturating_duration_since(last) >= WHEEL_SETTLE);
+        let mut snapped = false;
+        if released {
+            // Hand the exact target over; the app commits it now.
+            self.shown_fraction = target_fraction;
             self.shown_velocity = 0.0;
+            snapped = true;
+        } else if source == ScrubSource::Drag
+            && self
+                .last_move
+                .is_some_and(|last| now.saturating_duration_since(last) >= PREVIEW_SETTLE)
+        {
+            // The cursor stopped: snap the painted thumb too.
+            self.shown_fraction = target_fraction;
+            self.shown_velocity = 0.0;
+            snapped = true;
         }
-        let drag = self.drag.as_mut()?;
-        drag.target = location.target;
-        let time = if settled {
-            location.target
-        } else {
-            position_from_fraction(shown, duration)
-        };
-        drag.preview = time;
-        // The throttle only limits engine work queued through the queue.
-        let _ = throttle;
-        Some(SeekPreview { time })
+
+        let time = position_from_fraction(
+            if snapped { target_fraction } else { shown },
+            duration,
+        );
+        let scrub = self.scrub.as_mut()?;
+        scrub.preview = time;
+        Some(ScrubUpdate { time, released })
     }
 
-    /// Release: the exact target of a finished drag.
+    /// Release: the exact target of a finished scrub.
     pub fn finish(&mut self) -> Option<f64> {
         self.last_frame = None;
-        self.drag.take().map(|drag| drag.target)
+        self.scrub.take().map(|scrub| scrub.target)
     }
 
-    /// Esc: drop the drag and return the position to restore.
+    /// Esc: drop the scrub and return the position to restore.
     pub fn cancel(&mut self) -> Option<f64> {
         self.last_frame = None;
-        self.drag.take().map(|drag| drag.origin)
+        self.scrub.take().map(|scrub| scrub.origin)
     }
 }
 
@@ -606,19 +701,25 @@ pub struct SeekBarInput<'a> {
 /// What the user did on the bar this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SeekBarOutput {
-    /// The one preview value of this frame, shared by the video seek and the
-    /// tooltip/thumbnail (hover: `seek` false; drag: keyframe or exact).
+    /// Time under the painted thumb (the overlay/commit preview).
     pub preview: Option<SeekPreview>,
-    /// Exact seek (click, release, wheel).
+    /// Time under the pointer (the tooltip thumbnail). Equal to `preview`
+    /// while dragging; different while wheeling (tooltip = cursor).
+    pub cursor_time: Option<f64>,
+    /// Exact seek (click, release, wheel settle).
     pub commit: Option<f64>,
-    /// Drag cancelled with Esc: seek back to this position.
+    /// Scrub cancelled with Esc: seek back to this position.
     pub cancel_restore: Option<f64>,
     /// The time label was clicked.
     pub toggle_remaining: bool,
-    /// A drag just began: the app pauses and remembers the play state.
+    /// A pointer drag just began: the app pauses and remembers the play state.
     pub drag_started: bool,
-    /// The exact seek comes from releasing a drag: the app restores playback.
+    /// A wheel scrub just began: same pause bookkeeping as a drag.
+    pub wheel_started: bool,
+    /// The exact seek comes from releasing a drag.
     pub drag_released: bool,
+    /// The exact seek comes from a wheel scrub going idle.
+    pub wheel_released: bool,
     /// Id of the track widget (the control panel's focus target).
     pub track_id: Option<egui::Id>,
 }
@@ -946,19 +1047,32 @@ pub fn seek_bar_ui_ex(
                 // A press that became a drag without a start frame.
                 state.begin(input.position);
             }
-            if response.dragged() {
-                let geometry = TrackGeometry::from_rect(rect);
-                if let Some(preview) = state.update(
-                    pointer,
-                    geometry,
-                    duration,
-                    input.now,
-                    input.config.drag_throttle,
-                ) {
-                    output.preview = Some(preview);
+            if response.hovered() {
+                let notches = crate::ui::wheel::notches(ui, response.id);
+                if notches != 0 {
+                    let delta = f64::from(notches) * input.config.wheel_step;
+                    let started = !state.is_scrubbing();
+                    if state.wheel_notch(input.position, duration, delta, input.now) && started {
+                        output.wheel_started = true;
+                    }
                 }
             }
-            if state.is_dragging()
+            if state.is_scrubbing() {
+                // Keep frames coming so the spring glides even without events.
+                ui.ctx().request_repaint();
+                let geometry = TrackGeometry::from_rect(rect);
+                if let Some(update) = state.update(pointer, geometry, duration, input.now) {
+                    output.preview = Some(SeekPreview { time: update.time });
+                    if update.released {
+                        output.wheel_released = true;
+                        output.commit = Some(clamp_seek_target(
+                            state.finish().unwrap_or(update.time),
+                            duration,
+                        ));
+                    }
+                }
+            }
+            if state.is_scrubbing()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 output.cancel_restore = state.cancel();
@@ -967,16 +1081,6 @@ pub fn seek_bar_ui_ex(
                 if let Some(target) = state.finish() {
                     output.commit = Some(clamp_seek_target(target, duration));
                     output.drag_released = true;
-                }
-            }
-            if !state.is_dragging() && response.hovered() {
-                let notches = crate::ui::wheel::notches(ui, response.id);
-                if notches != 0 {
-                    output.commit = Some(step_target(
-                        input.position,
-                        f64::from(notches) * input.config.wheel_step,
-                        duration,
-                    ));
                 }
             }
             if response.has_focus() && !state.is_dragging() {
@@ -1013,19 +1117,14 @@ pub fn seek_bar_ui_ex(
             }
         }
 
-        let hovered_or_dragging = response.hovered() || state.is_dragging();
-        if state.is_dragging() {
-            // Keep frames coming so the smoothed thumb converges even when the
-            // cursor events stop (the mapping itself is absolute).
-            ui.ctx().request_repaint();
-        }
-        let track_height = if hovered_or_dragging {
+        let hovered_or_scrubbing = response.hovered() || state.is_scrubbing();
+        let track_height = if hovered_or_scrubbing {
             input.config.track_hover_height
         } else {
             input.config.track_height
         };
         let geometry = TrackGeometry::from_rect(rect);
-        let value = if state.is_dragging() {
+        let value = if state.is_scrubbing() {
             state
                 .shown()
                 .unwrap_or_else(|| fraction(input.position, duration))
@@ -1048,7 +1147,7 @@ pub fn seek_bar_ui_ex(
             &input,
         );
         if enabled {
-            let radius = if hovered_or_dragging {
+            let radius = if hovered_or_scrubbing {
                 THUMB_RADIUS_ACTIVE
             } else {
                 THUMB_RADIUS
@@ -1088,8 +1187,8 @@ pub fn seek_bar_ui_ex(
                 if let Some((x, time)) = tooltip {
                     // Hover previews only inform the tooltip/thumbnail; the
                     // video is never seeked just because the pointer is over
-                    // the bar. Dragging publishes its preview in `update`.
-                    if !state.is_dragging() {
+                    // the bar. While a scrub runs, its update owns `preview`.
+                    if !state.is_scrubbing() {
                         output.preview = Some(SeekPreview { time });
                     }
                     // Only a current image is shown, and its time is what the
@@ -1098,6 +1197,7 @@ pub fn seek_bar_ui_ex(
                         .preview_image
                         .filter(|image| (image.time - time).abs() <= image.tolerance);
                     let label_time = image.map(|image| image.time).unwrap_or(time);
+                    output.cursor_time = Some(label_time);
                     show_seek_tooltip(
                         ui.ctx(),
                         SeekTooltip {
@@ -1289,7 +1389,6 @@ mod tests {
             geometry(),
             100.0,
             start,
-            Duration::ZERO,
         );
         // A jump is glided, not teleported.
         let jumped = state
@@ -1298,7 +1397,6 @@ mod tests {
                 geometry(),
                 100.0,
                 start + Duration::from_millis(16),
-                Duration::ZERO,
             )
             .unwrap();
         assert!(jumped.time > 40.0 && jumped.time < 80.0, "gliding: {}", jumped.time);
@@ -1309,11 +1407,47 @@ mod tests {
                 geometry(),
                 100.0,
                 start + Duration::from_millis(16) + PREVIEW_SETTLE + Duration::from_millis(1),
-                Duration::ZERO,
             )
             .unwrap();
         assert!((settled.time - 80.0).abs() < 1e-3);
         assert_eq!(state.shown(), Some(0.8));
+    }
+
+    #[test]
+    fn wheel_scrub_accumulates_and_releases_after_idle() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        // First notch starts the session from the current position.
+        assert!(state.wheel_notch(10.0, 100.0, 5.0, start));
+        assert!(state.is_scrubbing());
+        assert!(!state.is_dragging());
+        // Later notches accumulate from the session target, not the display.
+        assert!(state.wheel_notch(10.0, 100.0, 5.0, start + Duration::from_millis(50)));
+        let update = state
+            .update(None, geometry(), 100.0, start + Duration::from_millis(100))
+            .unwrap();
+        assert!(!update.released);
+        // Idle for WHEEL_SETTLE: the session is released for an exact commit.
+        let update = state
+            .update(
+                None,
+                geometry(),
+                100.0,
+                start + Duration::from_millis(50) + WHEEL_SETTLE + Duration::from_millis(1),
+            )
+            .unwrap();
+        assert!(update.released);
+        assert_eq!(state.finish(), Some(20.0));
+        assert!(!state.is_scrubbing());
+    }
+
+    #[test]
+    fn wheel_is_ignored_while_a_pointer_drag_owns_the_bar() {
+        let start = Instant::now();
+        let mut state = SeekBarState::default();
+        state.begin(10.0);
+        assert!(!state.wheel_notch(10.0, 100.0, 5.0, start));
+        assert!(state.is_dragging());
     }
 
     fn geometry() -> TrackGeometry {
@@ -1334,7 +1468,7 @@ mod tests {
         for i in 1..=100 {
             let now = start + Duration::from_millis(100 * i);
             let pointer = Some(Pos2::new(500.0 + i as f32, 13.0));
-            last = state.update(pointer, geometry(), 100.0, now, Duration::ZERO);
+            last = state.update(pointer, geometry(), 100.0, now);
         }
         assert!(last.is_some(), "every drag frame publishes a preview");
         let target = state.finish().unwrap();
@@ -1343,13 +1477,7 @@ mod tests {
         assert!(!state.is_dragging());
         // After release nothing is previewed anymore.
         assert_eq!(
-            state.update(
-                Some(Pos2::new(900.0, 13.0)),
-                geometry(),
-                100.0,
-                start,
-                Duration::ZERO
-            ),
+            state.update(Some(Pos2::new(900.0, 13.0)), geometry(), 100.0, start),
             None
         );
     }
@@ -1367,7 +1495,6 @@ mod tests {
                 geometry(),
                 100.0,
                 start + Duration::from_millis(16 * i as u64),
-                Duration::ZERO,
             );
         }
         fast.update(
@@ -1375,13 +1502,12 @@ mod tests {
             geometry(),
             100.0,
             start,
-            Duration::ZERO,
         );
         // Hold the cursor still: both converge to the same absolute x.
         for i in 0..10 {
             let now = start + Duration::from_millis(2000 + 16 * i);
-            slow.update(Some(Pos2::new(700.0, 13.0)), geometry(), 100.0, now, Duration::ZERO);
-            fast.update(Some(Pos2::new(700.0, 13.0)), geometry(), 100.0, now, Duration::ZERO);
+            slow.update(Some(Pos2::new(700.0, 13.0)), geometry(), 100.0, now);
+            fast.update(Some(Pos2::new(700.0, 13.0)), geometry(), 100.0, now);
         }
         assert_eq!(slow.shown(), fast.shown());
         assert!((slow.shown().unwrap() - 0.7).abs() < 1e-6);
@@ -1399,7 +1525,6 @@ mod tests {
                 geometry(),
                 100.0,
                 start,
-                Duration::ZERO,
             )
             .unwrap();
         let painted = position_from_fraction(state.shown().unwrap(), 100.0);
@@ -1411,7 +1536,6 @@ mod tests {
                 geometry(),
                 100.0,
                 start + PREVIEW_SETTLE + Duration::from_millis(1),
-                Duration::ZERO,
             )
             .unwrap();
         assert_eq!(settled.time, 50.0);
@@ -1428,10 +1552,9 @@ mod tests {
             geometry(),
             100.0,
             now,
-            Duration::ZERO,
         );
         // Pointer disappears (outside the window): the thumb stays put.
-        state.update(None, geometry(), 100.0, now, Duration::ZERO);
+        state.update(None, geometry(), 100.0, now);
         assert!((state.preview().unwrap() - 70.0).abs() < 1e-3);
         assert_eq!(state.cursor_x(), Some(700.0));
     }
@@ -1445,7 +1568,6 @@ mod tests {
             geometry(),
             100.0,
             Instant::now(),
-            Duration::ZERO,
         );
         assert_ne!(state.preview(), Some(42.0));
         assert_eq!(state.cancel(), Some(42.0));
@@ -1464,7 +1586,6 @@ mod tests {
             geometry(),
             100.0,
             start,
-            Duration::ZERO,
         );
         assert!((state.shown().unwrap() - 0.5).abs() < 1e-6);
         // A jump to 900 px is seen sliding: a few frames later it is on its
@@ -1478,7 +1599,6 @@ mod tests {
                 geometry(),
                 100.0,
                 now,
-                Duration::ZERO,
             );
             let shown = state.shown().unwrap();
             assert!(shown >= previous, "the thumb must not jump back");
@@ -1600,6 +1720,12 @@ mod tests {
         assert!(state.is_dragging(), "moving with the button down drags");
         assert!(output.drag_started, "the drag start is reported so the app can pause");
         assert!(output.preview.is_some(), "dragging previews a keyframe seek");
+        // Contract: while dragging the tooltip and the overlay show the same
+        // time (hence the same thumbnail).
+        assert_eq!(
+            output.preview.map(|preview| preview.time),
+            output.cursor_time
+        );
         let output = drive(&ctx, &mut state, vec![button(at(500.0), false)], 100.0);
         assert!(output.commit.is_some(), "release commits the exact seek");
         assert!(output.drag_released, "the release is reported so playback can resume");
@@ -1673,6 +1799,31 @@ mod tests {
         );
         let target = output.commit.unwrap();
         assert!(target > 50.0, "target = {target}");
+    }
+
+    #[test]
+    fn widget_wheel_moves_the_overlay_away_from_the_tooltip() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 100.0);
+        drive(&ctx, &mut state, vec![egui::Event::PointerMoved(at(600.0))], 100.0);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let output = drive(&ctx, &mut state, vec![wheel], 100.0);
+        assert!(output.wheel_started, "the first notch starts a scrub");
+        let preview = output.preview.expect("the overlay gets a preview").time;
+        let cursor = output.cursor_time.expect("the tooltip follows the cursor");
+        // Contract: wheeling keeps the tooltip on the pointer while the
+        // overlay follows the wheel target (~76 s pointer vs 0-5 s target).
+        assert!(
+            (preview - cursor).abs() > 1.0,
+            "preview {preview} vs cursor {cursor}"
+        );
     }
 
     #[test]
