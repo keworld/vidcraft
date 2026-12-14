@@ -764,6 +764,12 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
         None => time_text,
     };
     let screen = ctx.content_rect();
+    // A layer painter draws immediately in the tooltip layer: no widget, no
+    // default tooltip delay.
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("seek-bar-tooltip"),
+    ));
     let Some(texture) = thumbnail else {
         // No image yet: only the time, never an empty frame (spec 4.4).
         let font = egui::FontId::monospace(12.0);
@@ -774,59 +780,40 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
         let min_x = screen.left() + 4.0;
         let max_x = (screen.right() - size.x - 4.0).max(min_x);
         let x = (anchor.x - size.x / 2.0).clamp(min_x, max_x);
-        egui::Area::new(egui::Id::new("seek-bar-tooltip"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(Pos2::new(x, bottom - size.y))
-            .interactable(false)
-            .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(rect, 4.0, Color32::from_black_alpha(210));
-                painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, Color32::WHITE);
-            });
+        let rect = Rect::from_min_size(Pos2::new(x, bottom - size.y), size);
+        painter.rect_filled(rect, 4.0, Color32::from_black_alpha(210));
+        painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, Color32::WHITE);
         return;
     };
     // 1:5 miniature of the video display surface: same aspect, same black
     // side bars for portrait video.
     let surface = video_rect.unwrap_or(screen);
     let rect = tooltip_rect(surface, anchor.x, bottom, screen);
-    let size = rect.size();
-    egui::Area::new(egui::Id::new("seek-bar-tooltip"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(rect.min)
-        .interactable(false)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(rect, 0.0, Color32::BLACK);
-            let fitted = crate::ui::video_surface::fit_contain(rect, texture.size_vec2());
-            painter.image(
-                texture.id(),
-                fitted,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            // 2 px border in the active theme accent (same as the seek fill).
-            painter.rect_stroke(
-                rect,
-                0.0,
-                Stroke::new(2.0, accent),
-                egui::StrokeKind::Inside,
-            );
-            // Time (and chapter) over the image, bottom-left.
-            let font = egui::FontId::monospace(12.0);
-            let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
-            let text_pos = Pos2::new(
-                rect.left() + 6.0,
-                rect.bottom() - galley.size().y - 6.0,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(text_pos, galley.size()).expand2(egui::vec2(4.0, 2.0)),
-                3.0,
-                Color32::from_black_alpha(180),
-            );
-            painter.galley(text_pos, galley, Color32::WHITE);
-        });
+    painter.rect_filled(rect, 0.0, Color32::BLACK);
+    let fitted = crate::ui::video_surface::fit_contain(rect, texture.size_vec2());
+    painter.image(
+        texture.id(),
+        fitted,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    // 2 px border in the active theme accent (same as the seek fill).
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(2.0, accent),
+        egui::StrokeKind::Inside,
+    );
+    // Time (and chapter) over the image, bottom-left.
+    let font = egui::FontId::monospace(12.0);
+    let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
+    let text_pos = Pos2::new(rect.left() + 6.0, rect.bottom() - galley.size().y - 6.0);
+    painter.rect_filled(
+        Rect::from_min_size(text_pos, galley.size()).expand2(egui::vec2(4.0, 2.0)),
+        3.0,
+        Color32::from_black_alpha(180),
+    );
+    painter.galley(text_pos, galley, Color32::WHITE);
 }
 
 /// Draw the spec-compliant seek bar plus its time labels. Returns what the

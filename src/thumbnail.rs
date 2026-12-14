@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -17,16 +17,15 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::file_id;
 use crate::player::mpv;
 
-/// Approximate number of thumbnails per video (spec: 100-200).
-pub const BUCKETS_PER_VIDEO: u64 = 150;
-/// Thumbnail width in pixels; the height keeps the aspect ratio. Wider than
-/// the 240 px tooltip display because the same image is upscaled over the
-/// whole video surface while scrubbing.
-pub const THUMB_WIDTH: u32 = 480;
+/// Approximate number of thumbnails per video (spec: 100-200), preloaded.
+pub const BUCKETS_PER_VIDEO: u64 = 200;
+/// Thumbnail width in pixels; the height keeps the aspect ratio. Small on
+/// purpose: 200 preloaded textures stay cheap to upload to the GPU.
+pub const THUMB_WIDTH: u32 = 240;
 /// Default disk cache size in megabytes (spec 4.4).
 pub const DEFAULT_CACHE_MB: u64 = 500;
-/// egui textures kept in memory.
-const TEXTURE_CACHE_LIMIT: usize = 48;
+/// egui textures kept in memory: enough for a whole preloaded video.
+const TEXTURE_CACHE_LIMIT: usize = 256;
 
 /// Time bucket of a position: one thumbnail per bucket, ~150 per video.
 pub fn bucket_for(time: f64, duration: f64) -> u64 {
@@ -45,9 +44,37 @@ pub fn bucket_time(bucket: u64, duration: f64) -> f64 {
     (bucket as f64 + 0.5) / BUCKETS_PER_VIDEO as f64 * duration
 }
 
-/// Cache key of one thumbnail: file identity + bucket.
+/// Cache key of one thumbnail: file identity + bucket layout + bucket.
 pub fn cache_key(path: &Path, bucket: u64) -> String {
-    format!("{}-{bucket:03}", file_id::key_for(path))
+    format!(
+        "{}-{BUCKETS_PER_VIDEO}-{bucket:03}",
+        file_id::key_for(path)
+    )
+}
+
+/// Sparse-to-dense bucket order for preloading: 0, N-1, N/2, N/4, 3N/4, ...
+/// so a rough image of the whole video is available early and it gets denser
+/// as the preload continues.
+pub fn sparse_order(count: usize) -> Vec<usize> {
+    let mut order = Vec::with_capacity(count);
+    if count == 0 {
+        return order;
+    }
+    let mut seen = vec![false; count];
+    let mut stride = count;
+    loop {
+        for index in (0..count).step_by(stride) {
+            if !seen[index] {
+                seen[index] = true;
+                order.push(index);
+            }
+        }
+        if stride == 1 {
+            break;
+        }
+        stride = (stride / 2).max(1);
+    }
+    order
 }
 
 /// Cache root: `$XDG_CACHE_HOME/VidCraft/thumbnails` or `~/.cache/...`.
@@ -226,6 +253,8 @@ struct Request {
 
 enum Command {
     Request(Request),
+    /// Replace the background preload backlog (sparse-to-dense order).
+    Preload(Vec<Request>),
     Shutdown,
 }
 
@@ -285,6 +314,36 @@ impl ThumbnailService {
         self.worker = Some(thread::spawn(move || {
             worker(ctx, root, bytes, command_rx, result_tx, stop)
         }));
+    }
+
+    /// Queue the whole video for preloading in sparse-to-dense order, so a
+    /// rough image of any position exists early. Replaces any previous
+    /// backlog (a new file cancels the old one).
+    pub fn preload(&mut self, ctx: &egui::Context, path: &Path, duration: f64) {
+        if !duration.is_finite() || duration <= 0.0 {
+            return;
+        }
+        self.ensure_worker(ctx);
+        let path_text = path.to_string_lossy().into_owned();
+        let requests: Vec<Request> = sparse_order(BUCKETS_PER_VIDEO as usize)
+            .into_iter()
+            .map(|index| {
+                let bucket = index as u64;
+                Request {
+                    key: cache_key(path, bucket),
+                    path: path_text.clone(),
+                    time: bucket_time(bucket, duration),
+                }
+            })
+            .collect();
+        let _ = self.commands.send(Command::Preload(requests));
+    }
+
+    /// Drop the background backlog (file changed or closed).
+    pub fn clear_preload(&mut self) {
+        if self.worker.is_some() {
+            let _ = self.commands.send(Command::Preload(Vec::new()));
+        }
     }
 
     /// Texture for the thumbnail covering `time`, requesting it if needed.
@@ -439,31 +498,49 @@ fn worker(
     let mut cache = DiskCache::new(cache_root, cache_bytes);
     let mut loaded: Option<String> = None;
     let mut last_image = 0u64;
+    let mut preload: VecDeque<Request> = VecDeque::new();
 
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(command) = commands.recv() else {
-            break;
-        };
-        let mut request = match command {
-            Command::Shutdown => break,
-            Command::Request(request) => request,
-        };
-        // Latest wins: stale requests queued behind this one are dropped.
-        loop {
-            match commands.try_recv() {
-                Ok(Command::Request(newer)) => request = newer,
-                Ok(Command::Shutdown) => {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                Err(_) => break,
+        // Interactive requests preempt; otherwise keep filling the preload
+        // backlog; otherwise block for the next command.
+        let request = match commands.try_recv() {
+            Ok(Command::Shutdown) => break,
+            Ok(Command::Preload(list)) => {
+                preload = list.into();
+                continue;
             }
-        }
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
+            Ok(Command::Request(request)) => {
+                // Latest wins: stale interactive requests behind this one go.
+                let mut request = request;
+                loop {
+                    match commands.try_recv() {
+                        Ok(Command::Request(newer)) => request = newer,
+                        Ok(Command::Preload(list)) => preload = list.into(),
+                        Ok(Command::Shutdown) => stop.store(true, Ordering::Relaxed),
+                        Err(_) => break,
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                request
+            }
+            Err(TryRecvError::Empty) => match preload.pop_front() {
+                Some(request) => request,
+                None => match commands.recv() {
+                    Ok(Command::Shutdown) | Err(_) => break,
+                    Ok(Command::Preload(list)) => {
+                        preload = list.into();
+                        continue;
+                    }
+                    Ok(Command::Request(request)) => request,
+                },
+            },
+            Err(TryRecvError::Disconnected) => break,
+        };
         if let Some(thumbnail) = cache.load(&request.key) {
             let _ = results.send(Generated {
                 key: request.key,
@@ -575,13 +652,14 @@ mod tests {
     #[test]
     fn bucket_mapping_spreads_over_the_video() {
         assert_eq!(bucket_for(0.0, 100.0), 0);
-        assert_eq!(bucket_for(50.0, 100.0), 75);
+        assert_eq!(bucket_for(50.0, 100.0), BUCKETS_PER_VIDEO / 2);
         assert_eq!(bucket_for(100.0, 100.0), BUCKETS_PER_VIDEO - 1);
         assert_eq!(bucket_for(-5.0, 100.0), 0);
         assert_eq!(bucket_for(10.0, 0.0), 0);
         assert_eq!(bucket_for(f64::NAN, 100.0), 0);
-        let time = bucket_time(75, 100.0);
-        assert_eq!(bucket_for(time, 100.0), 75);
+        let middle = BUCKETS_PER_VIDEO / 2;
+        let time = bucket_time(middle, 100.0);
+        assert_eq!(bucket_for(time, 100.0), middle);
     }
 
     #[test]
@@ -589,6 +667,24 @@ mod tests {
         let file = std::env::temp_dir().join("thumbnail-key.mkv");
         assert_ne!(cache_key(&file, 1), cache_key(&file, 2));
         assert_eq!(cache_key(&file, 1), cache_key(&file, 1));
+        // The bucket layout is part of the key: changing the bucket count
+        // never reuses images from another layout.
+        assert!(cache_key(&file, 1).contains(&BUCKETS_PER_VIDEO.to_string()));
+    }
+
+    #[test]
+    fn sparse_order_spreads_then_densifies() {
+        assert_eq!(sparse_order(0), Vec::<usize>::new());
+        assert_eq!(sparse_order(1), vec![0]);
+        assert_eq!(sparse_order(8), vec![0, 4, 2, 6, 1, 3, 5, 7]);
+        let order = sparse_order(200);
+        // Every bucket exactly once...
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..200).collect::<Vec<_>>());
+        // ...and the first entries already span the whole video.
+        assert_eq!(&order[..4], &[0, 100, 50, 150]);
+        assert!(order[..8].iter().max().unwrap() - order[..8].iter().min().unwrap() >= 175);
     }
 
     #[test]
@@ -659,7 +755,7 @@ mod tests {
         command_tx
             .send(Command::Request(Request {
                 key: "probe".to_string(),
-                path,
+                path: path.clone(),
                 time: 2.0,
             }))
             .unwrap();
@@ -670,6 +766,28 @@ mod tests {
             thumbnail.rgba.len(),
             thumbnail.width as usize * thumbnail.height as usize * 4
         );
+        // The preload backlog is decoded too, in the given order.
+        command_tx
+            .send(Command::Preload(vec![
+                Request {
+                    key: "probe-pre-1".to_string(),
+                    path: path.clone(),
+                    time: 0.5,
+                },
+                Request {
+                    key: "probe-pre-2".to_string(),
+                    path,
+                    time: 1.5,
+                },
+            ]))
+            .unwrap();
+        let mut preloaded = Vec::new();
+        while preloaded.len() < 2 {
+            let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(generated.thumbnail.is_some(), "preload decodes {}", generated.key);
+            preloaded.push(generated.key);
+        }
+        assert_eq!(preloaded, vec!["probe-pre-1", "probe-pre-2"]);
         stop.store(true, Ordering::Relaxed);
         let _ = command_tx.send(Command::Shutdown);
         let _ = handle.join();

@@ -112,6 +112,8 @@ pub struct VidCraftApp {
     thumbnails: thumbnail::ThumbnailService,
     /// Last decoded thumbnail (tooltip and full-video overlay share it).
     hover_thumbnail: Option<egui::TextureHandle>,
+    /// A preload for the current file is waiting for its duration.
+    preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
     seek_handoff: Option<SeekHandoff>,
     ab_loop: Option<crate::ui::seek_bar::AbLoop>,
@@ -258,6 +260,7 @@ impl VidCraftApp {
             last_resume_save: Instant::now(),
             thumbnails: thumbnail::ThumbnailService::new(thumbnail_cache_bytes),
             hover_thumbnail: None,
+            preload_pending: false,
             seek_handoff: None,
             ab_loop: None,
             zoom: 1.0,
@@ -1126,6 +1129,24 @@ impl VidCraftApp {
         }
     }
 
+    /// Once per file, when the duration is known: preload all thumbnail
+    /// buckets into textures in sparse-to-dense order, so hovering never runs
+    /// the decoder or reads the disk.
+    fn pump_thumbnail_preload(&mut self, ctx: &egui::Context) {
+        if !self.preload_pending {
+            return;
+        }
+        let duration = self.player.duration();
+        if duration <= 0.0 {
+            return;
+        }
+        let Some(path) = self.current_media_path() else {
+            return;
+        };
+        self.thumbnails.preload(ctx, Path::new(&path), duration);
+        self.preload_pending = false;
+    }
+
     /// Seek bar thresholds: wheel step and drag throttle from settings, the
     /// rest from the spec defaults (single source: SeekBarConfig).
     fn seek_config(&self) -> seek_bar::SeekBarConfig {
@@ -1346,6 +1367,10 @@ impl VidCraftApp {
         self.seek_drag_resume = None;
         self.hover_thumbnail = None;
         self.seek_handoff = None;
+        // Thumbnails of the previous file are useless now: stop its preload
+        // and start the new one once the duration is known.
+        self.thumbnails.clear_preload();
+        self.preload_pending = true;
     }
 
     /// Apply the selection rules to the current track list.
@@ -1579,6 +1604,7 @@ impl eframe::App for VidCraftApp {
             self.refresh_subtitle_ui();
         }
         self.check_resume();
+        self.pump_thumbnail_preload(ui.ctx());
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
         // request_repaint from their threads); autohide schedules its own
