@@ -138,6 +138,8 @@ pub struct VidCraftApp {
     dialogs: DialogsState,
     last_ui_persist: Instant,
     last_window_rect: Option<egui::Rect>,
+    /// Last outer rect, only for native-move detection (maximized included).
+    window_move: WindowMoveTracker,
     window_maximized: bool,
     pause_at_startup: bool,
     context_menu: Option<ContextMenuState>,
@@ -286,6 +288,7 @@ impl VidCraftApp {
             dialogs: DialogsState::default(),
             last_ui_persist: Instant::now(),
             last_window_rect: None,
+            window_move: WindowMoveTracker::default(),
             window_maximized: false,
             pause_at_startup: false,
             context_menu: None,
@@ -1683,8 +1686,9 @@ impl eframe::App for VidCraftApp {
         // button pressed forever, disabling hover and autohide until the next
         // click. Detect the move and restart from a clean pointer state.
         let outer_rect = ui.input(|input| input.viewport().outer_rect);
-        if window_position_changed(self.last_window_rect, outer_rect)
-            && ui.input(|input| input.pointer.any_down())
+        if self
+            .window_move
+            .update(outer_rect, ui.input(|input| input.pointer.any_down()))
         {
             ui.ctx()
                 .input_mut(|input| input.pointer = egui::PointerState::default());
@@ -2162,6 +2166,29 @@ impl eframe::App for VidCraftApp {
     }
 }
 
+/// Tracks the window position frame to frame to detect a native window move.
+///
+/// It must always store the current rect: the geometry persisted for the next
+/// launch intentionally keeps the *normal* (unmaximized) rect, so comparing
+/// against that made every frame look like a move while maximized - and the
+/// pointer reset killed every click in the title bar.
+#[derive(Debug, Default)]
+struct WindowMoveTracker {
+    last_outer: Option<egui::Rect>,
+}
+
+impl WindowMoveTracker {
+    /// Returns true when the window moved since the previous call while a
+    /// pointer button was held (the window manager then swallowed the release).
+    fn update(&mut self, outer: Option<egui::Rect>, pointer_down: bool) -> bool {
+        let moved = window_position_changed(self.last_outer, outer);
+        if outer.is_some() {
+            self.last_outer = outer;
+        }
+        moved && pointer_down
+    }
+}
+
 /// Whether the window actually moved between two frames (position only,
 /// tolerant to sub-pixel noise). A resize does not count.
 fn window_position_changed(previous: Option<egui::Rect>, current: Option<egui::Rect>) -> bool {
@@ -2349,6 +2376,34 @@ mod tests {
         assert!(!window_position_changed(Some(a), Some(resized)));
         assert!(!window_position_changed(Some(a), Some(a)));
         assert!(!window_position_changed(None, Some(a)));
+    }
+
+    #[test]
+    fn window_move_tracker_does_not_reset_every_frame_when_maximized() {
+        // Regression: the persisted geometry keeps the NORMAL rect while
+        // maximized, so comparing against it made every frame look like a
+        // move and the pointer reset killed all title-bar clicks.
+        let normal = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let maximized =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let mut tracker = WindowMoveTracker::default();
+        assert!(!tracker.update(Some(normal), true), "first frame: no previous rect");
+        assert!(!tracker.update(Some(normal), true), "no movement");
+        // A real move while the button is held triggers the reset once.
+        let moved = egui::Rect::from_min_size(egui::pos2(140.0, 120.0), egui::vec2(800.0, 600.0));
+        assert!(tracker.update(Some(moved), true));
+        assert!(!tracker.update(Some(moved), true), "no repeat after the move");
+        // Maximizing changes the rect once...
+        assert!(tracker.update(Some(maximized), true));
+        // ...but afterwards the same maximized rect must never reset again.
+        for _ in 0..5 {
+            assert!(
+                !tracker.update(Some(maximized), true),
+                "a maximized window must not look like a move every frame"
+            );
+        }
+        // With the button up nothing is ever reset.
+        assert!(!tracker.update(Some(normal), false));
     }
 
     #[test]
