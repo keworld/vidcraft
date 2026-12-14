@@ -595,6 +595,8 @@ pub struct SeekBarInput<'a> {
     pub show_remaining: bool,
     /// Hover thumbnail for the tooltip, if one is cached.
     pub thumbnail: Option<&'a egui::TextureHandle>,
+    /// Time of the exact thumbnail currently shown (the click commits to it).
+    pub preview_image_time: Option<f64>,
     /// Rect of the video display surface: the tooltip is a 1:5 miniature of
     /// it (so portrait video keeps its side bars).
     pub video_rect: Option<egui::Rect>,
@@ -898,8 +900,14 @@ pub fn seek_bar_ui_ex(
                 .or_else(|| ui.input(|i| i.pointer.latest_pos()));
             if response.clicked() {
                 if let Some(pos) = pointer {
-                    output.commit =
-                        Some(clamp_seek_target(target_from_pointer(pos.x, rect, duration), duration));
+                    // Commit to what the tooltip showed: the exact image time
+                    // when it is current, the cursor position otherwise.
+                    let cursor = target_from_pointer(pos.x, rect, duration);
+                    let target = input
+                        .preview_image_time
+                        .filter(|image| (image - cursor).abs() <= 1.0)
+                        .unwrap_or(cursor);
+                    output.commit = Some(clamp_seek_target(target, duration));
                 }
             }
             if response.drag_started() {
@@ -1063,11 +1071,17 @@ pub fn seek_bar_ui_ex(
                     if !state.is_dragging() {
                         output.preview = Some(SeekPreview { time });
                     }
+                    // The label describes the image the user is looking at,
+                    // but only while that image is still near this position.
+                    let label_time = input
+                        .preview_image_time
+                        .filter(|image| (image - time).abs() <= 1.0)
+                        .unwrap_or(time);
                     show_seek_tooltip(
                         ui.ctx(),
                         SeekTooltip {
                             anchor: Pos2::new(x, rect.top()),
-                            time,
+                            time: label_time,
                             chapters: input.chapters,
                             thumbnail: input.thumbnail,
                             video_rect: input.video_rect,
@@ -1490,6 +1504,16 @@ mod tests {
         events: Vec<egui::Event>,
         duration: f64,
     ) -> SeekBarOutput {
+        drive_with(ctx, state, events, duration, None)
+    }
+
+    fn drive_with(
+        ctx: &egui::Context,
+        state: &mut SeekBarState,
+        events: Vec<egui::Event>,
+        duration: f64,
+        preview_image_time: Option<f64>,
+    ) -> SeekBarOutput {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 200.0))),
             events,
@@ -1510,6 +1534,7 @@ mod tests {
                     disabled_hint: None,
                     show_remaining: false,
                     thumbnail: None,
+                    preview_image_time,
                     video_rect: None,
                     tooltip_bottom: None,
                     now: Instant::now(),
@@ -1561,6 +1586,54 @@ mod tests {
         assert!(!state.is_dragging());
         let idle = drive(&ctx, &mut state, vec![], 100.0);
         assert_eq!((idle.commit, idle.cancel_restore), (None, None));
+    }
+
+    #[test]
+    fn widget_click_commits_to_the_shown_image_time() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 100.0);
+        drive(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(at(600.0)), button(at(600.0), true)],
+            100.0,
+        );
+        // The exact tooltip image is at 76.5 s: the click goes there, not to
+        // the cursor's ~76.9 s.
+        let output = drive_with(
+            &ctx,
+            &mut state,
+            vec![button(at(600.0), false)],
+            100.0,
+            Some(76.5),
+        );
+        assert_eq!(output.commit, Some(76.5));
+    }
+
+    #[test]
+    fn widget_click_ignores_a_stale_image_time() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 100.0);
+        drive(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(at(600.0)), button(at(600.0), true)],
+            100.0,
+        );
+        // The cached image belongs to a far-away position: the cursor wins.
+        let output = drive_with(
+            &ctx,
+            &mut state,
+            vec![button(at(600.0), false)],
+            100.0,
+            Some(5.0),
+        );
+        let target = output.commit.unwrap();
+        assert!(target > 50.0, "target = {target}");
     }
 
     #[test]

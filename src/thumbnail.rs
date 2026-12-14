@@ -274,7 +274,25 @@ enum Command {
 
 struct Generated {
     key: String,
+    /// Time the image was requested at (what the tooltip can claim).
+    time: f64,
     thumbnail: Option<Thumbnail>,
+}
+
+/// One available thumbnail texture plus the time it represents.
+#[derive(Clone)]
+pub struct ThumbnailHit {
+    pub time: f64,
+    /// True for a quarter-second exact image, false for the bucket fallback.
+    pub precise: bool,
+    pub texture: egui::TextureHandle,
+}
+
+/// One texture kept in memory with its time.
+#[derive(Clone)]
+struct CachedTexture {
+    time: f64,
+    texture: egui::TextureHandle,
 }
 
 /// UI-side thumbnail service: lazy worker, texture cache and request dedup.
@@ -285,7 +303,7 @@ pub struct ThumbnailService {
     results: Receiver<Generated>,
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
-    textures: HashMap<String, egui::TextureHandle>,
+    textures: HashMap<String, CachedTexture>,
     order: VecDeque<String>,
     inflight: HashMap<String, Instant>,
     failed: HashSet<String>,
@@ -370,16 +388,24 @@ impl ThumbnailService {
         path: &Path,
         time: f64,
         duration: f64,
-    ) -> Option<egui::TextureHandle> {
+    ) -> Option<ThumbnailHit> {
         let precise = precise_cache_key(path, time);
-        if let Some(texture) = self.textures.get(&precise) {
-            let texture = texture.clone();
+        if let Some(cached) = self.textures.get(&precise) {
+            let hit = ThumbnailHit {
+                time: cached.time,
+                precise: true,
+                texture: cached.texture.clone(),
+            };
             self.touch(&precise);
-            return Some(texture);
+            return Some(hit);
         }
         let bucket = bucket_for(time, duration);
         let bucket_key = cache_key(path, bucket);
-        let fallback = self.textures.get(&bucket_key).cloned();
+        let fallback = self.textures.get(&bucket_key).map(|cached| ThumbnailHit {
+            time: cached.time,
+            precise: false,
+            texture: cached.texture.clone(),
+        });
         if fallback.is_some() {
             self.touch(&bucket_key);
         }
@@ -444,7 +470,11 @@ impl ThumbnailService {
                 image,
                 egui::TextureOptions::LINEAR,
             );
-            if self.textures.insert(result.key.clone(), texture).is_none() {
+            let cached = CachedTexture {
+                time: result.time,
+                texture,
+            };
+            if self.textures.insert(result.key.clone(), cached).is_none() {
                 self.order.push_back(result.key.clone());
             } else {
                 self.touch(&result.key);
@@ -573,6 +603,7 @@ fn worker(
         if let Some(thumbnail) = cache.load(&request.key) {
             let _ = results.send(Generated {
                 key: request.key,
+                time: request.time,
                 thumbnail: Some(thumbnail),
             });
             ctx.request_repaint();
@@ -641,6 +672,7 @@ fn worker(
         }
         let _ = results.send(Generated {
             key: request.key,
+            time: request.time,
             thumbnail: generated,
         });
         ctx.request_repaint();

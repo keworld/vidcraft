@@ -111,7 +111,7 @@ pub struct VidCraftApp {
     last_resume_save: Instant,
     thumbnails: thumbnail::ThumbnailService,
     /// Last decoded thumbnail (tooltip and full-video overlay share it).
-    hover_thumbnail: Option<egui::TextureHandle>,
+    hover_thumbnail: Option<thumbnail::ThumbnailHit>,
     /// A preload for the current file is waiting for its duration.
     preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
@@ -1034,7 +1034,12 @@ impl VidCraftApp {
                 enabled,
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
                 show_remaining,
-                thumbnail: self.hover_thumbnail.as_ref(),
+                thumbnail: self.hover_thumbnail.as_ref().map(|hit| &hit.texture),
+                preview_image_time: self
+                    .hover_thumbnail
+                    .as_ref()
+                    .filter(|hit| hit.precise)
+                    .map(|hit| hit.time),
                 video_rect: self.last_video_rect,
                 tooltip_bottom: self
                     .control_panel_state
@@ -1772,7 +1777,7 @@ impl eframe::App for VidCraftApp {
         // While scrubbing (and until the exact frame is ready) the thumbnail
         // takes the video's place, covering exactly the same rect.
         let overlay_texture = if self.seek_bar.is_dragging() || self.seek_handoff.is_some() {
-            self.hover_thumbnail.clone()
+            self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone())
         } else {
             None
         };
