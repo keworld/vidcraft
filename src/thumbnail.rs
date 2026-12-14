@@ -9,26 +9,29 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::file_id;
 use crate::player::mpv;
 
-/// Approximate number of thumbnails per video (spec: 100-200), preloaded.
-pub const BUCKETS_PER_VIDEO: u64 = 200;
+/// Approximate number of thumbnails per video (spec: 100-200 per hover
+/// density; higher here because they are preloaded for smooth hovering).
+pub const BUCKETS_PER_VIDEO: u64 = 400;
 /// Thumbnail width in pixels; the height keeps the aspect ratio. Small on
-/// purpose: 200 preloaded textures stay cheap to upload to the GPU.
+/// purpose: 400 preloaded textures stay cheap to upload to the GPU.
 pub const THUMB_WIDTH: u32 = 160;
 /// Default disk cache size in megabytes (spec 4.4).
 pub const DEFAULT_CACHE_MB: u64 = 500;
 /// egui textures kept in memory: a whole preloaded video plus recent
 /// quarter-second hover images.
-const TEXTURE_CACHE_LIMIT: usize = 512;
+const TEXTURE_CACHE_LIMIT: usize = 768;
+/// Decode workers: two parallel libmpv instances (user request).
+const WORKERS: usize = 2;
 
-/// Time bucket of a position: one thumbnail per bucket, ~150 per video.
+/// Time bucket of a position: one thumbnail per bucket.
 pub fn bucket_for(time: f64, duration: f64) -> u64 {
     if !time.is_finite() || !duration.is_finite() || duration <= 0.0 {
         return 0;
@@ -327,13 +330,77 @@ struct CachedTexture {
     texture: egui::TextureHandle,
 }
 
-/// UI-side thumbnail service: lazy worker, texture cache and request dedup.
+/// Work shared by the decode workers. A key can be claimed by exactly one
+/// worker, so the two decoders never decode the same frame twice.
+#[derive(Debug, Default)]
+struct WorkQueue {
+    /// Background backlog (sparse-to-dense / boosted order).
+    preload: VecDeque<Request>,
+    /// Newest interactive request (latest wins).
+    interactive: Option<Request>,
+    /// Keys currently being decoded.
+    claimed: HashSet<String>,
+    /// Keys already decoded in this session.
+    done: HashSet<String>,
+    /// Workers must exit.
+    stop: bool,
+}
+
+impl WorkQueue {
+    /// Next request to decode, claimed for this worker only. Duplicates (same
+    /// key already decoded or in progress elsewhere) are dropped.
+    fn claim(&mut self) -> Option<Request> {
+        loop {
+            let request = self
+                .interactive
+                .take()
+                .or_else(|| self.preload.pop_front())?;
+            if self.done.contains(&request.key) || self.claimed.contains(&request.key) {
+                continue;
+            }
+            self.claimed.insert(request.key.clone());
+            return Some(request);
+        }
+    }
+
+    fn complete(&mut self, key: &str, decoded: bool) {
+        self.claimed.remove(key);
+        if decoded {
+            self.done.insert(key.to_string());
+        }
+    }
+
+    /// Replace the backlog (new file or layout) and forget decoded keys.
+    fn replace_preload(&mut self, list: Vec<Request>) {
+        self.preload = list.into();
+        if !self.preload.is_empty() {
+            self.done.clear();
+        }
+    }
+
+    /// Move the hover neighborhood to the front, keeping priority order.
+    fn boost(&mut self, list: Vec<Request>) {
+        for request in list.into_iter().rev() {
+            if let Some(position) = self
+                .preload
+                .iter()
+                .position(|queued| queued.key == request.key)
+            {
+                if let Some(queued) = self.preload.remove(position) {
+                    self.preload.push_front(queued);
+                }
+            }
+        }
+    }
+}
+
+/// UI-side thumbnail service: two lazy decode workers, texture cache and
+/// request dedup.
 pub struct ThumbnailService {
-    commands: Sender<Command>,
-    command_rx: Option<Receiver<Command>>,
+    shared: Arc<(Mutex<WorkQueue>, Condvar)>,
     result_tx: Sender<Generated>,
     results: Receiver<Generated>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     textures: HashMap<String, CachedTexture>,
     order: VecDeque<String>,
@@ -345,14 +412,12 @@ pub struct ThumbnailService {
 
 impl ThumbnailService {
     pub fn new(cache_bytes: u64) -> Self {
-        let (commands, command_rx) = mpsc::channel();
         let (result_tx, results) = mpsc::channel();
         Self {
-            commands,
-            command_rx: Some(command_rx),
+            shared: Arc::new((Mutex::new(WorkQueue::default()), Condvar::new())),
             result_tx,
             results,
-            worker: None,
+            workers: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             textures: HashMap::new(),
             order: VecDeque::new(),
@@ -363,21 +428,35 @@ impl ThumbnailService {
         }
     }
 
-    fn ensure_worker(&mut self, ctx: &egui::Context) {
-        if self.worker.is_some() {
+    /// Start the decode workers on first use.
+    fn ensure_workers(&mut self, ctx: &egui::Context) {
+        if !self.workers.is_empty() {
             return;
         }
-        let Some(command_rx) = self.command_rx.take() else {
-            return;
-        };
-        let result_tx = self.result_tx.clone();
-        let stop = self.stop.clone();
-        let ctx = ctx.clone();
-        let root = self.cache_root.clone();
-        let bytes = self.cache_bytes;
-        self.worker = Some(thread::spawn(move || {
-            worker(ctx, root, bytes, command_rx, result_tx, stop)
-        }));
+        let cache = Arc::new(Mutex::new(DiskCache::new(
+            self.cache_root.clone(),
+            self.cache_bytes,
+        )));
+        for index in 0..WORKERS {
+            let shared = self.shared.clone();
+            let cache = cache.clone();
+            let results = self.result_tx.clone();
+            let stop = self.stop.clone();
+            let ctx = ctx.clone();
+            let frame_dir = self.cache_root.join(format!("frames-{index}"));
+            self.workers.push(thread::spawn(move || {
+                worker(ctx, shared, cache, frame_dir, results, stop)
+            }));
+        }
+    }
+
+    /// Update the shared queue under its lock and wake the workers.
+    fn push(&self, update: impl FnOnce(&mut WorkQueue)) {
+        let (lock, condvar) = &*self.shared;
+        if let Ok(mut work) = lock.lock() {
+            update(&mut work);
+            condvar.notify_all();
+        }
     }
 
     /// Queue the whole video for preloading in sparse-to-dense order, so a
@@ -387,7 +466,7 @@ impl ThumbnailService {
         if !duration.is_finite() || duration <= 0.0 {
             return;
         }
-        self.ensure_worker(ctx);
+        self.ensure_workers(ctx);
         let path_text = path.to_string_lossy().into_owned();
         let requests: Vec<Request> = sparse_order(BUCKETS_PER_VIDEO as usize)
             .into_iter()
@@ -402,20 +481,20 @@ impl ThumbnailService {
                 }
             })
             .collect();
-        let _ = self.commands.send(Command::Preload(requests));
+        self.push(|work| work.replace_preload(requests));
     }
 
     /// Drop the background backlog (file changed or closed).
     pub fn clear_preload(&mut self) {
-        if self.worker.is_some() {
-            let _ = self.commands.send(Command::Preload(Vec::new()));
+        if !self.workers.is_empty() {
+            self.push(|work| work.replace_preload(Vec::new()));
         }
     }
 
     /// Move the neighborhood of `bucket` to the front of the preload backlog
     /// so the area being hovered gets its images first.
     pub fn boost_around(&mut self, path: &Path, duration: f64, bucket: u64, radius: u64) {
-        if self.worker.is_none() || !duration.is_finite() || duration <= 0.0 {
+        if self.workers.is_empty() || !duration.is_finite() || duration <= 0.0 {
             return;
         }
         let path_text = path.to_string_lossy().into_owned();
@@ -430,14 +509,14 @@ impl ThumbnailService {
                 bucket: index,
             })
             .collect();
-        let _ = self.commands.send(Command::Boost(requests));
+        self.push(|work| work.boost(requests));
     }
 
     /// Texture for the thumbnail covering `time`.
     ///
     /// The preloaded bucket image is returned immediately when present; an
-    /// exact image is only requested when `want_precise` is set (the cursor has
-    /// settled), so continuous movement never starves the preload or the
+    /// exact image is only requested when `want_precise` is set (the cursor
+    /// has settled), so continuous movement never starves the preload or the
     /// decoder. A missing bucket image is requested at keyframe speed.
     pub fn texture_for(
         &mut self,
@@ -469,7 +548,6 @@ impl ThumbnailService {
         if fallback.is_some() {
             self.touch(&bucket_key);
         } else {
-            // Not preloaded yet: one fast keyframe request for this bucket.
             self.request_thumbnail(ctx, bucket_key, path, time, false, bucket);
         }
         if want_precise {
@@ -478,7 +556,7 @@ impl ThumbnailService {
         fallback
     }
 
-    /// Send one decode request unless it is already running or failed.
+    /// Queue one decode request unless it is already running or failed.
     fn request_thumbnail(
         &mut self,
         ctx: &egui::Context,
@@ -489,8 +567,8 @@ impl ThumbnailService {
         bucket: u64,
     ) {
         let now = Instant::now();
-        // A request that never answered (its target was superseded in the
-        // worker) must not block this key forever.
+        // A request that never answered (its target was superseded) must not
+        // block this key forever.
         if let Some(sent) = self.inflight.get(&key) {
             if now.duration_since(*sent) < Duration::from_millis(500) {
                 return;
@@ -500,7 +578,7 @@ impl ThumbnailService {
         if self.failed.contains(&key) {
             return;
         }
-        self.ensure_worker(ctx);
+        self.ensure_workers(ctx);
         let request = Request {
             key: key.clone(),
             path: path.to_string_lossy().into_owned(),
@@ -508,9 +586,8 @@ impl ThumbnailService {
             exact,
             bucket,
         };
-        if self.commands.send(Command::Request(request)).is_ok() {
-            self.inflight.insert(key, now);
-        }
+        self.push(|work| work.interactive = Some(request));
+        self.inflight.insert(key, now);
     }
 
     fn touch(&mut self, key: &str) {
@@ -559,8 +636,8 @@ impl ThumbnailService {
 impl Drop for ThumbnailService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.commands.send(Command::Shutdown);
-        if let Some(worker) = self.worker.take() {
+        self.push(|work| work.stop = true);
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }
@@ -578,16 +655,16 @@ fn wait_for_event(handle: *mut std::ffi::c_void, wanted: i32, timeout: Duration)
     false
 }
 
-/// Background decoder: its own paused libmpv instance with the image output.
+/// Background decoder: its own paused libmpv instance with the image output,
+/// pulling claimed work from the shared queue.
 fn worker(
     ctx: egui::Context,
-    cache_root: PathBuf,
-    cache_bytes: u64,
-    commands: Receiver<Command>,
+    shared: Arc<(Mutex<WorkQueue>, Condvar)>,
+    cache: Arc<Mutex<DiskCache>>,
+    frame_dir: PathBuf,
     results: Sender<Generated>,
     stop: Arc<AtomicBool>,
 ) {
-    let frame_dir = cache_root.join("frames");
     let _ = fs::create_dir_all(&frame_dir);
     let outdir = frame_dir.to_string_lossy().into_owned();
     let handle = mpv::create();
@@ -622,69 +699,47 @@ fn worker(
     }
     let _ = mpv::request_event(handle, mpv::MPV_EVENT_FILE_LOADED, 1);
     let _ = mpv::request_event(handle, mpv::MPV_EVENT_PLAYBACK_RESTART, 1);
-    let mut cache = DiskCache::new(cache_root, cache_bytes);
     let mut loaded: Option<String> = None;
     let mut last_image = 0u64;
-    let mut preload: VecDeque<Request> = VecDeque::new();
 
-    loop {
+    'work: loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        // Interactive requests preempt; otherwise keep filling the preload
-        // backlog; otherwise block for the next command.
-        let request = match commands.try_recv() {
-            Ok(Command::Shutdown) => break,
-            Ok(Command::Preload(list)) => {
-                preload = list.into();
-                continue;
-            }
-            Ok(Command::Boost(list)) => {
-                boost_preload(&mut preload, list);
-                continue;
-            }
-            Ok(Command::Request(request)) => {
-                // Latest wins: stale interactive requests behind this one go.
-                let mut request = request;
-                loop {
-                    match commands.try_recv() {
-                        Ok(Command::Request(newer)) => request = newer,
-                        Ok(Command::Preload(list)) => preload = list.into(),
-                        Ok(Command::Boost(list)) => boost_preload(&mut preload, list),
-                        Ok(Command::Shutdown) => stop.store(true, Ordering::Relaxed),
-                        Err(_) => break,
-                    }
+        // Wait for a claimable request; duplicates are filtered by the queue.
+        let request = {
+            let (lock, condvar) = &*shared;
+            let mut work = match lock.lock() {
+                Ok(work) => work,
+                Err(_) => break,
+            };
+            loop {
+                if work.stop || stop.load(Ordering::Relaxed) {
+                    break 'work;
                 }
-                if stop.load(Ordering::Relaxed) {
-                    break;
+                if let Some(request) = work.claim() {
+                    break Some(request);
                 }
-                request
+                work = match condvar.wait(work) {
+                    Ok(work) => work,
+                    Err(_) => break 'work,
+                };
             }
-            Err(TryRecvError::Empty) => match preload.pop_front() {
-                Some(request) => request,
-                None => match commands.recv() {
-                    Ok(Command::Shutdown) | Err(_) => break,
-                    Ok(Command::Preload(list)) => {
-                        preload = list.into();
-                        continue;
-                    }
-                    Ok(Command::Boost(list)) => {
-                        boost_preload(&mut preload, list);
-                        continue;
-                    }
-                    Ok(Command::Request(request)) => request,
-                },
-            },
-            Err(TryRecvError::Disconnected) => break,
         };
-        if let Some(thumbnail) = cache.load(&request.key) {
+        let Some(request) = request else {
+            break;
+        };
+        // Disk cache first: no decode when the frame is already stored.
+        let cached = cache.lock().ok().and_then(|mut cache| cache.load(&request.key));
+        if let Some(thumbnail) = cached {
             let time = thumbnail.time.unwrap_or(request.time);
             let _ = results.send(Generated {
-                key: request.key,
+                key: request.key.clone(),
                 time,
                 bucket: request.bucket,
                 thumbnail: Some(thumbnail),
             });
+            complete(&shared, &request.key, true);
             ctx.request_repaint();
             continue;
         }
@@ -693,9 +748,11 @@ fn worker(
             let _ = fs::create_dir_all(&frame_dir);
             last_image = 0;
             if mpv::command(handle, &["loadfile", request.path.as_str(), "replace"]) < 0 {
+                complete(&shared, &request.key, false);
                 continue;
             }
             if !wait_for_event(handle, mpv::MPV_EVENT_FILE_LOADED, Duration::from_secs(5)) {
+                complete(&shared, &request.key, false);
                 continue;
             }
             loaded = Some(request.path.clone());
@@ -714,6 +771,7 @@ fn worker(
             "absolute+keyframes"
         };
         if mpv::command(handle, &["seek", time.as_str(), mode]) < 0 {
+            complete(&shared, &request.key, false);
             continue;
         }
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -761,8 +819,11 @@ fn worker(
             decoded
         });
         if let Some(thumbnail) = &generated {
-            cache.store(&request.key, thumbnail);
+            if let Ok(mut cache) = cache.lock() {
+                cache.store(&request.key, thumbnail);
+            }
         }
+        complete(&shared, &request.key, generated.is_some());
         let time = generated
             .as_ref()
             .and_then(|thumbnail| thumbnail.time)
@@ -777,6 +838,14 @@ fn worker(
     }
     mpv::destroy(handle);
     let _ = fs::remove_dir_all(&frame_dir);
+}
+
+/// Mark a claimed request finished (and decoded, if it produced an image).
+fn complete(shared: &Arc<(Mutex<WorkQueue>, Condvar)>, key: &str, decoded: bool) {
+    let (lock, _) = &**shared;
+    if let Ok(mut work) = lock.lock() {
+        work.complete(key, decoded);
+    }
 }
 
 #[cfg(test)]
@@ -919,35 +988,84 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    type SharedWork = Arc<(Mutex<WorkQueue>, Condvar)>;
+
+    fn spawn_probe_workers(
+        dir: &Path,
+        count: usize,
+    ) -> (
+        SharedWork,
+        Receiver<Generated>,
+        Vec<JoinHandle<()>>,
+        Arc<AtomicBool>,
+    ) {
+        let shared: SharedWork = Arc::new((Mutex::new(WorkQueue::default()), Condvar::new()));
+        let (result_tx, result_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cache = Arc::new(Mutex::new(DiskCache::new(
+            dir.to_path_buf(),
+            50 * 1024 * 1024,
+        )));
+        let mut handles = Vec::new();
+        for index in 0..count {
+            let worker_shared = shared.clone();
+            let worker_stop = stop.clone();
+            let worker_cache = cache.clone();
+            let worker_results = result_tx.clone();
+            let frames = dir.join(format!("frames-{index}"));
+            handles.push(thread::spawn(move || {
+                worker(
+                    egui::Context::default(),
+                    worker_shared,
+                    worker_cache,
+                    frames,
+                    worker_results,
+                    worker_stop,
+                )
+            }));
+        }
+        (shared, result_rx, handles, stop)
+    }
+
+    fn push_probe_requests(shared: &SharedWork, requests: Vec<Request>) {
+        let (lock, condvar) = &**shared;
+        let mut work = lock.lock().unwrap();
+        work.preload.extend(requests);
+        condvar.notify_all();
+    }
+
+    fn stop_probe_workers(
+        shared: &SharedWork,
+        stop: &Arc<AtomicBool>,
+        handles: Vec<JoinHandle<()>>,
+    ) {
+        stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, condvar) = &**shared;
+            lock.lock().unwrap().stop = true;
+            condvar.notify_all();
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
     #[test]
     #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
     fn probe_worker_generates_a_thumbnail() {
         let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
         let dir = temp_dir("worker");
-        let (command_tx, command_rx) = mpsc::channel();
-        let (result_tx, result_rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_worker = stop.clone();
-        let cache = dir.clone();
-        let handle = thread::spawn(move || {
-            worker(
-                egui::Context::default(),
-                cache,
-                50 * 1024 * 1024,
-                command_rx,
-                result_tx,
-                stop_worker,
-            )
-        });
-        command_tx
-            .send(Command::Request(Request {
+        let (shared, result_rx, handles, stop) = spawn_probe_workers(&dir, 1);
+        push_probe_requests(
+            &shared,
+            vec![Request {
                 key: "probe".to_string(),
                 path: path.clone(),
                 time: 2.0,
                 exact: true,
                 bucket: 0,
-            }))
-            .unwrap();
+            }],
+        );
         let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let thumbnail = generated.thumbnail.expect("a thumbnail is decoded");
         assert!(thumbnail.width <= THUMB_WIDTH);
@@ -956,8 +1074,9 @@ mod tests {
             thumbnail.width as usize * thumbnail.height as usize * 4
         );
         // The preload backlog is decoded too, in the given order.
-        command_tx
-            .send(Command::Preload(vec![
+        push_probe_requests(
+            &shared,
+            vec![
                 Request {
                     key: "probe-pre-1".to_string(),
                     path: path.clone(),
@@ -972,18 +1091,20 @@ mod tests {
                     exact: false,
                     bucket: 2,
                 },
-            ]))
-            .unwrap();
+            ],
+        );
         let mut preloaded = Vec::new();
         while preloaded.len() < 2 {
             let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert!(generated.thumbnail.is_some(), "preload decodes {}", generated.key);
+            assert!(
+                generated.thumbnail.is_some(),
+                "preload decodes {}",
+                generated.key
+            );
             preloaded.push(generated.key);
         }
         assert_eq!(preloaded, vec!["probe-pre-1", "probe-pre-2"]);
-        stop.store(true, Ordering::Relaxed);
-        let _ = command_tx.send(Command::Shutdown);
-        let _ = handle.join();
+        stop_probe_workers(&shared, &stop, handles);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -992,21 +1113,7 @@ mod tests {
     fn probe_worker_throughput() {
         let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
         let dir = temp_dir("throughput");
-        let (command_tx, command_rx) = mpsc::channel();
-        let (result_tx, result_rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_worker = stop.clone();
-        let cache = dir.clone();
-        let handle = thread::spawn(move || {
-            worker(
-                egui::Context::default(),
-                cache,
-                50 * 1024 * 1024,
-                command_rx,
-                result_tx,
-                stop_worker,
-            )
-        });
+        let (shared, result_rx, handles, stop) = spawn_probe_workers(&dir, 2);
         let requests: Vec<Request> = (0..10)
             .map(|index| Request {
                 key: format!("probe-{index}"),
@@ -1016,16 +1123,14 @@ mod tests {
                 bucket: index,
             })
             .collect();
-        command_tx.send(Command::Preload(requests)).unwrap();
+        push_probe_requests(&shared, requests);
         let start = Instant::now();
         for _ in 0..10 {
             let generated = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(generated.thumbnail.is_some(), "decode {}", generated.key);
         }
         eprintln!("10 thumbnails in {:?}", start.elapsed());
-        stop.store(true, Ordering::Relaxed);
-        let _ = command_tx.send(Command::Shutdown);
-        let _ = handle.join();
+        stop_probe_workers(&shared, &stop, handles);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1038,13 +1143,43 @@ mod tests {
             exact: false,
             bucket: 0,
         };
-        let mut preload: VecDeque<Request> =
-            ["a", "b", "c", "d", "e"].into_iter().map(request).collect();
-        boost_preload(&mut preload, vec![request("c"), request("d")]);
-        let keys: Vec<&str> = preload.iter().map(|queued| queued.key.as_str()).collect();
+        let mut queue = WorkQueue {
+            preload: ["a", "b", "c", "d", "e"].into_iter().map(request).collect(),
+            ..WorkQueue::default()
+        };
+        queue.boost(vec![request("c"), request("d")]);
+        let keys: Vec<&str> = queue
+            .preload
+            .iter()
+            .map(|queued| queued.key.as_str())
+            .collect();
         assert_eq!(keys, ["c", "d", "a", "b", "e"]);
         // Unknown keys are ignored.
-        boost_preload(&mut preload, vec![request("zz")]);
-        assert_eq!(preload.len(), 5);
+        queue.boost(vec![request("zz")]);
+        assert_eq!(queue.preload.len(), 5);
+    }
+
+    #[test]
+    fn a_frame_is_claimed_by_one_worker_only() {
+        let request = |key: &str| Request {
+            key: key.to_string(),
+            path: String::new(),
+            time: 0.0,
+            exact: false,
+            bucket: 0,
+        };
+        let mut queue = WorkQueue {
+            preload: vec![request("a"), request("a"), request("b")].into(),
+            ..WorkQueue::default()
+        };
+        let first = queue.claim().unwrap();
+        let second = queue.claim().unwrap();
+        assert_eq!(first.key, "a");
+        assert_eq!(second.key, "b", "the duplicate a is dropped");
+        assert_eq!(queue.claim(), None);
+        // A key already decoded is never decoded again.
+        queue.complete("a", true);
+        queue.preload.push_back(request("a"));
+        assert_eq!(queue.claim(), None);
     }
 }
