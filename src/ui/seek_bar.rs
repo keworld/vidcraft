@@ -734,11 +734,13 @@ pub struct SeekBarOutput {
     pub track_id: Option<egui::Id>,
 }
 
-/// A thumbnail the tooltip may show, with the time it represents. The app only
-/// provides it while it is current, so what you see is what a click gets.
+/// A thumbnail the tooltip shows, with the time it represents. `current` says
+/// whether it still matches the cursor: a stale image is displayed (no
+/// blinking) but a click falls back to the cursor instead of its time.
 #[derive(Clone, Copy)]
 pub struct TooltipImage<'a> {
     pub time: f64,
+    pub current: bool,
     pub texture: &'a egui::TextureHandle,
 }
 
@@ -1038,6 +1040,7 @@ pub fn seek_bar_ui_ex(
                     let cursor = target_from_pointer(pos.x, rect, duration);
                     let target = input
                         .preview_image
+                        .filter(|image| image.current)
                         .map(|image| image.time)
                         .unwrap_or(cursor);
                     output.commit = Some(clamp_seek_target(target, duration));
@@ -1788,6 +1791,7 @@ mod tests {
             100.0,
             Some(TooltipImage {
                 time: 76.5,
+                current: true,
                 texture: &texture,
             }),
         );
@@ -1796,6 +1800,36 @@ mod tests {
         // image time, or the app would keep requesting the same image forever.
         let cursor = output.cursor_time.unwrap();
         assert!((cursor - 76.5).abs() > 0.1, "cursor_time = {cursor}");
+    }
+
+    #[test]
+    fn widget_click_ignores_a_stale_image_time() {
+        let ctx = egui::Context::default();
+        let texture = test_texture(&ctx);
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        drive(&ctx, &mut state, vec![], 100.0);
+        drive(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(at(600.0)), button(at(600.0), true)],
+            100.0,
+        );
+        // A stale image is still drawn (no blinking) but cannot decide the
+        // click: the cursor wins.
+        let output = drive_with(
+            &ctx,
+            &mut state,
+            vec![button(at(600.0), false)],
+            100.0,
+            Some(TooltipImage {
+                time: 5.0,
+                current: false,
+                texture: &texture,
+            }),
+        );
+        let target = output.commit.unwrap();
+        assert!(target > 50.0, "target = {target}");
     }
 
 

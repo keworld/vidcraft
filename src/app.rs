@@ -1049,20 +1049,22 @@ impl VidCraftApp {
         let tooltip_image = {
             let hit = self.hover_thumbnail.as_ref();
             let cursor = self.cursor_preview_time;
-            hit.zip(cursor)
-                .filter(|(hit, cursor)| {
+            hit.map(|hit| {
+                let current = cursor.is_some_and(|cursor| {
                     thumbnail_is_current(
                         hit.time,
                         hit.precise,
                         hit.bucket,
-                        *cursor,
+                        cursor,
                         duration,
                     )
-                })
-                .map(|(hit, _)| seek_bar::TooltipImage {
+                });
+                seek_bar::TooltipImage {
                     time: hit.time,
+                    current,
                     texture: &hit.texture,
-                })
+                }
+            })
         };
         let output = seek_bar::seek_bar_ui_ex(
             ui,
