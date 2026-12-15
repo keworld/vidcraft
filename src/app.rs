@@ -20,6 +20,7 @@ use crate::player::types::{EndReason, PlaybackState};
 use crate::player::{Chapter, Player};
 use crate::resume;
 use crate::settings::Settings;
+use crate::storyboard::service::{StoryboardService, ThumbnailHit as StoryboardHit};
 use crate::subtitle::{
     self, SavedChoice, SelectionInput, SubtitlePrefs, SubtitleTrack, VideoSubtitleState,
 };
@@ -131,16 +132,15 @@ pub struct VidCraftApp {
     last_resume_save: Instant,
     thumbnails: thumbnail::ThumbnailService,
     /// Last decoded thumbnail (tooltip and full-video overlay share it).
-    hover_thumbnail: Option<thumbnail::ThumbnailHit>,
+    hover_thumbnail: Option<StoryboardHit>,
     /// Thumbnail painted over the whole video surface while scrubbing.
-    overlay_thumbnail: Option<thumbnail::ThumbnailHit>,
+    overlay_thumbnail: Option<StoryboardHit>,
     /// Native-resolution overlay image for a held drag, with its time.
     hd_thumbnail: Option<(f64, egui::TextureHandle)>,
-    /// Last hover time and when it last changed (exact images wait for rest).
-    cursor_preview_time: Option<f64>,
-    cursor_moved_at: Instant,
-    /// Last hovered bucket (its neighborhood is preloaded first).
-    hover_bucket: Option<u64>,
+    /// RAM storyboard of the current media (hover is a lookup only).
+    storyboard: StoryboardService,
+    /// Storyboard generation waits for the duration once the file is loaded.
+    storyboard_pending: bool,
     /// A preload for the current file is waiting for its duration.
     preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
@@ -279,9 +279,8 @@ impl VidCraftApp {
             hover_thumbnail: None,
             overlay_thumbnail: None,
             hd_thumbnail: None,
-            cursor_preview_time: None,
-            cursor_moved_at: Instant::now(),
-            hover_bucket: None,
+            storyboard: StoryboardService::new(),
+            storyboard_pending: false,
             preload_pending: false,
             seek_handoff: None,
             pending_seek_after_load: None,
@@ -1050,28 +1049,16 @@ impl VidCraftApp {
             })
             .unwrap_or_else(|| self.player.position());
         let show_remaining = self.ui_state.bool(ui_state::SHOW_REMAINING);
-        // Only a current image may be shown (and clicked): the app validates
-        // it against the last cursor time, so the widget never has to guess.
-        let tooltip_image = {
-            let hit = self.hover_thumbnail.as_ref();
-            let cursor = self.cursor_preview_time;
-            hit.map(|hit| {
-                let current = cursor.is_some_and(|cursor| {
-                    thumbnail_is_current(
-                        hit.time,
-                        hit.precise,
-                        hit.bucket,
-                        cursor,
-                        duration,
-                    )
-                });
-                seek_bar::TooltipImage {
-                    time: hit.time,
-                    current,
-                    texture: &hit.texture,
-                }
-            })
-        };
+        // The storyboard lookup is by time, so a hit is always current.
+        let tooltip_image = self
+            .hover_thumbnail
+            .as_ref()
+            .map(|hit| seek_bar::TooltipImage {
+                time: hit.time,
+                // A storyboard hit is looked up by time: always current.
+                current: true,
+                texture: &hit.texture,
+            });
         let output = seek_bar::seek_bar_ui_ex(
             ui,
             &mut self.seek_bar,
@@ -1123,49 +1110,13 @@ impl VidCraftApp {
                 let _ = self.player.play();
             }
         }
-        // One preview value per source: the overlay follows the painted thumb,
-        // the tooltip follows the pointer (they are the same while dragging).
-        //
-        // Exact images are only requested once the cursor rests: requesting
-        // one per movement would keep superseding them in the worker and
-        // starve the preload, so nothing would ever finish.
-        let settled = if let Some(cursor) = output.cursor_time {
-            let moved = self
-                .cursor_preview_time
-                .is_none_or(|last| (last - cursor).abs() > 0.01);
-            if moved {
-                self.cursor_preview_time = Some(cursor);
-                self.cursor_moved_at = now;
-            }
-            // Decode the neighborhood of the hovered area first.
-            let bucket = thumbnail::bucket_for(cursor, duration);
-            if !self.seek_bar.is_scrubbing() && self.hover_bucket != Some(bucket) {
-                self.hover_bucket = Some(bucket);
-                if let Some(path) = self.current_media_path() {
-                    self.thumbnails
-                        .boost_around(Path::new(&path), duration, bucket, 2);
-                }
-            }
-            let idle = now.saturating_duration_since(self.cursor_moved_at);
-            if idle < THUMBNAIL_SETTLE {
-                ui.ctx().request_repaint_after(THUMBNAIL_SETTLE - idle);
-                false
-            } else {
-                true
-            }
-        } else {
-            false
-        };
+        // Hover and scrub are pure RAM lookups: the storyboard owns all
+        // decoding, so nothing is requested from the UI thread here.
         if let Some(preview) = output.preview {
-            let want_precise = settled && self.seek_bar.is_dragging();
-            if let Some(hit) = self.thumbnail_for(ui.ctx(), preview.time, duration, want_precise) {
-                self.overlay_thumbnail = Some(hit);
-            }
+            self.overlay_thumbnail = self.storyboard.lookup(preview.time);
         }
         if let Some(time) = output.cursor_time {
-            if let Some(hit) = self.thumbnail_for(ui.ctx(), time, duration, settled) {
-                self.hover_thumbnail = Some(hit);
-            }
+            self.hover_thumbnail = self.storyboard.lookup(time);
         }
         if self.seek_bar.is_dragging() {
             // Contract: dragging shows the SAME image in tooltip and overlay.
@@ -1259,18 +1210,22 @@ impl VidCraftApp {
         self.preload_pending = false;
     }
 
-    /// Thumbnail for a time, requesting it when missing. Returns None while
-    /// nothing is available yet (callers keep the previous image).
-    fn thumbnail_for(
-        &mut self,
-        ctx: &egui::Context,
-        time: f64,
-        duration: f64,
-        want_precise: bool,
-    ) -> Option<thumbnail::ThumbnailHit> {
-        let path = self.current_media_path()?;
-        self.thumbnails
-            .texture_for(ctx, Path::new(&path), time, duration, want_precise)
+    /// Once per media, when the duration is known: start storyboard generation.
+    fn pump_storyboard(&mut self) {
+        if !self.storyboard_pending {
+            return;
+        }
+        let duration = self.player.duration();
+        if duration <= 0.0 {
+            return;
+        }
+        let Some(path) = self.current_media_path() else {
+            return;
+        };
+        let key = crate::file_id::key_for(Path::new(&path));
+        self.storyboard
+            .set_media(&path, &key, (duration * 1000.0).round() as u64);
+        self.storyboard_pending = false;
     }
 
     /// Seek bar thresholds: wheel step and drag throttle from settings, the
@@ -1531,12 +1486,13 @@ impl VidCraftApp {
         self.hover_thumbnail = None;
         self.overlay_thumbnail = None;
         self.hd_thumbnail = None;
-        self.hover_bucket = None;
         self.seek_handoff = None;
-        // Thumbnails of the previous file are useless now: stop its preload
-        // and start the new one once the duration is known.
+        // New media: drop the old storyboard and start generating once the
+        // duration is known.
+        self.storyboard.reset();
+        self.storyboard_pending = true;
+        // Legacy service still owns the HD hold path until S4.
         self.thumbnails.clear_preload();
-        self.preload_pending = true;
     }
 
     /// Apply the selection rules to the current track list.
@@ -1744,6 +1700,8 @@ impl eframe::App for VidCraftApp {
         }
         // Thumbnail decoder results arrive asynchronously.
         self.thumbnails.poll(ui.ctx());
+        // Storyboard frames arrive from ffmpeg; upload a bounded number.
+        self.storyboard.poll(ui.ctx());
         let mut events_time = events_start.elapsed();
         // A new file was loaded: apply its saved subtitle choice, delay and
         // encoding, then resolve the default track.
@@ -1757,6 +1715,7 @@ impl eframe::App for VidCraftApp {
             self.refresh_subtitle_ui();
         }
         self.check_resume();
+        self.pump_storyboard();
         self.pump_thumbnail_preload(ui.ctx());
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
