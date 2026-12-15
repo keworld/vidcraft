@@ -335,12 +335,9 @@ fn run(
     });
 }
 
-/// Half of the window decoded around a demanded position.
-const DEMAND_HALF_WINDOW_S: f64 = 5.0;
-
 /// Decoder threads of the background sequential pass. Measured on 1080p:
 /// 1 thread 1909 ms, 2 threads 1316 ms (-31 %), 4 threads 1134 ms. Two leaves
-/// room for playback. The demand window stays single-threaded.
+/// room for playback. The demand decoders stay single-threaded.
 const FINE_PASS_THREADS: usize = 2;
 
 /// Serves the hovered window first: the user is looking there.
@@ -358,8 +355,14 @@ fn demand_worker(
     }
 }
 
-/// Decode a window around `center` and emit every frame on the fixed grid,
-/// mapped by the real PTS printed by showinfo (exact even when seeking).
+/// Range decoded ahead of the cursor.
+const DEMAND_AHEAD_S: f64 = 10.0;
+
+/// Serves the hovered area with one decoder: seek to the cursor itself with
+/// `-noaccurate_seek` (start at the nearest keyframe, no decode-and-discard),
+/// so the cursor frame arrives as early as possible and the frames between
+/// that keyframe and the cursor are kept for free. H.264 cannot be decoded
+/// backwards, so a second "previous" decoder would only contend for CPU.
 fn extract_window(
     context: &DecodeContext,
     center: f64,
@@ -367,8 +370,32 @@ fn extract_window(
     results: &Sender<GeneratedFrame>,
     cancel: &AtomicBool,
 ) {
-    let start = (center - DEMAND_HALF_WINDOW_S).max(0.0);
-    let end = center + DEMAND_HALF_WINDOW_S;
+    decode_range(
+        context,
+        center,
+        center + DEMAND_AHEAD_S,
+        center,
+        demand,
+        results,
+        cancel,
+    );
+}
+
+/// Decode from `start` (keyframe before it) to `end` and emit frames on the
+/// fixed grid, mapped by the real PTS printed by showinfo (exact even when
+/// seeking).
+fn decode_range(
+    context: &DecodeContext,
+    start: f64,
+    end: f64,
+    center: f64,
+    demand: &Demand,
+    results: &Sender<GeneratedFrame>,
+    cancel: &AtomicBool,
+) {
+    if end <= start {
+        return;
+    }
     let args = window_args(&context.path, start, context.width, context.height);
     let Some(mut child) = spawn_ffmpeg_with_stderr(&args) else {
         return;
@@ -405,6 +432,9 @@ fn extract_window(
         let Ok(pts) = pts_receiver.recv() else {
             break;
         };
+        if pts > end + 1e-3 {
+            break;
+        }
         let Some(slot) = slot_for_pts(pts, context.layout.slot_count) else {
             continue;
         };
@@ -415,9 +445,6 @@ fn extract_window(
             height: context.height,
             frame: Frame { data },
         });
-        if pts >= end {
-            break;
-        }
     }
     stop(child);
     if let Some(reader) = reader {
@@ -459,6 +486,8 @@ pub fn window_args(input: &str, start_s: f64, width: usize, height: usize) -> Ve
         "info",
         "-threads",
         "1",
+        // Start at the nearest keyframe instead of decoding and discarding.
+        "-noaccurate_seek",
         "-ss",
         &format!("{start_s:.3}"),
         "-copyts",
@@ -625,6 +654,7 @@ mod tests {
         let args = window_args("/media/movie.mkv", 8.0, 160, 90);
         assert!(args.windows(2).any(|pair| pair == ["-ss", "8.000"]));
         assert!(args.contains(&"-copyts".to_string()));
+        assert!(args.contains(&"-noaccurate_seek".to_string()));
         let filter = args
             .windows(2)
             .find(|pair| pair[0] == "-vf")
