@@ -88,11 +88,9 @@ pub fn coarse_args(input: &str, time_s: f64, width: usize, height: usize) -> Vec
         "error",
         "-threads",
         "1",
-        "-noaccurate_seek",
+        // Exact seek: the frame must be the one at the requested time.
         "-ss",
         &format!("{time_s:.3}"),
-        "-skip_frame",
-        "nokey",
         "-i",
         &format!("file:{input}"),
         "-map",
@@ -126,8 +124,6 @@ pub fn fine_args(input: &str, interval_ms: u64, width: usize, height: usize) -> 
         "error",
         "-threads",
         "1",
-        "-skip_frame",
-        "nokey",
         "-i",
         &format!("file:{input}"),
         "-map",
@@ -308,13 +304,14 @@ mod tests {
         let args = coarse_args("/media/movie.mkv", 12.5, 160, 90);
         assert_eq!(args[0], "-nostdin");
         assert!(args.windows(2).any(|pair| pair == ["-ss", "12.500"]));
-        assert!(args.windows(2).any(|pair| pair == ["-skip_frame", "nokey"]));
         assert!(args.windows(2).any(|pair| pair == ["-frames:v", "1"]));
+        // Exact seek: no keyframe-only flags.
+        assert!(!args.contains(&"-noaccurate_seek".to_string()));
+        assert!(!args.contains(&"-skip_frame".to_string()));
         assert!(args.contains(&"file:/media/movie.mkv".to_string()));
         assert!(args.windows(2).any(|pair| pair == ["-f", "rawvideo"]));
         assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "rgba"]));
         assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-        assert!(args.contains(&"-noaccurate_seek".to_string()));
         // No shell, one input.
         assert!(args.iter().all(|arg| !arg.contains(';')));
         assert_eq!(args.iter().filter(|arg| *arg == "-i").count(), 1);
@@ -322,14 +319,14 @@ mod tests {
 
     #[test]
     fn fine_args_use_the_interval() {
-        let args = fine_args("/media/movie.mkv", 12_000, 160, 90);
-        assert!(args.windows(2).any(|pair| pair == ["-skip_frame", "nokey"]));
+        let args = fine_args("/media/movie.mkv", 200, 160, 90);
+        assert!(!args.contains(&"-skip_frame".to_string()), "every frame is decoded");
         let filter = args
             .windows(2)
             .find(|pair| pair[0] == "-vf")
             .map(|pair| pair[1].clone())
             .unwrap();
-        assert!(filter.starts_with("fps=1/12.000,"));
+        assert!(filter.starts_with("fps=1/0.200,"));
         assert!(filter.contains("scale=160:90"));
         // No per-point seek in the sequential pass.
         assert!(!args.contains(&"-ss".to_string()));

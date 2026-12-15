@@ -5,10 +5,13 @@ pub const THUMB_W: usize = 160;
 pub const THUMB_H: usize = 90;
 /// Raw RGBA size of one thumbnail.
 pub const FRAME_BYTES: usize = THUMB_W * THUMB_H * 4;
-/// Maximum slots kept in RAM (1200 * 160 * 90 * 4 = ~69 MB worst case).
-pub const MAX_SLOTS: usize = 1200;
-/// Minimum spacing between two thumbnails (finer seek granularity).
-pub const MIN_INTERVAL_MS: u64 = 500;
+/// Thumbnails per second of video: FIXED for every media, so seek precision
+/// never depends on duration. 5/s (one every 200 ms) is the comfort point:
+/// consecutive images stay clearly related while scrubbing, and 10/s merely
+/// doubles memory and generation cost for little perceptual gain.
+pub const FRAMES_PER_SECOND: u32 = 5;
+/// Spacing between two thumbnails, derived from the fixed rate.
+pub const INTERVAL_MS: u64 = 1000 / FRAMES_PER_SECOND as u64;
 /// Representative slots of the fast coarse pass.
 pub const COARSE_POINTS: usize = 100;
 
@@ -21,17 +24,17 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// At most `MAX_SLOTS` slots, at least `MIN_INTERVAL_MS` apart.
+    /// One slot every [`INTERVAL_MS`], for as long as the media lasts.
+    /// No RAM budget: a 2 h movie is ~36 000 frames (~2 GB at 160x90 RGBA).
     pub fn for_duration(duration_ms: u64) -> Self {
         let duration_ms = duration_ms.max(1);
-        let interval_ms = ((duration_ms as usize).div_ceil(MAX_SLOTS))
-            .max(MIN_INTERVAL_MS as usize) as u64;
-        let slot_count = ((duration_ms as usize).div_ceil(interval_ms as usize))
-            .clamp(1, MAX_SLOTS);
+        let slot_count = (duration_ms as usize)
+            .div_ceil(INTERVAL_MS as usize)
+            .max(1);
         Self {
             duration_ms,
             slot_count,
-            interval_ms,
+            interval_ms: INTERVAL_MS,
         }
     }
 
@@ -41,10 +44,11 @@ impl Layout {
         ((ms / self.interval_ms) as usize).min(self.slot_count - 1)
     }
 
-    /// Representative (middle) time of a slot, clamped to the duration.
+    /// Start time of a slot: exactly the time the generated frame belongs to,
+    /// so seeking there shows the very frame the thumbnail came from.
     pub fn time_for_slot(&self, slot: usize) -> f64 {
         let slot = slot.min(self.slot_count - 1);
-        let ms = ((slot as u64) * self.interval_ms + self.interval_ms / 2).min(self.duration_ms);
+        let ms = ((slot as u64) * self.interval_ms).min(self.duration_ms);
         ms as f64 / 1000.0
     }
 }
@@ -97,25 +101,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_is_bounded_and_spaced() {
-        // Short media: minimum spacing, slots from the duration.
+    fn layout_is_a_fixed_rate_for_every_media() {
+        // Fixed 5 frames per second, whatever the duration.
         let short = Layout::for_duration(5 * 60 * 1000);
-        assert_eq!(short.interval_ms, MIN_INTERVAL_MS);
-        assert_eq!(short.slot_count, 600);
-        // Ten minutes already fills every slot at half a second.
+        assert_eq!(short.interval_ms, INTERVAL_MS);
+        assert_eq!(short.slot_count, 5 * 60 * 5);
         let long = Layout::for_duration(10 * 60 * 1000);
-        assert_eq!(long.slot_count, MAX_SLOTS);
-        assert_eq!(long.interval_ms, 500);
-        // Two hours: capped at MAX_SLOTS.
+        assert_eq!(long.interval_ms, INTERVAL_MS);
+        assert_eq!(long.slot_count, 10 * 60 * 5);
+        // Two hours: no cap, ~2 GB of frames by policy (no RAM budget).
         let movie = Layout::for_duration(2 * 60 * 60 * 1000);
-        assert_eq!(movie.slot_count, MAX_SLOTS);
-        assert_eq!(movie.interval_ms, 6_000);
+        assert_eq!(movie.slot_count, 2 * 60 * 60 * 5);
+        assert_eq!(movie.interval_ms, INTERVAL_MS);
         // Degenerate durations still give one usable slot.
         let tiny = Layout::for_duration(0);
         assert_eq!(tiny.slot_count, 1);
-        assert_eq!(tiny.interval_ms, MIN_INTERVAL_MS);
-        // Memory bound (checked at compile time): < 70 MB worst case.
-        const { assert!(MAX_SLOTS * FRAME_BYTES <= 70 * 1024 * 1024) };
+        assert_eq!(tiny.interval_ms, INTERVAL_MS);
     }
 
     #[test]
@@ -162,9 +163,10 @@ mod tests {
         // The middle is first, then the quarter points.
         assert_eq!(&order[..3], &[4, 2, 6]);
         // A large layout is covered early: the first 16 points span the video.
-        let order = bisection_order(MAX_SLOTS);
+        let slots = Layout::for_duration(2 * 60 * 60 * 1000).slot_count;
+        let order = bisection_order(slots);
         let first: Vec<usize> = order[..16].to_vec();
         let spread = first.iter().max().unwrap() - first.iter().min().unwrap();
-        assert!(spread >= MAX_SLOTS / 2, "spread = {spread}");
+        assert!(spread >= slots / 2, "spread = {spread}");
     }
 }

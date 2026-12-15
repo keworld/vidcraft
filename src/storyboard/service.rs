@@ -1,31 +1,36 @@
-//! In-memory storyboard service: RAM-only slot textures of the active media,
-//! fed by the background ffmpeg generator. Hover is an O(1) lookup - no decode,
-//! seek or file read ever happens on the hover path. Nothing is written to disk.
+//! In-memory storyboard service: every frame of the active media is kept in
+//! RAM (no RAM budget by policy), while only a small window of GPU textures is
+//! uploaded around the pointer. Hover is a slot lookup - no decode, seek or
+//! file IO ever happens on the hover path. Nothing is written to disk.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use egui::TextureHandle;
 
-use super::generator::{GenerateRequest, GeneratedFrame, Generator};
+use super::generator::{Frame, GenerateRequest, GeneratedFrame, Generator};
 use super::map::Layout;
 
 /// Media generation: results from an older generation are ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Generation(pub u64);
 
-/// One loaded slot: the pixels live in the egui texture (GPU), not in RAM.
-#[derive(Clone)]
-pub struct SlotTexture {
-    pub texture: TextureHandle,
-}
+/// GPU textures kept uploaded at once (the frames themselves all stay in RAM,
+/// so this only bounds VRAM, not the storyboard).
+const TEXTURE_WINDOW: usize = 128;
 
-/// RAM-only slots of the active media.
+/// How many generated frames are stored per UI frame (bounded memcpy work).
+const RESULT_BUDGET: usize = 64;
+
+/// RAM-only frame store of the active media.
 #[derive(Default)]
 pub struct StoryboardBuffer {
     generation: Generation,
     media_key: Option<String>,
     layout: Option<Layout>,
-    slots: Vec<Option<SlotTexture>>,
+    frame_size: Option<(usize, usize)>,
+    slots: Vec<Option<Frame>>,
+    loaded: usize,
 }
 
 impl StoryboardBuffer {
@@ -33,12 +38,14 @@ impl StoryboardBuffer {
         Self::default()
     }
 
-    /// Start a new media/generation, dropping every slot.
+    /// Start a new media/generation, dropping every frame.
     pub fn reset(&mut self, media_key: String, layout: Layout, generation: Generation) {
         self.media_key = Some(media_key);
         self.layout = Some(layout);
         self.generation = generation;
+        self.frame_size = None;
         self.slots = (0..layout.slot_count).map(|_| None).collect();
+        self.loaded = 0;
     }
 
     pub fn generation(&self) -> Generation {
@@ -53,41 +60,60 @@ impl StoryboardBuffer {
         self.layout
     }
 
-    /// Store a slot texture; false when it is stale or out of range.
-    pub fn store(&mut self, generation: Generation, slot: usize, texture: SlotTexture) -> bool {
+    /// Frame pixel size of this media (all its frames share it).
+    pub fn frame_size(&self) -> Option<(usize, usize)> {
+        self.frame_size
+    }
+
+    /// Store one frame; false when it is stale (old generation) or out of range.
+    pub fn store(
+        &mut self,
+        generation: Generation,
+        slot: usize,
+        width: usize,
+        height: usize,
+        frame: Frame,
+    ) -> bool {
         if generation != self.generation {
             return false;
         }
         let Some(target) = self.slots.get_mut(slot) else {
             return false;
         };
-        *target = Some(texture);
+        if target.is_none() {
+            self.loaded += 1;
+        }
+        *target = Some(frame);
+        self.frame_size = Some((width, height));
         true
     }
 
-    pub fn texture(&self, slot: usize) -> Option<&TextureHandle> {
-        self.slots.get(slot)?.as_ref().map(|slot| &slot.texture)
+    pub fn frame(&self, slot: usize) -> Option<&Frame> {
+        self.slots.get(slot)?.as_ref()
     }
 
     pub fn loaded(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.is_some()).count()
+        self.loaded
     }
 }
 
-/// One hover hit: the representative time of the slot and its texture.
+/// One hover hit: the exact time of the slot image and its texture.
 #[derive(Clone)]
 pub struct ThumbnailHit {
     pub time: f64,
     pub texture: TextureHandle,
 }
 
-/// UI-side storyboard service: owns the buffer, the generator and its results.
+/// UI-side storyboard service: owns the RAM buffer, the generator, the results
+/// and the small GPU texture window.
 pub struct StoryboardService {
     buffer: StoryboardBuffer,
     generator: Option<Generator>,
     results: Receiver<GeneratedFrame>,
     result_tx: Sender<GeneratedFrame>,
     next_generation: u64,
+    textures: HashMap<usize, TextureHandle>,
+    texture_order: VecDeque<usize>,
 }
 
 impl StoryboardService {
@@ -99,17 +125,21 @@ impl StoryboardService {
             results,
             result_tx,
             next_generation: 0,
+            textures: HashMap::new(),
+            texture_order: VecDeque::new(),
         }
     }
 
     /// (Re)start generation for a media. The previous generator is cancelled
-    /// (killed and reaped) and every old slot is dropped.
+    /// (killed and reaped) and every old frame/texture is dropped.
     pub fn set_media(&mut self, path: &str, media_key: &str, duration_ms: u64) {
         self.generator = None;
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = Generation(self.next_generation);
         let layout = Layout::for_duration(duration_ms);
         self.buffer.reset(media_key.to_string(), layout, generation);
+        self.textures.clear();
+        self.texture_order.clear();
         while self.results.try_recv().is_ok() {}
         self.generator = Some(Generator::spawn(
             GenerateRequest {
@@ -121,50 +151,81 @@ impl StoryboardService {
         ));
     }
 
-    /// Media closed: cancel the generator and free every slot.
+    /// Media closed: cancel the generator and free every frame and texture.
     pub fn reset(&mut self) {
         self.generator = None;
         self.buffer = StoryboardBuffer::new();
+        self.textures.clear();
+        self.texture_order.clear();
         while self.results.try_recv().is_ok() {}
     }
 
-    /// Upload freshly generated frames to textures (bounded per frame so the
-    /// UI never stalls on a burst).
-    pub fn poll(&mut self, ctx: &egui::Context) {
-        const UPLOAD_BUDGET: usize = 2;
-        for _ in 0..UPLOAD_BUDGET {
+    /// Store freshly generated frames (bounded per call so the UI never
+    /// stalls on a burst).
+    pub fn poll(&mut self) {
+        for _ in 0..RESULT_BUDGET {
             let Ok(generated) = self.results.try_recv() else {
                 break;
             };
             if generated.generation != self.buffer.generation() {
                 continue;
             }
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [generated.width, generated.height],
-                &generated.frame.rgba,
-            );
-            let texture = ctx.load_texture(
-                format!("storyboard-{}", generated.slot),
-                image,
-                egui::TextureOptions::LINEAR,
-            );
             self.buffer.store(
                 generated.generation,
                 generated.slot,
-                SlotTexture { texture },
+                generated.width,
+                generated.height,
+                generated.frame,
             );
         }
     }
 
-    /// O(1) hover lookup: the texture of the slot covering `time_s`, if loaded.
-    pub fn lookup(&self, time_s: f64) -> Option<ThumbnailHit> {
+    /// Hover lookup: the image of the slot covering `time_s`, if present in
+    /// RAM. Its texture is uploaded on demand (one small upload), never a
+    /// decode or a seek.
+    pub fn lookup(&mut self, ctx: &egui::Context, time_s: f64) -> Option<ThumbnailHit> {
         let layout = self.buffer.layout()?;
         let slot = layout.slot_for_time(time_s);
-        let texture = self.buffer.texture(slot)?.clone();
+        let texture = self.texture_for_slot(ctx, slot)?;
         Some(ThumbnailHit {
             time: layout.time_for_slot(slot),
             texture,
         })
+    }
+
+    fn texture_for_slot(
+        &mut self,
+        ctx: &egui::Context,
+        slot: usize,
+    ) -> Option<TextureHandle> {
+        if let Some(texture) = self.textures.get(&slot) {
+            let texture = texture.clone();
+            self.touch(slot);
+            return Some(texture);
+        }
+        let (width, height) = self.buffer.frame_size()?;
+        let rgba = &self.buffer.frame(slot)?.rgba;
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+        let texture = ctx.load_texture(
+            format!("storyboard-{slot}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.textures.insert(slot, texture.clone());
+        self.texture_order.push_back(slot);
+        while self.texture_order.len() > TEXTURE_WINDOW {
+            if let Some(oldest) = self.texture_order.pop_front() {
+                self.textures.remove(&oldest);
+            }
+        }
+        Some(texture)
+    }
+
+    fn touch(&mut self, slot: usize) {
+        if let Some(index) = self.texture_order.iter().position(|entry| *entry == slot) {
+            self.texture_order.remove(index);
+        }
+        self.texture_order.push_back(slot);
     }
 
     pub fn loaded(&self) -> usize {
@@ -214,85 +275,91 @@ pub fn cleanup_legacy_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storyboard::generator::Frame;
     use crate::storyboard::map::{FRAME_BYTES, THUMB_H, THUMB_W};
 
     fn ctx() -> egui::Context {
         egui::Context::default()
     }
 
-    fn texture(ctx: &egui::Context, slot: usize) -> SlotTexture {
-        SlotTexture {
-            texture: ctx.load_texture(
-                format!("test-{slot}"),
-                egui::ColorImage::from_rgba_unmultiplied([THUMB_W, THUMB_H], &vec![1; FRAME_BYTES]),
-                egui::TextureOptions::NEAREST,
-            ),
+    fn frame() -> Frame {
+        Frame {
+            rgba: vec![1; FRAME_BYTES],
         }
     }
 
-    #[test]
-    fn slots_are_bounded_and_generation_guarded() {
-        let ctx = ctx();
-        let layout = Layout::for_duration(60_000);
-        let mut buffer = StoryboardBuffer::new();
-        buffer.reset("file".to_string(), layout, Generation(2));
-        assert!(buffer.store(Generation(2), 0, texture(&ctx, 0)));
-        assert_eq!(buffer.loaded(), 1);
-        assert!(buffer.texture(0).is_some());
-        // Old generation and out-of-range are rejected.
-        assert!(!buffer.store(Generation(1), 1, texture(&ctx, 1)));
-        assert!(!buffer.store(Generation(2), layout.slot_count, texture(&ctx, 2)));
-        assert_eq!(buffer.loaded(), 1);
-        buffer.reset("other".to_string(), layout, Generation(3));
-        assert_eq!(buffer.loaded(), 0);
-    }
-
-    #[test]
-    fn lookup_is_slot_based() {
-        let ctx = ctx();
-        let layout = Layout::for_duration(100_000);
-        let mut service = StoryboardService::new();
-        service.buffer.reset("file".to_string(), layout, Generation(1));
-        assert!(service.lookup(10.0).is_none());
-        service
-            .buffer
-            .store(Generation(1), 3, texture(&ctx, 3));
-        let hit = service.lookup(layout.time_for_slot(3)).unwrap();
-        assert_eq!(hit.time, layout.time_for_slot(3));
-    }
-
-    #[test]
-    fn poll_uploads_with_a_budget_and_ignores_stale_generations() {
-        let ctx = ctx();
-        let layout = Layout::for_duration(100_000);
-        let mut service = StoryboardService::new();
-        service.buffer.reset("file".to_string(), layout, Generation(2));
-        let frame = || Frame {
-            rgba: vec![0; FRAME_BYTES],
-        };
-        for slot in 0..4 {
-            let _ = service.result_tx.send(GeneratedFrame {
-                generation: Generation(2),
-                slot,
-                width: THUMB_W,
-                height: THUMB_H,
-                frame: frame(),
-            });
-        }
-        let _ = service.result_tx.send(GeneratedFrame {
-            generation: Generation(1),
-            slot: 9,
+    fn generated(generation: Generation, slot: usize) -> GeneratedFrame {
+        GeneratedFrame {
+            generation,
+            slot,
             width: THUMB_W,
             height: THUMB_H,
             frame: frame(),
-        });
-        service.poll(&ctx);
-        assert_eq!(service.loaded(), 2, "two uploads per poll");
-        service.poll(&ctx);
+        }
+    }
+
+    #[test]
+    fn frames_are_bounded_and_generation_guarded() {
+        let layout = Layout::for_duration(60_000);
+        let mut buffer = StoryboardBuffer::new();
+        buffer.reset("file".to_string(), layout, Generation(2));
+        assert!(buffer.store(Generation(2), 0, THUMB_W, THUMB_H, frame()));
+        assert_eq!(buffer.loaded(), 1);
+        assert!(buffer.frame(0).is_some());
+        // Old generation and out-of-range are rejected.
+        assert!(!buffer.store(Generation(1), 1, THUMB_W, THUMB_H, frame()));
+        assert!(!buffer.store(Generation(2), layout.slot_count, THUMB_W, THUMB_H, frame()));
+        assert_eq!(buffer.loaded(), 1);
+        // A new media drops everything.
+        buffer.reset("other".to_string(), layout, Generation(3));
+        assert_eq!(buffer.loaded(), 0);
+        assert!(buffer.frame(0).is_none());
+    }
+
+    #[test]
+    fn lookup_is_a_ram_slot_with_an_on_demand_texture() {
+        let ctx = ctx();
+        let layout = Layout::for_duration(10_000);
+        let mut service = StoryboardService::new();
+        service.buffer.reset("file".to_string(), layout, Generation(1));
+        // Nothing loaded -> no hit and no texture.
+        assert!(service.lookup(&ctx, 1.0).is_none());
+        service.buffer.store(Generation(1), 3, THUMB_W, THUMB_H, frame());
+        let hit = service.lookup(&ctx, layout.time_for_slot(3)).unwrap();
+        assert_eq!(hit.time, layout.time_for_slot(3));
+        // The second lookup reuses the uploaded texture.
+        let again = service.lookup(&ctx, layout.time_for_slot(3)).unwrap();
+        assert_eq!(hit.texture.id(), again.texture.id());
+    }
+
+    #[test]
+    fn only_a_texture_window_is_kept_on_the_gpu() {
+        let ctx = ctx();
+        let layout = Layout::for_duration(120_000);
+        let mut service = StoryboardService::new();
+        service.buffer.reset("file".to_string(), layout, Generation(1));
+        for slot in 0..(TEXTURE_WINDOW + 20).min(layout.slot_count) {
+            service.buffer.store(Generation(1), slot, THUMB_W, THUMB_H, frame());
+        }
+        for slot in 0..(TEXTURE_WINDOW + 20).min(layout.slot_count) {
+            assert!(service.lookup(&ctx, layout.time_for_slot(slot)).is_some());
+        }
+        assert!(service.textures.len() <= TEXTURE_WINDOW);
+        // Frames themselves are never evicted (no RAM budget).
+        assert_eq!(service.loaded(), (TEXTURE_WINDOW + 20).min(layout.slot_count));
+    }
+
+    #[test]
+    fn poll_stores_frames_with_a_budget_and_ignores_stale_generations() {
+        let layout = Layout::for_duration(10_000);
+        let mut service = StoryboardService::new();
+        service.buffer.reset("file".to_string(), layout, Generation(2));
+        for slot in 0..4 {
+            let _ = service.result_tx.send(generated(Generation(2), slot));
+        }
+        let _ = service.result_tx.send(generated(Generation(1), 9));
+        service.poll();
         assert_eq!(service.loaded(), 4);
         // The stale generation never lands.
-        service.poll(&ctx);
         assert_eq!(service.loaded(), 4);
     }
 

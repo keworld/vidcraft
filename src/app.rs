@@ -1017,13 +1017,13 @@ impl VidCraftApp {
             })
             .unwrap_or_else(|| self.player.position());
         let show_remaining = self.ui_state.bool(ui_state::SHOW_REMAINING);
-        // The storyboard lookup is by time, so a hit is always current.
+        // WYSIWYG: the hit time is exactly where a click will seek, so it is
+        // always the current image.
         let tooltip_image = self
             .hover_thumbnail
             .as_ref()
             .map(|hit| seek_bar::TooltipImage {
                 time: hit.time,
-                // A storyboard hit is looked up by time: always current.
                 current: true,
                 texture: &hit.texture,
             });
@@ -1081,10 +1081,10 @@ impl VidCraftApp {
         // Hover and scrub are pure RAM lookups: the storyboard owns all
         // decoding, so nothing is requested from the UI thread here.
         if let Some(preview) = output.preview {
-            self.overlay_thumbnail = self.storyboard.lookup(preview.time);
+            self.overlay_thumbnail = self.storyboard.lookup(ui.ctx(), preview.time);
         }
         if let Some(time) = output.cursor_time {
-            self.hover_thumbnail = self.storyboard.lookup(time);
+            self.hover_thumbnail = self.storyboard.lookup(ui.ctx(), time);
         }
         if self.seek_bar.is_dragging() {
             // Contract: dragging shows the SAME image in tooltip and overlay.
@@ -1095,6 +1095,16 @@ impl VidCraftApp {
         }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
+            // WYSIWYG: a scrub release goes exactly to the image the overlay
+            // showed, never to a nearby cursor coordinate.
+            let target = if output.drag_released || output.wheel_released {
+                self.overlay_thumbnail
+                    .as_ref()
+                    .map(|hit| hit.time)
+                    .unwrap_or(target)
+            } else {
+                target
+            };
             self.seek_to_exact(target);
             if output.drag_released || output.wheel_released {
                 let resume = self.scrub_resume.take().unwrap_or(false);
@@ -1626,7 +1636,7 @@ impl eframe::App for VidCraftApp {
         }
         // Thumbnail decoder results arrive asynchronously.
         // Storyboard frames arrive from ffmpeg; upload a bounded number.
-        self.storyboard.poll(ui.ctx());
+        self.storyboard.poll();
         let mut events_time = events_start.elapsed();
         // A new file was loaded: apply its saved subtitle choice, delay and
         // encoding, then resolve the default track.
