@@ -43,33 +43,49 @@ pub struct GenerateRequest {
 /// scheduling: it is served before any background work.
 #[derive(Debug, Default)]
 struct Demand {
-    time: Mutex<Option<f64>>,
+    state: Mutex<DemandState>,
     wake: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct DemandState {
+    time: Option<f64>,
+    /// Set under the same lock as the condvar: no lost wake-up on shutdown.
+    cancelled: bool,
 }
 
 impl Demand {
     fn set(&self, time: f64) {
-        if let Ok(mut slot) = self.time.lock() {
-            *slot = Some(time);
+        if let Ok(mut state) = self.state.lock() {
+            state.time = Some(time);
             self.wake.notify_all();
         }
     }
 
     fn peek(&self) -> Option<f64> {
-        self.time.lock().ok().and_then(|slot| *slot)
+        self.state.lock().ok().and_then(|state| state.time)
     }
 
-    /// Block until a demand arrives (or the generator is cancelled).
-    fn wait(&self, cancel: &AtomicBool) -> Option<f64> {
-        let mut slot = self.time.lock().ok()?;
+    /// Wake the worker and make it exit. Must be called before joining the
+    /// generator thread, or the waiter would never wake up.
+    fn cancel(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.cancelled = true;
+            self.wake.notify_all();
+        }
+    }
+
+    /// Block until a demand arrives or the generator is cancelled.
+    fn wait(&self) -> Option<f64> {
+        let mut state = self.state.lock().ok()?;
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if state.cancelled {
                 return None;
             }
-            if let Some(time) = slot.take() {
+            if let Some(time) = state.time.take() {
                 return Some(time);
             }
-            slot = self.wake.wait(slot).ok()?;
+            state = self.wake.wait(state).ok()?;
         }
     }
 }
@@ -106,6 +122,8 @@ impl Generator {
     /// Ask the thread to stop and wait for the child to be reaped.
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        // Wake the demand worker: it may be parked on the condvar.
+        self.demand.cancel();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -279,7 +297,7 @@ fn demand_worker(
     cancel: &AtomicBool,
 ) {
     while !cancel.load(Ordering::Relaxed) {
-        let Some(center) = demand.wait(cancel) else {
+        let Some(center) = demand.wait() else {
             return;
         };
         extract_window(context, center, demand, results, cancel);
@@ -490,6 +508,25 @@ mod tests {
         assert!(!args.contains(&"-ss".to_string()));
     }
 
+
+    #[test]
+    fn cancelling_demand_wakes_a_parked_worker() {
+        // Regression: cancel() joined the generator while the demand worker
+        // was parked on the condvar forever -> UI deadlock on media change.
+        let demand = Arc::new(Demand::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = demand.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(waiter.wait());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        demand.cancel();
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(None),
+            "the waiter must wake and exit on cancel"
+        );
+    }
 
     #[test]
     fn showinfo_pts_are_parsed() {
