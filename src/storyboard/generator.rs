@@ -210,44 +210,114 @@ fn stop(mut child: Child) {
     let _ = child.wait();
 }
 
+/// Shared inputs of one generation run (keeps helpers small).
+struct DecodeContext {
+    path: String,
+    layout: Layout,
+    generation: Generation,
+    width: usize,
+    height: usize,
+}
+
 fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<AtomicBool>) {
     let Some(display_aspect) = probe_display_aspect(&request.path) else {
         // Unusable media/ffprobe: stop quietly, no fallback decode.
         return;
     };
     let (width, height) = frame_size_for(display_aspect);
-    let frame_bytes = width * height * 4;
-    let layout = request.layout;
-    for slot in coarse_slots(layout.slot_count) {
-        if cancel.load(Ordering::Relaxed) {
-            return;
+    let context = DecodeContext {
+        path: request.path,
+        layout: request.layout,
+        generation: request.generation,
+        width,
+        height,
+    };
+    // Warm-up order: the dense sequential pass starts immediately (the first
+    // minute is populated within seconds at ~10x realtime) while a couple of
+    // coarse workers spread key points over the whole timeline.
+    let slots = coarse_slots(context.layout.slot_count);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        {
+            let context = &context;
+            let results = results.clone();
+            let cancel = cancel.clone();
+            scope.spawn(move || fine_pass(context, &results, &cancel));
         }
-        let args = coarse_args(&request.path, layout.time_for_slot(slot), width, height);
-        let Some(mut child) = spawn_ffmpeg(&args) else {
-            return;
-        };
-        let Some(stdout) = child.stdout.take() else {
-            stop(child);
-            return;
-        };
-        let mut rgba = vec![0u8; frame_bytes];
-        let read = BufReader::new(stdout).read_exact(&mut rgba).is_ok();
-        stop(child);
-        if read && !cancel.load(Ordering::Relaxed) {
-            let _ = results.send(GeneratedFrame {
-                generation: request.generation,
-                slot,
-                width,
-                height,
-                frame: Frame { rgba },
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(2)
+            .saturating_sub(2)
+            .clamp(1, COARSE_WORKERS_MAX);
+        for _ in 0..workers {
+            let context = &context;
+            let results = results.clone();
+            let cancel = cancel.clone();
+            let slots = &slots;
+            let next = &next;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(index).copied() else {
+                    break;
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                extract_point(context, slot, &results, &cancel);
             });
         }
-    }
+    });
+}
 
-    if cancel.load(Ordering::Relaxed) {
+/// Cap for coarse workers (the sequential pass already keeps a core busy).
+const COARSE_WORKERS_MAX: usize = 2;
+
+/// One exact key point: spawn a short ffmpeg, read one RGBA frame, reap it.
+fn extract_point(
+    context: &DecodeContext,
+    slot: usize,
+    results: &Sender<GeneratedFrame>,
+    cancel: &AtomicBool,
+) {
+    let args = coarse_args(
+        &context.path,
+        context.layout.time_for_slot(slot),
+        context.width,
+        context.height,
+    );
+    let Some(mut child) = spawn_ffmpeg(&args) else {
         return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        stop(child);
+        return;
+    };
+    let mut rgba = vec![0u8; context.width * context.height * 4];
+    let read = BufReader::new(stdout).read_exact(&mut rgba).is_ok();
+    stop(child);
+    if read && !cancel.load(Ordering::Relaxed) {
+        let _ = results.send(GeneratedFrame {
+            generation: context.generation,
+            slot,
+            width: context.width,
+            height: context.height,
+            frame: Frame { rgba },
+        });
     }
-    let args = fine_args(&request.path, layout.interval_ms, width, height);
+}
+
+/// Dense sequential pass: every frame at the fixed rate, slot by slot.
+fn fine_pass(
+    context: &DecodeContext,
+    results: &Sender<GeneratedFrame>,
+    cancel: &AtomicBool,
+) {
+    let args = fine_args(
+        &context.path,
+        context.layout.interval_ms,
+        context.width,
+        context.height,
+    );
     let Some(mut child) = spawn_ffmpeg(&args) else {
         return;
     };
@@ -256,8 +326,8 @@ fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<At
         return;
     };
     let mut reader = BufReader::new(stdout);
-    let mut rgba = vec![0u8; frame_bytes];
-    for slot in 0..layout.slot_count {
+    let mut rgba = vec![0u8; context.width * context.height * 4];
+    for slot in 0..context.layout.slot_count {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -265,10 +335,10 @@ fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<At
             break;
         }
         let _ = results.send(GeneratedFrame {
-            generation: request.generation,
+            generation: context.generation,
             slot,
-            width,
-            height,
+            width: context.width,
+            height: context.height,
             frame: Frame { rgba: rgba.clone() },
         });
     }
@@ -369,6 +439,15 @@ mod tests {
         // (Bisection order is covered by the pure coarse_slots test; a
         // single-keyframe file cannot fill every coarse point.)
         assert!(first.slot < layout.slot_count);
+        // Warm-up metric: how many slots exist after 5 s.
+        let warm = std::time::Instant::now();
+        let mut count = 1;
+        while warm.elapsed() < std::time::Duration::from_secs(5) {
+            if rx.recv_timeout(std::time::Duration::from_millis(200)).is_ok() {
+                count += 1;
+            }
+        }
+        eprintln!("frames within 5 s: {count}");
         let started = std::time::Instant::now();
         generator.cancel();
         assert!(
