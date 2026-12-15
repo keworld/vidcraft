@@ -945,7 +945,11 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
     // Time (and chapter) over the image, bottom-left.
     let font = egui::FontId::monospace(12.0);
     let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
-    let text_pos = Pos2::new(rect.left() + 6.0, rect.bottom() - galley.size().y - 6.0);
+    // Time chip centered on the bottom edge of the thumbnail frame.
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x / 2.0,
+        rect.bottom() - galley.size().y - 6.0,
+    );
     painter.rect_filled(
         Rect::from_min_size(text_pos, galley.size()).expand2(egui::vec2(4.0, 2.0)),
         0.0,
