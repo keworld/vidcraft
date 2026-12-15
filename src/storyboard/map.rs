@@ -12,8 +12,6 @@ pub const FRAME_BYTES: usize = THUMB_W * THUMB_H * 4;
 pub const FRAMES_PER_SECOND: u32 = 5;
 /// Spacing between two thumbnails, derived from the fixed rate.
 pub const INTERVAL_MS: u64 = 1000 / FRAMES_PER_SECOND as u64;
-/// Representative slots of the fast coarse pass.
-pub const COARSE_POINTS: usize = 100;
 
 /// Slot layout of one media: bounded slot count and spacing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,30 +70,6 @@ pub fn frame_size_for(display_aspect: f64) -> (usize, usize) {
     }
 }
 
-/// Bisection priority order over `count` slots: middle first, then the
-/// quarters, eighths, ... so the whole timeline is covered as early as
-/// possible. Every index appears exactly once.
-pub fn bisection_order(count: usize) -> Vec<usize> {
-    let mut order = Vec::with_capacity(count);
-    if count == 0 {
-        return order;
-    }
-    let mut seen = vec![false; count];
-    let mut segments = 1usize;
-    while order.len() < count {
-        for segment in 0..segments {
-            let fraction = (segment as f64 + 0.5) / segments as f64;
-            let index = ((fraction * count as f64) as usize).min(count - 1);
-            if !seen[index] {
-                seen[index] = true;
-                order.push(index);
-            }
-        }
-        segments = segments.saturating_mul(2);
-    }
-    order
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,22 +125,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bisection_covers_everything_middle_first() {
-        assert_eq!(bisection_order(0), Vec::<usize>::new());
-        assert_eq!(bisection_order(1), vec![0]);
-        let order = bisection_order(8);
-        assert_eq!(order.len(), 8);
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, (0..8).collect::<Vec<_>>());
-        // The middle is first, then the quarter points.
-        assert_eq!(&order[..3], &[4, 2, 6]);
-        // A large layout is covered early: the first 16 points span the video.
-        let slots = Layout::for_duration(2 * 60 * 60 * 1000).slot_count;
-        let order = bisection_order(slots);
-        let first: Vec<usize> = order[..16].to_vec();
-        let spread = first.iter().max().unwrap() - first.iter().min().unwrap();
-        assert!(spread >= slots / 2, "spread = {spread}");
-    }
 }

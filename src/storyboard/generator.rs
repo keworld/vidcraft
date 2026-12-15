@@ -1,17 +1,17 @@
 //! ffmpeg-based storyboard generator: raw RGBA frames piped to RAM.
 //!
-//! One child process per coarse point (bisection order) and one sequential
-//! fine pass. Everything is cancellable between steps; the child is always
-//! killed and waited for, and stderr is null so its pipe can never fill.
+//! Two cooperating passes: a background sequential fill, and a demand-first
+//! window around whatever the user is reviewing on the seek bar. Everything is
+//! cancellable; every child is always killed and waited for.
 
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::map::{bisection_order, frame_size_for, Layout, COARSE_POINTS};
+use super::map::{frame_size_for, Layout, FRAMES_PER_SECOND};
 use super::service::Generation;
 
 /// One decoded RGBA frame (already cropped to the video aspect).
@@ -39,10 +39,46 @@ pub struct GenerateRequest {
     pub layout: Layout,
 }
 
+/// Latest position the user is reviewing on the seek bar. Demand-first
+/// scheduling: it is served before any background work.
+#[derive(Debug, Default)]
+struct Demand {
+    time: Mutex<Option<f64>>,
+    wake: Condvar,
+}
+
+impl Demand {
+    fn set(&self, time: f64) {
+        if let Ok(mut slot) = self.time.lock() {
+            *slot = Some(time);
+            self.wake.notify_all();
+        }
+    }
+
+    fn peek(&self) -> Option<f64> {
+        self.time.lock().ok().and_then(|slot| *slot)
+    }
+
+    /// Block until a demand arrives (or the generator is cancelled).
+    fn wait(&self, cancel: &AtomicBool) -> Option<f64> {
+        let mut slot = self.time.lock().ok()?;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(time) = slot.take() {
+                return Some(time);
+            }
+            slot = self.wake.wait(slot).ok()?;
+        }
+    }
+}
+
 /// Running generator: cancels and joins on drop.
 #[derive(Debug)]
 pub struct Generator {
     cancel: Arc<AtomicBool>,
+    demand: Arc<Demand>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -50,12 +86,21 @@ impl Generator {
     /// Spawn the generation thread; frames are sent through `results`.
     pub fn spawn(request: GenerateRequest, results: Sender<GeneratedFrame>) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let demand = Arc::new(Demand::default());
         let thread_cancel = cancel.clone();
-        let handle = thread::spawn(move || run(request, results, thread_cancel));
+        let thread_demand = demand.clone();
+        let handle = thread::spawn(move || run(request, results, thread_cancel, thread_demand));
         Self {
             cancel,
+            demand,
             handle: Some(handle),
         }
+    }
+
+    /// Ask for the frames around a position the user is reviewing: served
+    /// before any background work (latest demand wins).
+    pub fn demand(&self, time_s: f64) {
+        self.demand.set(time_s);
     }
 
     /// Ask the thread to stop and wait for the child to be reaped.
@@ -77,40 +122,6 @@ impl Drop for Generator {
 /// video aspect. No padding - black bars are the display frame's job.
 pub fn scale_filter(width: usize, height: usize) -> String {
     format!("scale=iw*sar:ih,setsar=1,scale={width}:{height}")
-}
-
-/// ffmpeg arguments for one coarse point: one RGBA frame on stdout.
-pub fn coarse_args(input: &str, time_s: f64, width: usize, height: usize) -> Vec<String> {
-    [
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-threads",
-        "1",
-        // Exact seek: the frame must be the one at the requested time.
-        "-ss",
-        &format!("{time_s:.3}"),
-        "-i",
-        &format!("file:{input}"),
-        "-map",
-        "0:v:0",
-        "-an",
-        "-sn",
-        "-dn",
-        "-frames:v",
-        "1",
-        "-vf",
-        &scale_filter(width, height),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "pipe:1",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
 }
 
 /// ffmpeg arguments for the sequential fine pass (keyframes only).
@@ -185,21 +196,22 @@ pub fn parse_probe_csv(text: &str) -> Option<f64> {
     Some(width * sar / height)
 }
 
-/// Coarse slots: bisection order, capped at [`COARSE_POINTS`].
-pub fn coarse_slots(slot_count: usize) -> Vec<usize> {
-    bisection_order(slot_count)
-        .into_iter()
-        .take(COARSE_POINTS)
-        .collect()
+fn spawn_ffmpeg(args: &[String]) -> Option<Child> {
+    // stderr null: never leave an unread pipe behind (deadlock risk).
+    spawn_ffmpeg_stream(args, Stdio::null())
 }
 
-fn spawn_ffmpeg(args: &[String]) -> Option<Child> {
+/// Like [`spawn_ffmpeg`], but stderr is piped for the showinfo PTS stream.
+fn spawn_ffmpeg_with_stderr(args: &[String]) -> Option<Child> {
+    spawn_ffmpeg_stream(args, Stdio::piped())
+}
+
+fn spawn_ffmpeg_stream(args: &[String], stderr: Stdio) -> Option<Child> {
     Command::new("ffmpeg")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        // Never leave an unread pipe behind (deadlock risk).
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .ok()
 }
@@ -219,7 +231,12 @@ struct DecodeContext {
     height: usize,
 }
 
-fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<AtomicBool>) {
+fn run(
+    request: GenerateRequest,
+    results: Sender<GeneratedFrame>,
+    cancel: Arc<AtomicBool>,
+    demand: Arc<Demand>,
+) {
     let Some(display_aspect) = probe_display_aspect(&request.path) else {
         // Unusable media/ffprobe: stop quietly, no fallback decode.
         return;
@@ -232,11 +249,8 @@ fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<At
         width,
         height,
     };
-    // Warm-up order: the dense sequential pass starts immediately (the first
-    // minute is populated within seconds at ~10x realtime) while a couple of
-    // coarse workers spread key points over the whole timeline.
-    let slots = coarse_slots(context.layout.slot_count);
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    // The background fill runs all the time; the demand worker preempts it
+    // whenever the user looks somewhere on the seek bar.
     std::thread::scope(|scope| {
         {
             let context = &context;
@@ -244,66 +258,157 @@ fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<At
             let cancel = cancel.clone();
             scope.spawn(move || fine_pass(context, &results, &cancel));
         }
-        let workers = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(2)
-            .saturating_sub(2)
-            .clamp(1, COARSE_WORKERS_MAX);
-        for _ in 0..workers {
+        {
             let context = &context;
+            let demand = &demand;
             let results = results.clone();
             let cancel = cancel.clone();
-            let slots = &slots;
-            let next = &next;
-            scope.spawn(move || loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(slot) = slots.get(index).copied() else {
-                    break;
-                };
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                extract_point(context, slot, &results, &cancel);
-            });
+            scope.spawn(move || demand_worker(context, demand, &results, &cancel));
         }
     });
 }
 
-/// Cap for coarse workers (the sequential pass already keeps a core busy).
-const COARSE_WORKERS_MAX: usize = 2;
+/// Half of the window decoded around a demanded position.
+const DEMAND_HALF_WINDOW_S: f64 = 5.0;
 
-/// One exact key point: spawn a short ffmpeg, read one RGBA frame, reap it.
-fn extract_point(
+/// Serves the hovered window first: the user is looking there.
+fn demand_worker(
     context: &DecodeContext,
-    slot: usize,
+    demand: &Demand,
     results: &Sender<GeneratedFrame>,
     cancel: &AtomicBool,
 ) {
-    let args = coarse_args(
-        &context.path,
-        context.layout.time_for_slot(slot),
-        context.width,
-        context.height,
-    );
-    let Some(mut child) = spawn_ffmpeg(&args) else {
+    while !cancel.load(Ordering::Relaxed) {
+        let Some(center) = demand.wait(cancel) else {
+            return;
+        };
+        extract_window(context, center, demand, results, cancel);
+    }
+}
+
+/// Decode a window around `center` and emit every frame on the fixed grid,
+/// mapped by the real PTS printed by showinfo (exact even when seeking).
+fn extract_window(
+    context: &DecodeContext,
+    center: f64,
+    demand: &Demand,
+    results: &Sender<GeneratedFrame>,
+    cancel: &AtomicBool,
+) {
+    let start = (center - DEMAND_HALF_WINDOW_S).max(0.0);
+    let end = center + DEMAND_HALF_WINDOW_S;
+    let args = window_args(&context.path, start, context.width, context.height);
+    let Some(mut child) = spawn_ffmpeg_with_stderr(&args) else {
         return;
     };
     let Some(stdout) = child.stdout.take() else {
         stop(child);
         return;
     };
+    let (pts_sender, pts_receiver) = std::sync::mpsc::channel();
+    let reader = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(pts) = parse_showinfo_pts(&line) {
+                    if pts_sender.send(pts).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    });
+    let mut stdout = BufReader::new(stdout);
     let mut rgba = vec![0u8; context.width * context.height * 4];
-    let read = BufReader::new(stdout).read_exact(&mut rgba).is_ok();
-    stop(child);
-    if read && !cancel.load(Ordering::Relaxed) {
+    loop {
+        if cancel.load(Ordering::Relaxed)
+            || demand
+                .peek()
+                .is_some_and(|next| (next - center).abs() > 1e-6)
+        {
+            break;
+        }
+        if stdout.read_exact(&mut rgba).is_err() {
+            break;
+        }
+        let Ok(pts) = pts_receiver.recv() else {
+            break;
+        };
+        let Some(slot) = slot_for_pts(pts, context.layout.slot_count) else {
+            continue;
+        };
         let _ = results.send(GeneratedFrame {
             generation: context.generation,
             slot,
             width: context.width,
             height: context.height,
-            frame: Frame { rgba },
+            frame: Frame { rgba: rgba.clone() },
         });
+        if pts >= end {
+            break;
+        }
     }
+    stop(child);
+    if let Some(reader) = reader {
+        let _ = reader.join();
+    }
+}
+
+/// PTS printed by ffmpeg's showinfo filter (`pts_time:12.345`).
+pub fn parse_showinfo_pts(line: &str) -> Option<f64> {
+    let rest = line.split("pts_time:").nth(1)?;
+    let number: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    number.parse().ok()
+}
+
+/// Slot whose interval contains a frame PTS on the fixed grid.
+pub fn slot_for_pts(pts: f64, slot_count: usize) -> Option<usize> {
+    if !pts.is_finite() || pts < 0.0 || slot_count == 0 {
+        return None;
+    }
+    // Epsilon: 10.2 * 5 is 50.999... in floating point.
+    let slot = (pts * FRAMES_PER_SECOND as f64 + 1e-6).floor() as usize;
+    (slot < slot_count).then_some(slot)
+}
+
+/// ffmpeg arguments for a demand window: absolute PTS (copyts) are printed by
+/// showinfo so each output frame can be mapped to its exact slot.
+pub fn window_args(input: &str, start_s: f64, width: usize, height: usize) -> Vec<String> {
+    let filter = format!(
+        "fps={FRAMES_PER_SECOND},{},showinfo",
+        scale_filter(width, height)
+    );
+    [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-threads",
+        "1",
+        "-ss",
+        &format!("{start_s:.3}"),
+        "-copyts",
+        "-i",
+        &format!("file:{input}"),
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-vf",
+        &filter,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "pipe:1",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 /// Dense sequential pass: every frame at the fixed rate, slot by slot.
@@ -369,23 +474,6 @@ mod tests {
         assert_eq!(parse_probe_csv(""), None);
     }
 
-    #[test]
-    fn coarse_args_extract_exactly_one_keyframe() {
-        let args = coarse_args("/media/movie.mkv", 12.5, 160, 90);
-        assert_eq!(args[0], "-nostdin");
-        assert!(args.windows(2).any(|pair| pair == ["-ss", "12.500"]));
-        assert!(args.windows(2).any(|pair| pair == ["-frames:v", "1"]));
-        // Exact seek: no keyframe-only flags.
-        assert!(!args.contains(&"-noaccurate_seek".to_string()));
-        assert!(!args.contains(&"-skip_frame".to_string()));
-        assert!(args.contains(&"file:/media/movie.mkv".to_string()));
-        assert!(args.windows(2).any(|pair| pair == ["-f", "rawvideo"]));
-        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "rgba"]));
-        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-        // No shell, one input.
-        assert!(args.iter().all(|arg| !arg.contains(';')));
-        assert_eq!(args.iter().filter(|arg| *arg == "-i").count(), 1);
-    }
 
     #[test]
     fn fine_args_use_the_interval() {
@@ -402,14 +490,39 @@ mod tests {
         assert!(!args.contains(&"-ss".to_string()));
     }
 
+
     #[test]
-    fn coarse_slots_are_capped_and_middle_first() {
-        let slots = coarse_slots(600);
-        assert_eq!(slots.len(), COARSE_POINTS);
-        assert_eq!(slots[0], 300);
-        let many = coarse_slots(10);
-        assert_eq!(many[0], 5);
-        assert_eq!(many.len(), 10);
+    fn showinfo_pts_are_parsed() {
+        let line = "[Parsed_showinfo_3 @ 0x1] n:0 pts:51000000 pts_time:10.2 \
+                    duration:3333 s:160x90 i:P";
+        assert_eq!(parse_showinfo_pts(line), Some(10.2));
+        assert_eq!(parse_showinfo_pts("no pts here"), None);
+    }
+
+    #[test]
+    fn pts_maps_to_its_exact_slot() {
+        assert_eq!(slot_for_pts(0.0, 100), Some(0));
+        assert_eq!(slot_for_pts(10.2, 100), Some(51));
+        assert_eq!(slot_for_pts(10.19, 100), Some(50));
+        assert_eq!(slot_for_pts(19.999, 100), Some(99));
+        assert_eq!(slot_for_pts(20.0, 100), None);
+        assert_eq!(slot_for_pts(-1.0, 100), None);
+        assert_eq!(slot_for_pts(f64::NAN, 100), None);
+    }
+
+    #[test]
+    fn window_args_carry_copyts_and_showinfo() {
+        let args = window_args("/media/movie.mkv", 8.0, 160, 90);
+        assert!(args.windows(2).any(|pair| pair == ["-ss", "8.000"]));
+        assert!(args.contains(&"-copyts".to_string()));
+        let filter = args
+            .windows(2)
+            .find(|pair| pair[0] == "-vf")
+            .map(|pair| pair[1].clone())
+            .unwrap();
+        assert!(filter.starts_with("fps=5,"));
+        assert!(filter.ends_with(",showinfo"));
+        assert!(filter.contains("scale=160:90"));
     }
 
     #[test]
@@ -448,6 +561,26 @@ mod tests {
             }
         }
         eprintln!("frames within 5 s: {count}");
+        // Demand-first: a far position is served before the sequential pass
+        // reaches it (meaningful on media longer than the first window).
+        let demand_time: f64 = std::env::var("PV_THUMB_DEMAND")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(15.0);
+        generator.demand(demand_time);
+        let demand_start = std::time::Instant::now();
+        let mut served = None;
+        while demand_start.elapsed() < std::time::Duration::from_secs(5) {
+            let Ok(frame) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
+                continue;
+            };
+            if frame.slot as f64 >= demand_time * 5.0 {
+                served = Some(demand_start.elapsed());
+                break;
+            }
+        }
+        eprintln!("demand window served in {served:?}");
+        assert!(served.is_some(), "the demanded window must be filled");
         let started = std::time::Instant::now();
         generator.cancel();
         assert!(

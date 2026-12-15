@@ -186,10 +186,17 @@ impl StoryboardService {
     pub fn lookup(&mut self, ctx: &egui::Context, time_s: f64) -> Option<ThumbnailHit> {
         let layout = self.buffer.layout()?;
         let slot = layout.slot_for_time(time_s);
-        let texture = self.texture_for_slot(ctx, slot)?;
+        let texture = self.texture_for_slot(ctx, slot);
+        if texture.is_none() {
+            // Nothing there yet: the generator serves this window before any
+            // background work.
+            if let Some(generator) = &self.generator {
+                generator.demand(time_s);
+            }
+        }
         Some(ThumbnailHit {
             time: layout.time_for_slot(slot),
-            texture,
+            texture: texture?,
         })
     }
 
