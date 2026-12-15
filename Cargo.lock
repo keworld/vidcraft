@@ -3371,6 +3371,7 @@ dependencies = [
  "glow",
  "tiny-skia-path 0.12.0",
  "usvg",
+ "zune-jpeg",
 ]
 
 [[package]]

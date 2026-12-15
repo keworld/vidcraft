@@ -4,7 +4,7 @@
 //! window around whatever the user is reviewing on the seek bar. Everything is
 //! cancellable; every child is always killed and waited for.
 
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -14,11 +14,56 @@ use std::thread::{self, JoinHandle};
 use super::map::{frame_size_for, Layout, FRAMES_PER_SECOND};
 use super::service::Generation;
 
-/// One decoded YUV 4:2:0 frame (already cropped to the video aspect). It is
-/// kept compressed-as-decoded: 1.5 bytes per pixel instead of 4.
+/// One decoded frame (already cropped to the video aspect), stored as a
+/// complete JPEG image: ~4-10x smaller than raw pixels in RAM. It is only
+/// decoded to RGBA when a texture is uploaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub data: Vec<u8>,
+}
+
+/// Splits an ffmpeg MJPEG stream into complete JPEG images (SOI..EOI).
+struct JpegReader<R: std::io::BufRead> {
+    reader: R,
+}
+
+impl<R: std::io::BufRead> JpegReader<R> {
+    fn new(reader: R) -> Self {
+        Self { reader }
+    }
+
+    /// Next complete JPEG image, None at end of stream.
+    fn next_image(&mut self) -> Option<Vec<u8>> {
+        let mut image = Vec::new();
+        let mut previous = 0u8;
+        let mut started = false;
+        loop {
+            let buffer = match self.reader.fill_buf() {
+                Ok(buffer) if !buffer.is_empty() => buffer,
+                _ => return None,
+            };
+            let mut consumed = 0;
+            let mut found = false;
+            for &byte in buffer {
+                consumed += 1;
+                if started {
+                    image.push(byte);
+                    if previous == 0xff && byte == 0xd9 {
+                        found = true;
+                        break;
+                    }
+                } else if previous == 0xff && byte == 0xd8 {
+                    image.extend_from_slice(&[0xff, 0xd8]);
+                    started = true;
+                }
+                previous = byte;
+            }
+            self.reader.consume(consumed);
+            if found {
+                return Some(image);
+            }
+        }
+    }
 }
 
 /// One generated frame, stamped with the generation it belongs to.
@@ -163,10 +208,12 @@ pub fn fine_args(input: &str, interval_ms: u64, width: usize, height: usize) -> 
         "-dn",
         "-vf",
         &filter,
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "5",
         "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "yuv420p",
+        "image2pipe",
         "pipe:1",
     ]
     .into_iter()
@@ -337,8 +384,7 @@ fn extract_window(
             }
         })
     });
-    let mut stdout = BufReader::new(stdout);
-    let mut data = vec![0u8; context.width * context.height * 3 / 2];
+    let mut stdout = JpegReader::new(BufReader::new(stdout));
     loop {
         if cancel.load(Ordering::Relaxed)
             || demand
@@ -347,9 +393,9 @@ fn extract_window(
         {
             break;
         }
-        if stdout.read_exact(&mut data).is_err() {
+        let Some(data) = stdout.next_image() else {
             break;
-        }
+        };
         let Ok(pts) = pts_receiver.recv() else {
             break;
         };
@@ -361,7 +407,7 @@ fn extract_window(
             slot,
             width: context.width,
             height: context.height,
-            frame: Frame { data: data.clone() },
+            frame: Frame { data },
         });
         if pts >= end {
             break;
@@ -419,10 +465,12 @@ pub fn window_args(input: &str, start_s: f64, width: usize, height: usize) -> Ve
         "-dn",
         "-vf",
         &filter,
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "5",
         "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "yuv420p",
+        "image2pipe",
         "pipe:1",
     ]
     .into_iter()
@@ -449,21 +497,20 @@ fn fine_pass(
         stop(child);
         return;
     };
-    let mut reader = BufReader::new(stdout);
-    let mut data = vec![0u8; context.width * context.height * 3 / 2];
+    let mut reader = JpegReader::new(BufReader::new(stdout));
     for slot in 0..context.layout.slot_count {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if reader.read_exact(&mut data).is_err() {
+        let Some(data) = reader.next_image() else {
             break;
-        }
+        };
         let _ = results.send(GeneratedFrame {
             generation: context.generation,
             slot,
             width: context.width,
             height: context.height,
-            frame: Frame { data: data.clone() },
+            frame: Frame { data },
         });
     }
     stop(child);
@@ -530,6 +577,25 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_stream_is_split_into_complete_images() {
+        // Two fake JPEGs; the second contains a stuffed 0xff 0x00 byte.
+        let stream = [
+            0xff, 0xd8, 1, 2, 0xff, 0xd9, // first image
+            0xff, 0xd8, 3, 0xff, 0x00, 4, 0xff, 0xd9, // second image
+        ];
+        let mut reader = JpegReader::new(std::io::Cursor::new(stream.to_vec()));
+        assert_eq!(
+            reader.next_image(),
+            Some(vec![0xff, 0xd8, 1, 2, 0xff, 0xd9])
+        );
+        assert_eq!(
+            reader.next_image(),
+            Some(vec![0xff, 0xd8, 3, 0xff, 0x00, 4, 0xff, 0xd9])
+        );
+        assert_eq!(reader.next_image(), None);
+    }
+
+    #[test]
     fn showinfo_pts_are_parsed() {
         let line = "[Parsed_showinfo_3 @ 0x1] n:0 pts:51000000 pts_time:10.2 \
                     duration:3333 s:160x90 i:P";
@@ -586,7 +652,8 @@ mod tests {
             .expect("a frame arrives");
         assert_eq!(first.generation, Generation(1));
         eprintln!("first frame {}x{} at slot {}", first.width, first.height, first.slot);
-        assert_eq!(first.frame.data.len(), first.width * first.height * 3 / 2);
+        assert!(first.frame.data.starts_with(&[0xff, 0xd8]), "JPEG SOI");
+        assert!(first.frame.data.ends_with(&[0xff, 0xd9]), "JPEG EOI");
         // (Bisection order is covered by the pure coarse_slots test; a
         // single-keyframe file cannot fill every coarse point.)
         assert!(first.slot < layout.slot_count);

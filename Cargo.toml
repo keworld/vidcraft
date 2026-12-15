@@ -10,6 +10,7 @@ egui = "0.36"
 egui_glow = "0.36"
 glow = "0.17"
 egui-file-dialog = "0.15"
+zune-jpeg = "0.5"
 usvg = { version = "0.50", default-features = false }
 tiny-skia-path = "0.12"
 

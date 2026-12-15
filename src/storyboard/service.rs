@@ -210,10 +210,9 @@ impl StoryboardService {
             self.touch(slot);
             return Some(texture);
         }
-        let (width, height) = self.buffer.frame_size()?;
         let data = &self.buffer.frame(slot)?.data;
-        // YUV stays in RAM; RGBA exists only for the GPU upload.
-        let rgba = yuv420_to_rgba(width, height, data)?;
+        // JPEG stays in RAM; RGBA exists only for the GPU upload.
+        let (width, height, rgba) = jpeg_to_rgba(data)?;
         let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
         let texture = ctx.load_texture(
             format!("storyboard-{slot}"),
@@ -242,30 +241,20 @@ impl StoryboardService {
     }
 }
 
-/// Convert a YUV 4:2:0 frame (ffmpeg's native output) to RGBA for the GPU.
-pub fn yuv420_to_rgba(width: usize, height: usize, data: &[u8]) -> Option<Vec<u8>> {
-    let y_size = width.checked_mul(height)?;
-    let chroma_w = width.div_ceil(2);
-    let chroma_h = height.div_ceil(2);
-    let uv_size = chroma_w.checked_mul(chroma_h)?;
-    if data.len() < y_size + uv_size * 2 {
+/// Decode a stored JPEG frame to RGBA for the GPU. Returns the frame size.
+pub fn jpeg_to_rgba(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));
+    let rgb = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
         return None;
     }
-    let (luma, chroma) = data.split_at(y_size);
-    let (u_plane, v_plane) = chroma.split_at(uv_size);
-    let mut rgba = Vec::with_capacity(y_size * 4);
-    for row in 0..height {
-        for col in 0..width {
-            let y = f32::from(luma[row * width + col]);
-            let u = f32::from(u_plane[(row / 2) * chroma_w + col / 2]) - 128.0;
-            let v = f32::from(v_plane[(row / 2) * chroma_w + col / 2]) - 128.0;
-            let r = (y + 1.402 * v).clamp(0.0, 255.0) as u8;
-            let g = (y - 0.344_136 * u - 0.714_136 * v).clamp(0.0, 255.0) as u8;
-            let b = (y + 1.772 * u).clamp(0.0, 255.0) as u8;
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for pixel in rgb.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
     }
-    Some(rgba)
+    Some((width, height, rgba))
 }
 
 /// Directories the legacy thumbnail pipeline could have created (exact
@@ -310,7 +299,25 @@ pub fn cleanup_legacy_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storyboard::map::{FRAME_BYTES, THUMB_H, THUMB_W};
+
+    /// 16x9 solid red JPEG (q5), generated once with ffmpeg.
+    const TINY_JPEG: &[u8] = &[
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0xff, 0xfe, 0x00, 0x10, 0x4c, 0x61, 0x76, 0x63, 0x36, 0x33, 0x2e, 0x32,
+        0x34, 0x2e, 0x31, 0x30, 0x30, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x0a, 0x0a, 0x0b, 0x0a,
+        0x0b, 0x0d, 0x0d, 0x0d, 0x0d, 0x0d, 0x0d, 0x10, 0x0f, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10, 0x10, 0x10, 0x10, 0x12, 0x12, 0x12, 0x15, 0x15, 0x15, 0x12, 0x12, 0x12, 0x10, 0x10, 0x12,
+        0x12, 0x14, 0x14, 0x15, 0x15, 0x17, 0x17, 0x17, 0x15, 0x15, 0x15, 0x15, 0x17, 0x17, 0x19, 0x19,
+        0x19, 0x1e, 0x1e, 0x1c, 0x1c, 0x23, 0x23, 0x24, 0x2b, 0x2b, 0x33, 0xff, 0xc4, 0x00, 0x4c, 0x00,
+        0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x06, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x06, 0x07, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x09,
+        0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xff, 0xda, 0x00, 0x0c,
+        0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0x8b, 0x00, 0x4d, 0x7f, 0x7f, 0xff,
+        0xd9,
+    ];
 
     fn ctx() -> egui::Context {
         egui::Context::default()
@@ -318,7 +325,7 @@ mod tests {
 
     fn frame() -> Frame {
         Frame {
-            data: vec![1; FRAME_BYTES],
+            data: TINY_JPEG.to_vec(),
         }
     }
 
@@ -326,8 +333,8 @@ mod tests {
         GeneratedFrame {
             generation,
             slot,
-            width: THUMB_W,
-            height: THUMB_H,
+            width: 16,
+            height: 9,
             frame: frame(),
         }
     }
@@ -337,12 +344,12 @@ mod tests {
         let layout = Layout::for_duration(60_000);
         let mut buffer = StoryboardBuffer::new();
         buffer.reset("file".to_string(), layout, Generation(2));
-        assert!(buffer.store(Generation(2), 0, THUMB_W, THUMB_H, frame()));
+        assert!(buffer.store(Generation(2), 0, 16, 9, frame()));
         assert_eq!(buffer.loaded(), 1);
         assert!(buffer.frame(0).is_some());
         // Old generation and out-of-range are rejected.
-        assert!(!buffer.store(Generation(1), 1, THUMB_W, THUMB_H, frame()));
-        assert!(!buffer.store(Generation(2), layout.slot_count, THUMB_W, THUMB_H, frame()));
+        assert!(!buffer.store(Generation(1), 1, 16, 9, frame()));
+        assert!(!buffer.store(Generation(2), layout.slot_count, 16, 9, frame()));
         assert_eq!(buffer.loaded(), 1);
         // A new media drops everything.
         buffer.reset("other".to_string(), layout, Generation(3));
@@ -358,7 +365,7 @@ mod tests {
         service.buffer.reset("file".to_string(), layout, Generation(1));
         // Nothing loaded -> no hit and no texture.
         assert!(service.lookup(&ctx, 1.0).is_none());
-        service.buffer.store(Generation(1), 3, THUMB_W, THUMB_H, frame());
+        service.buffer.store(Generation(1), 3, 16, 9, frame());
         let hit = service.lookup(&ctx, layout.time_for_slot(3)).unwrap();
         assert_eq!(hit.time, layout.time_for_slot(3));
         // The second lookup reuses the uploaded texture.
@@ -373,7 +380,7 @@ mod tests {
         let mut service = StoryboardService::new();
         service.buffer.reset("file".to_string(), layout, Generation(1));
         for slot in 0..(TEXTURE_WINDOW + 20).min(layout.slot_count) {
-            service.buffer.store(Generation(1), slot, THUMB_W, THUMB_H, frame());
+            service.buffer.store(Generation(1), slot, 16, 9, frame());
         }
         for slot in 0..(TEXTURE_WINDOW + 20).min(layout.slot_count) {
             assert!(service.lookup(&ctx, layout.time_for_slot(slot)).is_some());
@@ -398,24 +405,15 @@ mod tests {
         assert_eq!(service.loaded(), 4);
     }
 
+
     #[test]
-    fn yuv420_converts_to_rgba() {
-        // 2x2: four luma samples, one U and one V.
-        let black = vec![0, 0, 0, 0, 128, 128];
-        let rgba = yuv420_to_rgba(2, 2, &black).unwrap();
-        assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
-        // Neutral chroma stays achromatic.
-        let gray = vec![128, 128, 128, 128, 128, 128];
-        let rgba = yuv420_to_rgba(2, 2, &gray).unwrap();
-        assert_eq!(&rgba[..4], &[128, 128, 128, 255]);
-        // Red-dominant chroma stays red-dominant.
-        let red = vec![76, 76, 76, 76, 85, 255];
-        let rgba = yuv420_to_rgba(2, 2, &red).unwrap();
-        assert!(rgba[0] > 200 && rgba[1] < 20 && rgba[2] < 20, "{rgba:?}");
-        // Truncated data is rejected.
-        assert_eq!(yuv420_to_rgba(2, 2, &[0; 5]), None);
-        // Odd sizes round the chroma plane up.
-        assert!(yuv420_to_rgba(3, 3, &[128; 9 + 4 + 4]).is_some());
+    fn jpeg_frames_decode_to_rgba() {
+        let (width, height, rgba) = jpeg_to_rgba(TINY_JPEG).unwrap();
+        assert_eq!((width, height), (16, 9));
+        assert_eq!(rgba.len(), 16 * 9 * 4);
+        // The sample is solid red.
+        assert!(rgba[0] > 200 && rgba[1] < 60 && rgba[2] < 60, "{rgba:?}");
+        assert_eq!(jpeg_to_rgba(&[1, 2, 3]), None);
     }
 
     #[test]
