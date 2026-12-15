@@ -192,7 +192,7 @@ pub fn scale_filter(width: usize, height: usize) -> String {
 pub fn fine_args(input: &str, interval_ms: u64, width: usize, height: usize) -> Vec<String> {
     let seconds = format!("{:.3}", interval_ms as f64 / 1000.0);
     let filter = format!("fps=1/{seconds},{}", scale_filter(width, height));
-    let threads = FINE_PASS_THREADS.to_string();
+    let threads = fine_pass_threads().to_string();
     [
         "-nostdin",
         "-hide_banner",
@@ -335,10 +335,17 @@ fn run(
     });
 }
 
-/// Decoder threads of the background sequential pass. Measured on 1080p:
-/// 1 thread 1909 ms, 2 threads 1316 ms (-31 %), 4 threads 1134 ms. Two leaves
-/// room for playback. The demand decoders stay single-threaded.
-const FINE_PASS_THREADS: usize = 2;
+/// Decoder threads of the background sequential pass: one per core minus
+/// one for playback, capped at 4. Measured on 1080p (fps=3 output): 2 threads
+/// 1221 ms, 3 threads 997 ms (-18 %), 4 threads 985 ms (-19 %); more threads
+/// do not help. The demand decoders stay single-threaded.
+fn fine_pass_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(2)
+        .saturating_sub(1)
+        .clamp(1, 4)
+}
 
 /// Serves the hovered window first: the user is looking there.
 fn demand_worker(
