@@ -172,6 +172,45 @@ impl StoryboardService {
     }
 }
 
+/// Directories the legacy thumbnail pipeline could have created (exact
+/// allowlist: nothing else is ever deleted).
+pub fn legacy_cache_paths(
+    xdg_cache: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    temp: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = xdg_cache {
+        paths.push(dir.join("VidCraft").join("thumbnails"));
+    }
+    if let Some(dir) = home {
+        paths.push(dir.join(".cache").join("VidCraft").join("thumbnails"));
+    }
+    paths.push(temp.join("VidCraft-thumbnails"));
+    paths.dedup();
+    paths
+}
+
+/// Delete the given legacy cache directories; returns those actually removed.
+pub fn cleanup_paths(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut removed = Vec::new();
+    for path in paths {
+        if path.is_dir() && std::fs::remove_dir_all(path).is_ok() {
+            removed.push(path.clone());
+        }
+    }
+    removed
+}
+
+/// One-time removal of the legacy on-disk thumbnail cache at startup.
+pub fn cleanup_legacy_cache() {
+    let xdg = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let temp = std::env::temp_dir();
+    let paths = legacy_cache_paths(xdg.as_deref(), home.as_deref(), &temp);
+    let _ = cleanup_paths(&paths);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +288,28 @@ mod tests {
         // The stale generation never lands.
         service.poll(&ctx);
         assert_eq!(service.loaded(), 4);
+    }
+
+    #[test]
+    fn legacy_cache_cleanup_is_an_exact_allowlist() {
+        let root = std::env::temp_dir()
+            .join(format!("vidcraft-legacy-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let xdg = root.join("xdg");
+        let home = root.join("home");
+        let temp = root.join("tmp");
+        let legacy = xdg.join("VidCraft").join("thumbnails");
+        std::fs::create_dir_all(&legacy).unwrap();
+        // A sibling VidCraft directory that is NOT the thumbnail cache.
+        let unrelated = xdg.join("VidCraft").join("keep-me");
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        let paths = legacy_cache_paths(Some(&xdg), Some(&home), &temp);
+        assert_eq!(paths.len(), 3, "xdg + home + temp candidates");
+        let removed = cleanup_paths(&paths);
+        assert_eq!(removed, vec![legacy.clone()]);
+        assert!(!legacy.exists());
+        assert!(unrelated.exists(), "unrelated user files are never removed");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

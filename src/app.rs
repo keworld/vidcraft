@@ -24,7 +24,6 @@ use crate::storyboard::service::{StoryboardService, ThumbnailHit as StoryboardHi
 use crate::subtitle::{
     self, SavedChoice, SelectionInput, SubtitlePrefs, SubtitleTrack, VideoSubtitleState,
 };
-use crate::thumbnail;
 use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
 use crate::ui::context_menu::{self, ContextMenuState};
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
@@ -36,26 +35,6 @@ use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
 use crate::ui_state::{self, UiState, UiValue};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
-
-/// Whether a cached thumbnail still represents the cursor position: exact
-/// images are quarter-second precise, bucket images belong to the cursor's
-/// bucket. A stale image is never shown (so it is never clicked either).
-fn thumbnail_is_current(
-    time: f64,
-    precise: bool,
-    bucket: u64,
-    cursor: f64,
-    duration: f64,
-) -> bool {
-    if precise {
-        (time - cursor).abs() <= 1.0
-    } else {
-        bucket == thumbnail::bucket_for(cursor, duration)
-    }
-}
-
-/// How long the cursor must rest before an exact thumbnail is requested.
-const THUMBNAIL_SETTLE: Duration = Duration::from_millis(120);
 
 /// After releasing a scrub, the thumbnail overlay stays until the exact seek
 /// is on screen (or a short timeout), then the video is shown again and
@@ -130,13 +109,10 @@ pub struct VidCraftApp {
     resume_offer: Option<f64>,
     resume_check_pending: bool,
     last_resume_save: Instant,
-    thumbnails: thumbnail::ThumbnailService,
     /// Last decoded thumbnail (tooltip and full-video overlay share it).
     hover_thumbnail: Option<StoryboardHit>,
     /// Thumbnail painted over the whole video surface while scrubbing.
     overlay_thumbnail: Option<StoryboardHit>,
-    /// Native-resolution overlay image for a held drag, with its time.
-    hd_thumbnail: Option<(f64, egui::TextureHandle)>,
     /// RAM storyboard of the current media (hover is a lookup only).
     storyboard: StoryboardService,
     /// Storyboard generation waits for the duration once the file is loaded.
@@ -241,12 +217,6 @@ impl VidCraftApp {
             .default_save_extension("Playlist");
 
         let applied_mute = checkables.mute;
-        let thumbnail_cache_bytes = settings
-            .get_int("thumbnail/cacheMb")
-            .unwrap_or(thumbnail::DEFAULT_CACHE_MB as i64)
-            .max(16) as u64
-            * 1024
-            * 1024;
         // Subtitle style/language are global; track/delay/encoding are applied
         // per video once mpv reports FILE_LOADED.
         let subtitle_prefs = SubtitlePrefs::load(&settings);
@@ -275,10 +245,8 @@ impl VidCraftApp {
             resume_offer: None,
             resume_check_pending: false,
             last_resume_save: Instant::now(),
-            thumbnails: thumbnail::ThumbnailService::new(thumbnail_cache_bytes),
             hover_thumbnail: None,
             overlay_thumbnail: None,
-            hd_thumbnail: None,
             storyboard: StoryboardService::new(),
             storyboard_pending: false,
             preload_pending: false,
@@ -1125,23 +1093,6 @@ impl VidCraftApp {
         if !self.seek_bar.is_scrubbing() && self.seek_handoff.is_none() {
             self.overlay_thumbnail = None;
         }
-        // A held drag is refined to native resolution after a short wait.
-        if let Some(time) = output.hd_preview {
-            if self
-                .hd_thumbnail
-                .as_ref()
-                .is_none_or(|(shown, _)| (shown - time).abs() > 0.25)
-            {
-                if let Some(path) = self.current_media_path() {
-                    if let Some(texture) =
-                        self.thumbnails
-                            .hd_texture_for(ui.ctx(), Path::new(&path), time)
-                    {
-                        self.hd_thumbnail = Some((time, texture));
-                    }
-                }
-            }
-        }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             self.seek_to_exact(target);
@@ -1187,28 +1138,6 @@ impl VidCraftApp {
         }
     }
 
-    /// Once per file, when the duration is known: preload all thumbnail
-    /// buckets into textures in sparse-to-dense order, so hovering never runs
-    /// the decoder or reads the disk.
-    fn pump_thumbnail_preload(&mut self, ctx: &egui::Context) {
-        if !self.preload_pending {
-            return;
-        }
-        let duration = self.player.duration();
-        if duration <= 0.0 {
-            return;
-        }
-        let Some(path) = self.current_media_path() else {
-            return;
-        };
-        self.thumbnails.preload(
-            ctx,
-            Path::new(&path),
-            duration,
-            self.player.position(),
-        );
-        self.preload_pending = false;
-    }
 
     /// Once per media, when the duration is known: start storyboard generation.
     fn pump_storyboard(&mut self) {
@@ -1485,14 +1414,11 @@ impl VidCraftApp {
         self.scrub_resume = None;
         self.hover_thumbnail = None;
         self.overlay_thumbnail = None;
-        self.hd_thumbnail = None;
         self.seek_handoff = None;
         // New media: drop the old storyboard and start generating once the
         // duration is known.
         self.storyboard.reset();
         self.storyboard_pending = true;
-        // Legacy service still owns the HD hold path until S4.
-        self.thumbnails.clear_preload();
     }
 
     /// Apply the selection rules to the current track list.
@@ -1699,7 +1625,6 @@ impl eframe::App for VidCraftApp {
             ui.ctx().request_repaint();
         }
         // Thumbnail decoder results arrive asynchronously.
-        self.thumbnails.poll(ui.ctx());
         // Storyboard frames arrive from ffmpeg; upload a bounded number.
         self.storyboard.poll(ui.ctx());
         let mut events_time = events_start.elapsed();
@@ -1716,7 +1641,6 @@ impl eframe::App for VidCraftApp {
         }
         self.check_resume();
         self.pump_storyboard();
-        self.pump_thumbnail_preload(ui.ctx());
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
         // request_repaint from their threads); autohide schedules its own
@@ -1884,22 +1808,10 @@ impl eframe::App for VidCraftApp {
         // While scrubbing (and until the exact frame is ready) the thumbnail
         // takes the video's place, covering exactly the same rect.
         let overlay_texture = if self.seek_bar.is_scrubbing() || self.seek_handoff.is_some() {
-            // A held drag shows the native-resolution image when it is ready
-            // and still belongs to the painted position.
-            let preview = self.seek_bar.preview();
-            let hd = self
-                .hd_thumbnail
+            self.overlay_thumbnail
                 .as_ref()
-                .filter(|(time, _)| {
-                    preview.is_some_and(|preview| (preview - time).abs() <= 0.5)
-                })
-                .map(|(_, texture)| texture.clone());
-            hd.or_else(|| {
-                self.overlay_thumbnail
-                    .as_ref()
-                    .map(|hit| hit.texture.clone())
-            })
-            .or_else(|| self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone()))
+                .map(|hit| hit.texture.clone())
+                .or_else(|| self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone()))
         } else {
             None
         };
@@ -2116,8 +2028,7 @@ impl eframe::App for VidCraftApp {
                 self.seek_handoff = None;
                 self.hover_thumbnail = None;
                 self.overlay_thumbnail = None;
-                self.hd_thumbnail = None;
-                if handoff.resume {
+                        if handoff.resume {
                     let _ = self.player.play();
                 }
             }
@@ -2317,16 +2228,5 @@ mod tests {
         assert_eq!(pending_seek_target(None, Some(2)), None);
     }
 
-    #[test]
-    fn stale_thumbnails_are_rejected() {
-        // Exact images are valid within a second of the cursor...
-        assert!(thumbnail_is_current(10.0, true, 0, 10.4, 100.0));
-        assert!(!thumbnail_is_current(10.0, true, 0, 12.0, 100.0));
-        // ...bucket images only for the cursor's own bucket.
-        let cursor = 50.0;
-        let bucket = thumbnail::bucket_for(cursor, 100.0);
-        assert!(thumbnail_is_current(0.0, false, bucket, cursor, 100.0));
-        assert!(!thumbnail_is_current(0.0, false, bucket + 1, cursor, 100.0));
-    }
 
 }

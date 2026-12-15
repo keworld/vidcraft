@@ -52,7 +52,8 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("controls/overlayPos", "-1,-1".to_string()),
         ("controls/advancedVisible", "false".to_string()),
         ("controls/showRemaining", "true".to_string()),
-        // Seek-bar hover thumbnails: disk cache budget in megabytes.
+        // Kept for config compatibility: the storyboard is RAM-only and the
+        // legacy on-disk thumbnail cache is gone.
         ("thumbnail/cacheMb", "500".to_string()),
         // Subtitle preferences (global); per-video state uses
         // `subtitle/video/<key>/...` keys written on demand.

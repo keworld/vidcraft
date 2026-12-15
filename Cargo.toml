@@ -10,9 +10,6 @@ egui = "0.36"
 egui_glow = "0.36"
 glow = "0.17"
 egui-file-dialog = "0.15"
-# PNG decoding of the seek-bar thumbnails written by libmpv's image output.
-# The crate is already in the build graph (eframe/arboard enable its png
-# feature), so this adds no new dependency.
 usvg = { version = "0.50", default-features = false }
 tiny-skia-path = "0.12"
 

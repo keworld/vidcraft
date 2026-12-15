@@ -28,7 +28,6 @@ mod ui;
 mod settings;
 mod subtitle;
 mod resume;
-mod thumbnail;
 mod file_id;
 mod storyboard;
 
@@ -108,6 +107,8 @@ fn main() {
     if debug_icons {
         ui::icons::debug_print();
     }
+    // One-time removal of the legacy on-disk thumbnail cache (RAM-only now).
+    storyboard::service::cleanup_legacy_cache();
     // Shortcut conflicts are reported at startup (port of main.cpp qWarning).
     for conflict in shortcuts::conflicts(&shortcuts::bindings_with_overrides(&settings)) {
         eprintln!("vidcraft: shortcut conflict: {conflict}");
