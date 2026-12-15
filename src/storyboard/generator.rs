@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::map::{frame_size_for, Layout, INTERVAL_MS};
+use super::map::{frame_size_for, Layout};
 use super::service::Generation;
 
 /// One decoded frame (already cropped to the video aspect), stored as a
@@ -403,7 +403,13 @@ fn decode_range(
     if end <= start {
         return;
     }
-    let args = window_args(&context.path, start, context.width, context.height);
+    let args = window_args(
+        &context.path,
+        start,
+        context.width,
+        context.height,
+        context.layout.interval_ms,
+    );
     let Some(mut child) = spawn_ffmpeg_with_stderr(&args) else {
         return;
     };
@@ -442,7 +448,7 @@ fn decode_range(
         if pts > end + 1e-3 {
             break;
         }
-        let Some(slot) = slot_for_pts(pts, context.layout.slot_count) else {
+        let Some(slot) = slot_for_pts(pts, context.layout.slot_count, context.layout.interval_ms) else {
             continue;
         };
         let _ = results.send(GeneratedFrame {
@@ -469,23 +475,29 @@ pub fn parse_showinfo_pts(line: &str) -> Option<f64> {
     number.parse().ok()
 }
 
-/// Slot whose interval contains a frame PTS on the fixed grid.
-pub fn slot_for_pts(pts: f64, slot_count: usize) -> Option<usize> {
-    if !pts.is_finite() || pts < 0.0 || slot_count == 0 {
+/// Slot whose interval contains a frame PTS on the layout grid.
+pub fn slot_for_pts(pts: f64, slot_count: usize, interval_ms: u64) -> Option<usize> {
+    if !pts.is_finite() || pts < 0.0 || slot_count == 0 || interval_ms == 0 {
         return None;
     }
-    // Epsilon: 10.2 * 5 is 50.999... in floating point.
-    // Same 333 ms grid as the layout (integer milliseconds).
-    let slot = (pts * 1000.0 / INTERVAL_MS as f64 + 1e-6).floor() as usize;
+    // Epsilon: a PTS exactly on a boundary must not fall into the previous
+    // slot because of floating point (e.g. 10.2 * 1000 / 333).
+    let slot = (pts * 1000.0 / interval_ms as f64 + 1e-6).floor() as usize;
     (slot < slot_count).then_some(slot)
 }
 
 /// ffmpeg arguments for a demand window: absolute PTS (copyts) are printed by
 /// showinfo so each output frame can be mapped to its exact slot.
-pub fn window_args(input: &str, start_s: f64, width: usize, height: usize) -> Vec<String> {
+pub fn window_args(
+    input: &str,
+    start_s: f64,
+    width: usize,
+    height: usize,
+    interval_ms: u64,
+) -> Vec<String> {
     let filter = format!(
         "fps=1/{:.3},{},showinfo",
-        INTERVAL_MS as f64 / 1000.0,
+        interval_ms as f64 / 1000.0,
         scale_filter(width, height)
     );
     [
@@ -587,7 +599,7 @@ mod tests {
 
     #[test]
     fn fine_args_use_the_interval() {
-        let args = fine_args("/media/movie.mkv", INTERVAL_MS, 160, 90);
+        let args = fine_args("/media/movie.mkv", 333, 160, 90);
         assert!(!args.contains(&"-skip_frame".to_string()), "every frame is decoded");
         let filter = args
             .windows(2)
@@ -649,21 +661,21 @@ mod tests {
 
     #[test]
     fn pts_maps_to_its_exact_slot() {
-        let step = INTERVAL_MS as f64 / 1000.0;
-        assert_eq!(slot_for_pts(0.0, 100), Some(0));
-        assert_eq!(slot_for_pts(step - 0.001, 100), Some(0));
-        assert_eq!(slot_for_pts(step, 100), Some(1));
-        assert_eq!(slot_for_pts(step * 3.0, 100), Some(3));
-        assert_eq!(slot_for_pts(step * 3.0 + step * 0.9, 100), Some(3));
-        assert_eq!(slot_for_pts(10.2, 100), Some(30));
-        assert_eq!(slot_for_pts(step * 100.0, 100), None);
-        assert_eq!(slot_for_pts(-1.0, 100), None);
-        assert_eq!(slot_for_pts(f64::NAN, 100), None);
+        let step = 333.0 / 1000.0;
+        assert_eq!(slot_for_pts(0.0, 100, 333), Some(0));
+        assert_eq!(slot_for_pts(step - 0.001, 100, 333), Some(0));
+        assert_eq!(slot_for_pts(step, 100, 333), Some(1));
+        assert_eq!(slot_for_pts(step * 3.0, 100, 333), Some(3));
+        assert_eq!(slot_for_pts(step * 3.0 + step * 0.9, 100, 333), Some(3));
+        assert_eq!(slot_for_pts(10.2, 100, 333), Some(30));
+        assert_eq!(slot_for_pts(step * 100.0, 100, 333), None);
+        assert_eq!(slot_for_pts(-1.0, 100, 333), None);
+        assert_eq!(slot_for_pts(f64::NAN, 100, 333), None);
     }
 
     #[test]
     fn window_args_carry_copyts_and_showinfo() {
-        let args = window_args("/media/movie.mkv", 8.0, 160, 90);
+        let args = window_args("/media/movie.mkv", 8.0, 160, 90, 333);
         assert!(args.windows(2).any(|pair| pair == ["-ss", "8.000"]));
         assert!(args.contains(&"-copyts".to_string()));
         assert!(args.contains(&"-noaccurate_seek".to_string()));
