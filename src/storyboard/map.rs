@@ -9,12 +9,14 @@ pub const THUMB_H: usize = 90;
 pub const FRAME_BUDGET_BYTES: usize = 8 * 1024;
 /// Density bounds. The rate is computed from the duration, never fixed.
 pub const MIN_FPS: u32 = 1;
-/// Upper bound: the typical source frame rate. Above it consecutive slots
-/// repeat the same decoded frame, so nothing new is shown. (24 fps is a
-/// motion-playback threshold, not a limit for static previews - what matters
-/// here is positional error, which the duration model bounds by the measured
-/// cursor step.)
+/// Fallback upper bound when the source frame rate is unknown. When it is
+/// known, the source rate itself is the ceiling: denser slots would repeat the
+/// same decoded frame. (24 fps is a motion-playback threshold, not a limit for
+/// static previews - what matters here is positional error, which the duration
+/// model bounds by the measured cursor step.)
 pub const MAX_FPS: u32 = 30;
+/// Sanity bound for broken metadata (a file claiming 1000 fps).
+const MAX_SOURCE_FPS: f64 = 120.0;
 /// Calibration from the hover probe (`seek-full.csv`, 1785 px bar): the
 /// slowest 10 % of cursor steps were 0.46 s on a 35 min video. Steps grow
 /// linearly with duration (same hand speed, `Δt ∝ T/W`), so a slot no wider
@@ -35,11 +37,10 @@ pub fn frames_per_second_for(duration_ms: u64, source_fps: Option<f64>) -> u32 {
     let duration_s = duration_ms.max(1) as f64 / 1000.0;
     let step = PROBE_STEP_P10_S * duration_s / PROBE_DURATION_S;
     let wanted = (1.0 / step).ceil();
-    let source_cap = source_fps
+    let ceiling = source_fps
         .filter(|fps| fps.is_finite() && *fps >= 1.0)
-        .map(|fps| fps.floor() as u32)
+        .map(|fps| (fps.min(MAX_SOURCE_FPS).floor() as u32).max(MIN_FPS))
         .unwrap_or(MAX_FPS);
-    let ceiling = source_cap.clamp(MIN_FPS, MAX_FPS);
     (wanted.max(MIN_FPS as f64).min(ceiling as f64)) as u32
 }
 
@@ -127,11 +128,18 @@ mod tests {
         let movie = Layout::for_duration(2 * 60 * 60 * 1000);
         assert_eq!(movie.interval_ms, 1000);
         assert_eq!(movie.slot_count, 7200);
-        // A 24 fps source is never sampled denser than 24 slots/s.
+        // The source frame rate is the ceiling (no repeated frames).
         assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(24.0)), 24);
         assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(23.976)), 23);
+        // A 60 fps source is honored up to what the duration model wants.
+        assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(60.0)), 39);
         assert_eq!(frames_per_second_for(2 * 60 * 1000, None), MAX_FPS);
         assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(0.0)), MAX_FPS);
+        // Broken metadata stays bounded.
+        assert_eq!(
+            frames_per_second_for(10_000, Some(1000.0)),
+            MAX_SOURCE_FPS as u32
+        );
         // Never outside the bounds.
         for minutes in [1, 5, 10, 35, 60, 120, 240] {
             let fps = frames_per_second(minutes * 60 * 1000);
