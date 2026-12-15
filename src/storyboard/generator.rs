@@ -188,10 +188,9 @@ pub fn scale_filter(width: usize, height: usize) -> String {
     format!("scale=iw*sar:ih,setsar=1,scale={width}:{height}")
 }
 
-/// ffmpeg arguments for the sequential fine pass (keyframes only).
-pub fn fine_args(input: &str, interval_ms: u64, width: usize, height: usize) -> Vec<String> {
-    let seconds = format!("{:.3}", interval_ms as f64 / 1000.0);
-    let filter = format!("fps=1/{seconds},{}", scale_filter(width, height));
+/// ffmpeg arguments for the sequential fine pass.
+pub fn fine_args(input: &str, fps: u32, width: usize, height: usize) -> Vec<String> {
+    let filter = format!("fps={fps},{}", scale_filter(width, height));
     let threads = fine_pass_threads().to_string();
     [
         "-nostdin",
@@ -444,7 +443,7 @@ fn decode_range(
         start,
         context.width,
         context.height,
-        context.layout.interval_ms,
+        context.layout.fps,
     );
     let Some(mut child) = spawn_ffmpeg_with_stderr(&args) else {
         return;
@@ -484,7 +483,7 @@ fn decode_range(
         if pts > end + 1e-3 {
             break;
         }
-        let Some(slot) = slot_for_pts(pts, context.layout.slot_count, context.layout.interval_ms) else {
+        let Some(slot) = slot_for_pts(pts, context.layout.slot_count, context.layout.fps) else {
             continue;
         };
         let _ = results.send(GeneratedFrame {
@@ -512,13 +511,13 @@ pub fn parse_showinfo_pts(line: &str) -> Option<f64> {
 }
 
 /// Slot whose interval contains a frame PTS on the layout grid.
-pub fn slot_for_pts(pts: f64, slot_count: usize, interval_ms: u64) -> Option<usize> {
-    if !pts.is_finite() || pts < 0.0 || slot_count == 0 || interval_ms == 0 {
+pub fn slot_for_pts(pts: f64, slot_count: usize, fps: u32) -> Option<usize> {
+    if !pts.is_finite() || pts < 0.0 || slot_count == 0 || fps == 0 {
         return None;
     }
     // Epsilon: a PTS exactly on a boundary must not fall into the previous
-    // slot because of floating point (e.g. 10.2 * 1000 / 333).
-    let slot = (pts * 1000.0 / interval_ms as f64 + 1e-6).floor() as usize;
+    // slot because of floating point.
+    let slot = (pts * fps as f64 + 1e-6).floor() as usize;
     (slot < slot_count).then_some(slot)
 }
 
@@ -529,13 +528,9 @@ pub fn window_args(
     start_s: f64,
     width: usize,
     height: usize,
-    interval_ms: u64,
+    fps: u32,
 ) -> Vec<String> {
-    let filter = format!(
-        "fps=1/{:.3},{},showinfo",
-        interval_ms as f64 / 1000.0,
-        scale_filter(width, height)
-    );
+    let filter = format!("fps={fps},{},showinfo", scale_filter(width, height));
     [
         "-nostdin",
         "-hide_banner",
@@ -578,7 +573,7 @@ fn fine_pass(
 ) {
     let args = fine_args(
         &context.path,
-        context.layout.interval_ms,
+        context.layout.fps,
         context.width,
         context.height,
     );
@@ -644,14 +639,14 @@ mod tests {
 
     #[test]
     fn fine_args_use_the_interval() {
-        let args = fine_args("/media/movie.mkv", 333, 160, 90);
+        let args = fine_args("/media/movie.mkv", 3, 160, 90);
         assert!(!args.contains(&"-skip_frame".to_string()), "every frame is decoded");
         let filter = args
             .windows(2)
             .find(|pair| pair[0] == "-vf")
             .map(|pair| pair[1].clone())
             .unwrap();
-        assert!(filter.starts_with("fps=1/0.333,"));
+        assert!(filter.starts_with("fps=3,"));
         assert!(filter.contains("scale=160:90"));
         // No per-point seek in the sequential pass.
         assert!(!args.contains(&"-ss".to_string()));
@@ -706,21 +701,21 @@ mod tests {
 
     #[test]
     fn pts_maps_to_its_exact_slot() {
-        let step = 333.0 / 1000.0;
-        assert_eq!(slot_for_pts(0.0, 100, 333), Some(0));
-        assert_eq!(slot_for_pts(step - 0.001, 100, 333), Some(0));
-        assert_eq!(slot_for_pts(step, 100, 333), Some(1));
-        assert_eq!(slot_for_pts(step * 3.0, 100, 333), Some(3));
-        assert_eq!(slot_for_pts(step * 3.0 + step * 0.9, 100, 333), Some(3));
-        assert_eq!(slot_for_pts(10.2, 100, 333), Some(30));
-        assert_eq!(slot_for_pts(step * 100.0, 100, 333), None);
-        assert_eq!(slot_for_pts(-1.0, 100, 333), None);
-        assert_eq!(slot_for_pts(f64::NAN, 100, 333), None);
+        let step = 1.0 / 3.0;
+        assert_eq!(slot_for_pts(0.0, 100, 3), Some(0));
+        assert_eq!(slot_for_pts(step - 0.001, 100, 3), Some(0));
+        assert_eq!(slot_for_pts(step, 100, 3), Some(1));
+        assert_eq!(slot_for_pts(step * 3.0, 100, 3), Some(3));
+        assert_eq!(slot_for_pts(step * 3.0 + step * 0.9, 100, 3), Some(3));
+        assert_eq!(slot_for_pts(10.2, 100, 3), Some(30));
+        assert_eq!(slot_for_pts(step * 100.0, 100, 3), None);
+        assert_eq!(slot_for_pts(-1.0, 100, 3), None);
+        assert_eq!(slot_for_pts(f64::NAN, 100, 3), None);
     }
 
     #[test]
     fn window_args_carry_copyts_and_showinfo() {
-        let args = window_args("/media/movie.mkv", 8.0, 160, 90, 333);
+        let args = window_args("/media/movie.mkv", 8.0, 160, 90, 3);
         assert!(args.windows(2).any(|pair| pair == ["-ss", "8.000"]));
         assert!(args.contains(&"-copyts".to_string()));
         assert!(args.contains(&"-noaccurate_seek".to_string()));
@@ -729,9 +724,49 @@ mod tests {
             .find(|pair| pair[0] == "-vf")
             .map(|pair| pair[1].clone())
             .unwrap();
-        assert!(filter.starts_with("fps=1/0.333,"));
+        assert!(filter.starts_with("fps=3,"));
         assert!(filter.ends_with(",showinfo"));
         assert!(filter.contains("scale=160:90"));
+    }
+
+    #[test]
+    #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file> and PV_THUMB_DURATION=<ms>"]
+    fn probe_layout_matches_generated_slots() {
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let duration_ms: u64 = std::env::var("PV_THUMB_DURATION")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .expect("set PV_THUMB_DURATION");
+        let source_fps = probe_source_fps(&path);
+        let layout = Layout::for_media(duration_ms, source_fps);
+        eprintln!(
+            "source {source_fps:?} fps -> storyboard {} fps, {} slots for {} ms",
+            layout.fps, layout.slot_count, duration_ms
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut generator = Generator::spawn(
+            GenerateRequest {
+                generation: Generation(1),
+                path,
+                layout,
+            },
+            tx,
+        );
+        let mut slots = std::collections::HashSet::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline && slots.len() < layout.slot_count {
+            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(frame) => {
+                    assert!(frame.slot < layout.slot_count, "slot out of range");
+                    slots.insert(frame.slot);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        generator.cancel();
+        eprintln!("distinct slots: {} / {}", slots.len(), layout.slot_count);
+        assert_eq!(slots.len(), layout.slot_count, "every theoretical slot exists");
     }
 
     #[test]

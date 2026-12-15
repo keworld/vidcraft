@@ -49,7 +49,8 @@ pub fn frames_per_second_for(duration_ms: u64, source_fps: Option<f64>) -> u32 {
 pub struct Layout {
     pub duration_ms: u64,
     pub slot_count: usize,
-    pub interval_ms: u64,
+    /// Exact grid rate; slot k covers [k/fps, (k+1)/fps).
+    pub fps: u32,
 }
 
 impl Layout {
@@ -63,29 +64,26 @@ impl Layout {
     pub fn for_media(duration_ms: u64, source_fps: Option<f64>) -> Self {
         let duration_ms = duration_ms.max(1);
         let fps = frames_per_second_for(duration_ms, source_fps);
-        let interval_ms = (1000 / fps).max(1) as u64;
-        let slot_count = (duration_ms as usize)
-            .div_ceil(interval_ms as usize)
-            .max(1);
+        // ceil(duration_ms * fps / 1000), in 128-bit to avoid overflow.
+        let slot_count = ((duration_ms as u128 * fps as u128).div_ceil(1000)).max(1) as usize;
         Self {
             duration_ms,
             slot_count,
-            interval_ms,
+            fps,
         }
     }
 
     /// Slot covering a time (clamped into the layout).
     pub fn slot_for_time(&self, time_s: f64) -> usize {
-        let ms = (time_s.max(0.0) * 1000.0) as u64;
-        ((ms / self.interval_ms) as usize).min(self.slot_count - 1)
+        let slot = (time_s.max(0.0) * self.fps as f64).floor() as usize;
+        slot.min(self.slot_count - 1)
     }
 
     /// Start time of a slot: exactly the time the generated frame belongs to,
     /// so seeking there shows the very frame the thumbnail came from.
     pub fn time_for_slot(&self, slot: usize) -> f64 {
         let slot = slot.min(self.slot_count - 1);
-        let ms = ((slot as u64) * self.interval_ms).min(self.duration_ms);
-        ms as f64 / 1000.0
+        slot as f64 / self.fps as f64
     }
 }
 
@@ -117,16 +115,17 @@ mod tests {
         // Calibration point: 35 min -> 3 frames/s (the probe-backed choice).
         assert_eq!(frames_per_second(35 * 60 * 1000), 3);
         let probe = Layout::for_duration(35 * 60 * 1000);
-        assert_eq!(probe.interval_ms, 333);
+        assert_eq!(probe.fps, 3);
+        assert_eq!(probe.slot_count, 6300);
         // Short videos are dense (capped at the source frame rate)...
         assert_eq!(frames_per_second(2 * 60 * 1000), MAX_FPS);
         let short = Layout::for_duration(2 * 60 * 1000);
-        assert_eq!(short.interval_ms, 33);
-        assert_eq!(short.slot_count, 3637);
+        assert_eq!(short.fps, MAX_FPS);
+        assert_eq!(short.slot_count, 3600);
         // ...long videos are sparse, down to the floor.
         assert_eq!(frames_per_second(2 * 60 * 60 * 1000), MIN_FPS);
         let movie = Layout::for_duration(2 * 60 * 60 * 1000);
-        assert_eq!(movie.interval_ms, 1000);
+        assert_eq!(movie.fps, MIN_FPS);
         assert_eq!(movie.slot_count, 7200);
         // The source frame rate is the ceiling (no repeated frames).
         assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(24.0)), 24);
@@ -148,7 +147,7 @@ mod tests {
         // Degenerate durations still give one usable slot.
         let tiny = Layout::for_duration(0);
         assert_eq!(tiny.slot_count, 1);
-        assert_eq!(tiny.interval_ms, 33);
+        assert_eq!(tiny.fps, MAX_FPS);
     }
 
     #[test]
