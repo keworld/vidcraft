@@ -222,6 +222,42 @@ pub fn fine_args(input: &str, interval_ms: u64, width: usize, height: usize) -> 
     .collect()
 }
 
+/// Source frame rate of the first video stream, from ffprobe.
+pub fn probe_source_fps(path: &str) -> Option<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=r_frame_rate",
+            "-of",
+            "csv=p=0",
+            path,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    parse_frame_rate(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parse an ffprobe frame rate (`24/1`, `30000/1001`, `24`).
+pub fn parse_frame_rate(text: &str) -> Option<f64> {
+    let line = text.lines().next()?.trim();
+    let (num, den) = match line.split_once('/') {
+        Some((num, den)) => (num.trim(), den.trim()),
+        None => (line, "1"),
+    };
+    let num: f64 = num.parse().ok()?;
+    let den: f64 = den.parse().ok()?;
+    if num <= 0.0 || den <= 0.0 {
+        return None;
+    }
+    Some(num / den)
+}
+
 /// Display aspect ratio of the first video stream, from ffprobe.
 pub fn probe_display_aspect(path: &str) -> Option<f64> {
     let output = Command::new("ffprobe")
@@ -582,6 +618,15 @@ mod tests {
         assert_eq!(filter, "scale=iw*sar:ih,setsar=1,scale=120:90");
         assert!(!filter.contains("pad="));
         assert!(filter.contains("setsar=1"));
+    }
+
+    #[test]
+    fn frame_rate_is_parsed_from_ffprobe() {
+        assert_eq!(parse_frame_rate("24/1\n"), Some(24.0));
+        assert!((parse_frame_rate("30000/1001").unwrap() - 29.97).abs() < 0.01);
+        assert_eq!(parse_frame_rate("60"), Some(60.0));
+        assert_eq!(parse_frame_rate("0/1"), None);
+        assert_eq!(parse_frame_rate(""), None);
     }
 
     #[test]

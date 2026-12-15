@@ -132,11 +132,17 @@ impl StoryboardService {
 
     /// (Re)start generation for a media. The previous generator is cancelled
     /// (killed and reaped) and every old frame/texture is dropped.
-    pub fn set_media(&mut self, path: &str, media_key: &str, duration_ms: u64) {
+    pub fn set_media(
+        &mut self,
+        path: &str,
+        media_key: &str,
+        duration_ms: u64,
+        source_fps: Option<f64>,
+    ) {
         self.generator = None;
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = Generation(self.next_generation);
-        let layout = Layout::for_duration(duration_ms);
+        let layout = Layout::for_media(duration_ms, source_fps);
         self.buffer.reset(media_key.to_string(), layout, generation);
         self.textures.clear();
         self.texture_order.clear();

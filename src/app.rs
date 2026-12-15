@@ -1162,8 +1162,15 @@ impl VidCraftApp {
             return;
         };
         let key = crate::file_id::key_for(Path::new(&path));
-        self.storyboard
-            .set_media(&path, &key, (duration * 1000.0).round() as u64);
+        // One ffprobe at media load: the layout is never denser than the
+        // source frame rate (denser slots would repeat the same frame).
+        let source_fps = crate::storyboard::generator::probe_source_fps(&path);
+        self.storyboard.set_media(
+            &path,
+            &key,
+            (duration * 1000.0).round() as u64,
+            source_fps,
+        );
         self.storyboard_pending = false;
     }
 

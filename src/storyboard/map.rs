@@ -26,10 +26,21 @@ const PROBE_STEP_P10_S: f64 = 0.46;
 /// so the slot is never wider than the measured slowest cursor step.
 /// Clamped to [`MIN_FPS`]..[`MAX_FPS`] (10/s is past what the eye resolves).
 pub fn frames_per_second(duration_ms: u64) -> u32 {
+    frames_per_second_for(duration_ms, None)
+}
+
+/// Same, capped by the source frame rate when known: a slot denser than the
+/// source only repeats the same decoded frame.
+pub fn frames_per_second_for(duration_ms: u64, source_fps: Option<f64>) -> u32 {
     let duration_s = duration_ms.max(1) as f64 / 1000.0;
     let step = PROBE_STEP_P10_S * duration_s / PROBE_DURATION_S;
-    let fps = (1.0 / step).ceil();
-    (fps.max(MIN_FPS as f64).min(MAX_FPS as f64)) as u32
+    let wanted = (1.0 / step).ceil();
+    let source_cap = source_fps
+        .filter(|fps| fps.is_finite() && *fps >= 1.0)
+        .map(|fps| fps.floor() as u32)
+        .unwrap_or(MAX_FPS);
+    let ceiling = source_cap.clamp(MIN_FPS, MAX_FPS);
+    (wanted.max(MIN_FPS as f64).min(ceiling as f64)) as u32
 }
 
 /// Slot layout of one media: bounded slot count and spacing.
@@ -44,8 +55,13 @@ impl Layout {
     /// Dynamic density: `interval = 1000 / frames_per_second(duration)`,
     /// integer milliseconds, and `slot_count = ceil(duration / interval)`.
     pub fn for_duration(duration_ms: u64) -> Self {
+        Self::for_media(duration_ms, None)
+    }
+
+    /// Like [`Self::for_duration`], capped by the source frame rate.
+    pub fn for_media(duration_ms: u64, source_fps: Option<f64>) -> Self {
         let duration_ms = duration_ms.max(1);
-        let fps = frames_per_second(duration_ms);
+        let fps = frames_per_second_for(duration_ms, source_fps);
         let interval_ms = (1000 / fps).max(1) as u64;
         let slot_count = (duration_ms as usize)
             .div_ceil(interval_ms as usize)
@@ -111,6 +127,11 @@ mod tests {
         let movie = Layout::for_duration(2 * 60 * 60 * 1000);
         assert_eq!(movie.interval_ms, 1000);
         assert_eq!(movie.slot_count, 7200);
+        // A 24 fps source is never sampled denser than 24 slots/s.
+        assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(24.0)), 24);
+        assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(23.976)), 23);
+        assert_eq!(frames_per_second_for(2 * 60 * 1000, None), MAX_FPS);
+        assert_eq!(frames_per_second_for(2 * 60 * 1000, Some(0.0)), MAX_FPS);
         // Never outside the bounds.
         for minutes in [1, 5, 10, 35, 60, 120, 240] {
             let fps = frames_per_second(minutes * 60 * 1000);
