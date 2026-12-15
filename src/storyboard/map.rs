@@ -5,10 +5,10 @@ pub const THUMB_W: usize = 160;
 pub const THUMB_H: usize = 90;
 /// Raw RGBA size of one thumbnail.
 pub const FRAME_BYTES: usize = THUMB_W * THUMB_H * 4;
-/// Maximum slots kept in RAM (600 * 160 * 90 * 4 = ~35 MB).
-pub const MAX_SLOTS: usize = 600;
-/// Minimum spacing between two thumbnails.
-pub const MIN_INTERVAL_MS: u64 = 2000;
+/// Maximum slots kept in RAM (1200 * 160 * 90 * 4 = ~69 MB worst case).
+pub const MAX_SLOTS: usize = 1200;
+/// Minimum spacing between two thumbnails (finer seek granularity).
+pub const MIN_INTERVAL_MS: u64 = 500;
 /// Representative slots of the fast coarse pass.
 pub const COARSE_POINTS: usize = 100;
 
@@ -49,6 +49,25 @@ impl Layout {
     }
 }
 
+/// Thumbnail pixel size for a display aspect ratio: fit inside the
+/// THUMB_W x THUMB_H box, preserving the aspect. No letterbox is baked in -
+/// the black bars belong to the display frame, not to the stored image.
+pub fn frame_size_for(display_aspect: f64) -> (usize, usize) {
+    let aspect = if display_aspect.is_finite() && display_aspect > 0.0 {
+        display_aspect
+    } else {
+        THUMB_W as f64 / THUMB_H as f64
+    };
+    let box_aspect = THUMB_W as f64 / THUMB_H as f64;
+    if aspect >= box_aspect {
+        let height = ((THUMB_W as f64 / aspect).round() as usize).clamp(1, THUMB_H);
+        (THUMB_W, height)
+    } else {
+        let width = ((THUMB_H as f64 * aspect).round() as usize).clamp(1, THUMB_W);
+        (width, THUMB_H)
+    }
+}
+
 /// Bisection priority order over `count` slots: middle first, then the
 /// quarters, eighths, ... so the whole timeline is covered as early as
 /// possible. Every index appears exactly once.
@@ -79,20 +98,24 @@ mod tests {
 
     #[test]
     fn layout_is_bounded_and_spaced() {
-        // Short media: minimum spacing, fewer slots.
-        let short = Layout::for_duration(10 * 60 * 1000);
+        // Short media: minimum spacing, slots from the duration.
+        let short = Layout::for_duration(5 * 60 * 1000);
         assert_eq!(short.interval_ms, MIN_INTERVAL_MS);
-        assert_eq!(short.slot_count, 300);
+        assert_eq!(short.slot_count, 600);
+        // Ten minutes already fills every slot at half a second.
+        let long = Layout::for_duration(10 * 60 * 1000);
+        assert_eq!(long.slot_count, MAX_SLOTS);
+        assert_eq!(long.interval_ms, 500);
         // Two hours: capped at MAX_SLOTS.
         let movie = Layout::for_duration(2 * 60 * 60 * 1000);
         assert_eq!(movie.slot_count, MAX_SLOTS);
-        assert_eq!(movie.interval_ms, 12_000);
+        assert_eq!(movie.interval_ms, 6_000);
         // Degenerate durations still give one usable slot.
         let tiny = Layout::for_duration(0);
         assert_eq!(tiny.slot_count, 1);
         assert_eq!(tiny.interval_ms, MIN_INTERVAL_MS);
-        // Memory bound (checked at compile time).
-        const { assert!(MAX_SLOTS * FRAME_BYTES <= 35 * 1024 * 1024) };
+        // Memory bound (checked at compile time): < 70 MB worst case.
+        const { assert!(MAX_SLOTS * FRAME_BYTES <= 70 * 1024 * 1024) };
     }
 
     #[test]
@@ -107,6 +130,24 @@ mod tests {
         // Clamped at both ends.
         assert_eq!(layout.slot_for_time(-5.0), 0);
         assert_eq!(layout.slot_for_time(1000.0), layout.slot_count - 1);
+    }
+
+    #[test]
+    fn frame_size_keeps_the_video_aspect_without_padding() {
+        assert_eq!(frame_size_for(16.0 / 9.0), (THUMB_W, THUMB_H));
+        // 4:3 is limited by the height.
+        assert_eq!(frame_size_for(4.0 / 3.0), (120, THUMB_H));
+        // Portrait is limited by the height too, and stays narrow.
+        let (width, height) = frame_size_for(9.0 / 16.0);
+        assert_eq!(height, THUMB_H);
+        assert!(width <= THUMB_W / 2);
+        // Square and invalid inputs stay inside the box.
+        assert_eq!(frame_size_for(1.0), (THUMB_H, THUMB_H));
+        assert_eq!(frame_size_for(f64::NAN), (THUMB_W, THUMB_H));
+        for aspect in [0.5, 1.0, 1.33, 1.78, 2.39] {
+            let (w, h) = frame_size_for(aspect);
+            assert!(w >= 1 && h >= 1 && w <= THUMB_W && h <= THUMB_H);
+        }
     }
 
     #[test]

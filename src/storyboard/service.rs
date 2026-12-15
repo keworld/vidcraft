@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use egui::TextureHandle;
 
 use super::generator::{GenerateRequest, GeneratedFrame, Generator};
-use super::map::{Layout, THUMB_H, THUMB_W};
+use super::map::Layout;
 
 /// Media generation: results from an older generation are ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -140,7 +140,7 @@ impl StoryboardService {
                 continue;
             }
             let image = egui::ColorImage::from_rgba_unmultiplied(
-                [THUMB_W, THUMB_H],
+                [generated.width, generated.height],
                 &generated.frame.rgba,
             );
             let texture = ctx.load_texture(
@@ -215,7 +215,7 @@ pub fn cleanup_legacy_cache() {
 mod tests {
     use super::*;
     use crate::storyboard::generator::Frame;
-    use crate::storyboard::map::FRAME_BYTES;
+    use crate::storyboard::map::{FRAME_BYTES, THUMB_H, THUMB_W};
 
     fn ctx() -> egui::Context {
         egui::Context::default()
@@ -268,17 +268,23 @@ mod tests {
         let layout = Layout::for_duration(100_000);
         let mut service = StoryboardService::new();
         service.buffer.reset("file".to_string(), layout, Generation(2));
-        let frame = || Frame::new(vec![0; FRAME_BYTES]).unwrap();
+        let frame = || Frame {
+            rgba: vec![0; FRAME_BYTES],
+        };
         for slot in 0..4 {
             let _ = service.result_tx.send(GeneratedFrame {
                 generation: Generation(2),
                 slot,
+                width: THUMB_W,
+                height: THUMB_H,
                 frame: frame(),
             });
         }
         let _ = service.result_tx.send(GeneratedFrame {
             generation: Generation(1),
             slot: 9,
+            width: THUMB_W,
+            height: THUMB_H,
             frame: frame(),
         });
         service.poll(&ctx);

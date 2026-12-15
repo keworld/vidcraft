@@ -11,20 +11,13 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use super::map::{bisection_order, Layout, COARSE_POINTS, FRAME_BYTES, THUMB_H, THUMB_W};
+use super::map::{bisection_order, frame_size_for, Layout, COARSE_POINTS};
 use super::service::Generation;
 
-/// One decoded RGBA frame of the fixed thumbnail size.
+/// One decoded RGBA frame (already cropped to the video aspect).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub rgba: Vec<u8>,
-}
-
-impl Frame {
-    /// Only frames of the fixed thumbnail size are accepted.
-    pub fn new(rgba: Vec<u8>) -> Option<Self> {
-        (rgba.len() == FRAME_BYTES).then_some(Self { rgba })
-    }
 }
 
 /// One generated frame, stamped with the generation it belongs to.
@@ -32,6 +25,9 @@ impl Frame {
 pub struct GeneratedFrame {
     pub generation: Generation,
     pub slot: usize,
+    /// Frame pixel size (the video aspect, no letterbox).
+    pub width: usize,
+    pub height: usize,
     pub frame: Frame,
 }
 
@@ -77,17 +73,14 @@ impl Drop for Generator {
     }
 }
 
-/// Filter chain: square pixels, fit inside the thumbnail, centered pad.
-pub fn scale_filter() -> String {
-    format!(
-        "scale=iw*sar:ih,setsar=1,\
-         scale={THUMB_W}:{THUMB_H}:force_original_aspect_ratio=decrease,\
-         pad={THUMB_W}:{THUMB_H}:(ow-iw)/2:(oh-ih)/2"
-    )
+/// Filter chain: square pixels, then exactly the frame size computed from the
+/// video aspect. No padding - black bars are the display frame's job.
+pub fn scale_filter(width: usize, height: usize) -> String {
+    format!("scale=iw*sar:ih,setsar=1,scale={width}:{height}")
 }
 
 /// ffmpeg arguments for one coarse point: one RGBA frame on stdout.
-pub fn coarse_args(input: &str, time_s: f64) -> Vec<String> {
+pub fn coarse_args(input: &str, time_s: f64, width: usize, height: usize) -> Vec<String> {
     [
         "-nostdin",
         "-hide_banner",
@@ -110,7 +103,7 @@ pub fn coarse_args(input: &str, time_s: f64) -> Vec<String> {
         "-frames:v",
         "1",
         "-vf",
-        &scale_filter(),
+        &scale_filter(width, height),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -123,9 +116,9 @@ pub fn coarse_args(input: &str, time_s: f64) -> Vec<String> {
 }
 
 /// ffmpeg arguments for the sequential fine pass (keyframes only).
-pub fn fine_args(input: &str, interval_ms: u64) -> Vec<String> {
+pub fn fine_args(input: &str, interval_ms: u64, width: usize, height: usize) -> Vec<String> {
     let seconds = format!("{:.3}", interval_ms as f64 / 1000.0);
-    let filter = format!("fps=1/{seconds},{}", scale_filter());
+    let filter = format!("fps=1/{seconds},{}", scale_filter(width, height));
     [
         "-nostdin",
         "-hide_banner",
@@ -155,6 +148,47 @@ pub fn fine_args(input: &str, interval_ms: u64) -> Vec<String> {
     .collect()
 }
 
+/// Display aspect ratio of the first video stream, from ffprobe.
+pub fn probe_display_aspect(path: &str) -> Option<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,sample_aspect_ratio",
+            "-of",
+            "csv=p=0",
+            path,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    parse_probe_csv(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parse ffprobe `width,height,sar` into a display aspect ratio.
+pub fn parse_probe_csv(text: &str) -> Option<f64> {
+    let line = text.lines().next()?.trim();
+    let mut parts = line.split(',');
+    let width: f64 = parts.next()?.trim().parse().ok()?;
+    let height: f64 = parts.next()?.trim().parse().ok()?;
+    let sar = parts.next().unwrap_or("1:1").trim();
+    let sar = match sar.split_once(':') {
+        Some((num, den)) => match (num.trim().parse::<f64>(), den.trim().parse::<f64>()) {
+            (Ok(num), Ok(den)) if num > 0.0 && den > 0.0 => num / den,
+            _ => 1.0,
+        },
+        None => 1.0,
+    };
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(width * sar / height)
+}
+
 /// Coarse slots: bisection order, capped at [`COARSE_POINTS`].
 pub fn coarse_slots(slot_count: usize) -> Vec<usize> {
     bisection_order(slot_count)
@@ -181,12 +215,18 @@ fn stop(mut child: Child) {
 }
 
 fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<AtomicBool>) {
+    let Some(display_aspect) = probe_display_aspect(&request.path) else {
+        // Unusable media/ffprobe: stop quietly, no fallback decode.
+        return;
+    };
+    let (width, height) = frame_size_for(display_aspect);
+    let frame_bytes = width * height * 4;
     let layout = request.layout;
     for slot in coarse_slots(layout.slot_count) {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let args = coarse_args(&request.path, layout.time_for_slot(slot));
+        let args = coarse_args(&request.path, layout.time_for_slot(slot), width, height);
         let Some(mut child) = spawn_ffmpeg(&args) else {
             return;
         };
@@ -194,24 +234,24 @@ fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<At
             stop(child);
             return;
         };
-        let mut rgba = vec![0u8; FRAME_BYTES];
+        let mut rgba = vec![0u8; frame_bytes];
         let read = BufReader::new(stdout).read_exact(&mut rgba).is_ok();
         stop(child);
         if read && !cancel.load(Ordering::Relaxed) {
-            if let Some(frame) = Frame::new(rgba) {
-                let _ = results.send(GeneratedFrame {
-                    generation: request.generation,
-                    slot,
-                    frame,
-                });
-            }
+            let _ = results.send(GeneratedFrame {
+                generation: request.generation,
+                slot,
+                width,
+                height,
+                frame: Frame { rgba },
+            });
         }
     }
 
     if cancel.load(Ordering::Relaxed) {
         return;
     }
-    let args = fine_args(&request.path, layout.interval_ms);
+    let args = fine_args(&request.path, layout.interval_ms, width, height);
     let Some(mut child) = spawn_ffmpeg(&args) else {
         return;
     };
@@ -220,7 +260,7 @@ fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<At
         return;
     };
     let mut reader = BufReader::new(stdout);
-    let mut rgba = vec![0u8; FRAME_BYTES];
+    let mut rgba = vec![0u8; frame_bytes];
     for slot in 0..layout.slot_count {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -228,13 +268,13 @@ fn run(request: GenerateRequest, results: Sender<GeneratedFrame>, cancel: Arc<At
         if reader.read_exact(&mut rgba).is_err() {
             break;
         }
-        if let Some(frame) = Frame::new(rgba.clone()) {
-            let _ = results.send(GeneratedFrame {
-                generation: request.generation,
-                slot,
-                frame,
-            });
-        }
+        let _ = results.send(GeneratedFrame {
+            generation: request.generation,
+            slot,
+            width,
+            height,
+            frame: Frame { rgba: rgba.clone() },
+        });
     }
     stop(child);
 }
@@ -244,17 +284,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filter_fits_and_pads_the_fixed_size() {
-        let filter = scale_filter();
-        assert!(filter.contains("scale=160:90"));
-        assert!(filter.contains("pad=160:90"));
-        assert!(filter.contains("force_original_aspect_ratio=decrease"));
+    fn filter_matches_the_frame_size_without_padding() {
+        let filter = scale_filter(120, 90);
+        assert_eq!(filter, "scale=iw*sar:ih,setsar=1,scale=120:90");
+        assert!(!filter.contains("pad="));
         assert!(filter.contains("setsar=1"));
     }
 
     #[test]
+    fn ffprobe_csv_gives_the_display_aspect() {
+        assert!((parse_probe_csv("1920,1080,1:1\n").unwrap() - 16.0 / 9.0).abs() < 1e-6);
+        // Non-square pixels are honored.
+        assert!((parse_probe_csv("720,480,4:3").unwrap() - 2.0).abs() < 1e-6);
+        // Missing/invalid SAR means square pixels.
+        assert!((parse_probe_csv("640,480\n").unwrap() - 4.0 / 3.0).abs() < 1e-6);
+        assert!((parse_probe_csv("640,480,N/A").unwrap() - 4.0 / 3.0).abs() < 1e-6);
+        assert_eq!(parse_probe_csv("0,480,1:1"), None);
+        assert_eq!(parse_probe_csv(""), None);
+    }
+
+    #[test]
     fn coarse_args_extract_exactly_one_keyframe() {
-        let args = coarse_args("/media/movie.mkv", 12.5);
+        let args = coarse_args("/media/movie.mkv", 12.5, 160, 90);
         assert_eq!(args[0], "-nostdin");
         assert!(args.windows(2).any(|pair| pair == ["-ss", "12.500"]));
         assert!(args.windows(2).any(|pair| pair == ["-skip_frame", "nokey"]));
@@ -271,7 +322,7 @@ mod tests {
 
     #[test]
     fn fine_args_use_the_interval() {
-        let args = fine_args("/media/movie.mkv", 12_000);
+        let args = fine_args("/media/movie.mkv", 12_000, 160, 90);
         assert!(args.windows(2).any(|pair| pair == ["-skip_frame", "nokey"]));
         let filter = args
             .windows(2)
@@ -298,7 +349,11 @@ mod tests {
     #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
     fn probe_generator_produces_frames_and_cancels() {
         let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
-        let layout = Layout::for_duration(20_000);
+        let duration_ms = std::env::var("PV_THUMB_DURATION")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(20_000);
+        let layout = Layout::for_duration(duration_ms);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut generator = Generator::spawn(
             GenerateRequest {
@@ -312,9 +367,11 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("a frame arrives");
         assert_eq!(first.generation, Generation(1));
-        assert_eq!(first.frame.rgba.len(), FRAME_BYTES);
-        // The coarse pass is bisection-ordered: the middle slot comes first.
-        assert_eq!(first.slot, layout.slot_count / 2);
+        eprintln!("first frame {}x{} at slot {}", first.width, first.height, first.slot);
+        assert_eq!(first.frame.rgba.len(), first.width * first.height * 4);
+        // (Bisection order is covered by the pure coarse_slots test; a
+        // single-keyframe file cannot fill every coarse point.)
+        assert!(first.slot < layout.slot_count);
         let started = std::time::Instant::now();
         generator.cancel();
         assert!(
