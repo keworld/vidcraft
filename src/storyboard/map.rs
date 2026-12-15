@@ -3,8 +3,9 @@
 /// Thumbnail size (fixed by the plan).
 pub const THUMB_W: usize = 160;
 pub const THUMB_H: usize = 90;
-/// Raw RGBA size of one thumbnail.
-pub const FRAME_BYTES: usize = THUMB_W * THUMB_H * 4;
+/// Worst-case size of one stored frame: YUV 4:2:0 (1.5 bytes per pixel),
+/// exactly what ffmpeg decodes to. RGBA is only materialized for the GPU.
+pub const FRAME_BYTES: usize = THUMB_W * THUMB_H * 3 / 2;
 /// Thumbnails per second of video: FIXED for every media, so seek precision
 /// never depends on duration. 5/s (one every 200 ms) is the comfort point:
 /// consecutive images stay clearly related while scrubbing, and 10/s merely
@@ -105,6 +106,15 @@ mod tests {
         // Clamped at both ends.
         assert_eq!(layout.slot_for_time(-5.0), 0);
         assert_eq!(layout.slot_for_time(1000.0), layout.slot_count - 1);
+    }
+
+    #[test]
+    fn one_hour_fits_the_500_mb_budget() {
+        let hour = Layout::for_duration(60 * 60 * 1000);
+        // Fixed 5 frames/s: the seek experience is unchanged.
+        assert_eq!(hour.slot_count, 5 * 60 * 60);
+        let bytes = hour.slot_count * FRAME_BYTES;
+        assert!(bytes <= 500 * 1024 * 1024, "1h = {bytes} bytes");
     }
 
     #[test]

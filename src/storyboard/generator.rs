@@ -14,10 +14,11 @@ use std::thread::{self, JoinHandle};
 use super::map::{frame_size_for, Layout, FRAMES_PER_SECOND};
 use super::service::Generation;
 
-/// One decoded RGBA frame (already cropped to the video aspect).
+/// One decoded YUV 4:2:0 frame (already cropped to the video aspect). It is
+/// kept compressed-as-decoded: 1.5 bytes per pixel instead of 4.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    pub rgba: Vec<u8>,
+    pub data: Vec<u8>,
 }
 
 /// One generated frame, stamped with the generation it belongs to.
@@ -165,7 +166,7 @@ pub fn fine_args(input: &str, interval_ms: u64, width: usize, height: usize) -> 
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgba",
+        "yuv420p",
         "pipe:1",
     ]
     .into_iter()
@@ -337,7 +338,7 @@ fn extract_window(
         })
     });
     let mut stdout = BufReader::new(stdout);
-    let mut rgba = vec![0u8; context.width * context.height * 4];
+    let mut data = vec![0u8; context.width * context.height * 3 / 2];
     loop {
         if cancel.load(Ordering::Relaxed)
             || demand
@@ -346,7 +347,7 @@ fn extract_window(
         {
             break;
         }
-        if stdout.read_exact(&mut rgba).is_err() {
+        if stdout.read_exact(&mut data).is_err() {
             break;
         }
         let Ok(pts) = pts_receiver.recv() else {
@@ -360,7 +361,7 @@ fn extract_window(
             slot,
             width: context.width,
             height: context.height,
-            frame: Frame { rgba: rgba.clone() },
+            frame: Frame { data: data.clone() },
         });
         if pts >= end {
             break;
@@ -421,7 +422,7 @@ pub fn window_args(input: &str, start_s: f64, width: usize, height: usize) -> Ve
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgba",
+        "yuv420p",
         "pipe:1",
     ]
     .into_iter()
@@ -449,12 +450,12 @@ fn fine_pass(
         return;
     };
     let mut reader = BufReader::new(stdout);
-    let mut rgba = vec![0u8; context.width * context.height * 4];
+    let mut data = vec![0u8; context.width * context.height * 3 / 2];
     for slot in 0..context.layout.slot_count {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if reader.read_exact(&mut rgba).is_err() {
+        if reader.read_exact(&mut data).is_err() {
             break;
         }
         let _ = results.send(GeneratedFrame {
@@ -462,7 +463,7 @@ fn fine_pass(
             slot,
             width: context.width,
             height: context.height,
-            frame: Frame { rgba: rgba.clone() },
+            frame: Frame { data: data.clone() },
         });
     }
     stop(child);
@@ -585,7 +586,7 @@ mod tests {
             .expect("a frame arrives");
         assert_eq!(first.generation, Generation(1));
         eprintln!("first frame {}x{} at slot {}", first.width, first.height, first.slot);
-        assert_eq!(first.frame.rgba.len(), first.width * first.height * 4);
+        assert_eq!(first.frame.data.len(), first.width * first.height * 3 / 2);
         // (Bisection order is covered by the pure coarse_slots test; a
         // single-keyframe file cannot fill every coarse point.)
         assert!(first.slot < layout.slot_count);

@@ -211,8 +211,10 @@ impl StoryboardService {
             return Some(texture);
         }
         let (width, height) = self.buffer.frame_size()?;
-        let rgba = &self.buffer.frame(slot)?.rgba;
-        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+        let data = &self.buffer.frame(slot)?.data;
+        // YUV stays in RAM; RGBA exists only for the GPU upload.
+        let rgba = yuv420_to_rgba(width, height, data)?;
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
         let texture = ctx.load_texture(
             format!("storyboard-{slot}"),
             image,
@@ -238,6 +240,32 @@ impl StoryboardService {
     pub fn loaded(&self) -> usize {
         self.buffer.loaded()
     }
+}
+
+/// Convert a YUV 4:2:0 frame (ffmpeg's native output) to RGBA for the GPU.
+pub fn yuv420_to_rgba(width: usize, height: usize, data: &[u8]) -> Option<Vec<u8>> {
+    let y_size = width.checked_mul(height)?;
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+    let uv_size = chroma_w.checked_mul(chroma_h)?;
+    if data.len() < y_size + uv_size * 2 {
+        return None;
+    }
+    let (luma, chroma) = data.split_at(y_size);
+    let (u_plane, v_plane) = chroma.split_at(uv_size);
+    let mut rgba = Vec::with_capacity(y_size * 4);
+    for row in 0..height {
+        for col in 0..width {
+            let y = f32::from(luma[row * width + col]);
+            let u = f32::from(u_plane[(row / 2) * chroma_w + col / 2]) - 128.0;
+            let v = f32::from(v_plane[(row / 2) * chroma_w + col / 2]) - 128.0;
+            let r = (y + 1.402 * v).clamp(0.0, 255.0) as u8;
+            let g = (y - 0.344_136 * u - 0.714_136 * v).clamp(0.0, 255.0) as u8;
+            let b = (y + 1.772 * u).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    Some(rgba)
 }
 
 /// Directories the legacy thumbnail pipeline could have created (exact
@@ -290,7 +318,7 @@ mod tests {
 
     fn frame() -> Frame {
         Frame {
-            rgba: vec![1; FRAME_BYTES],
+            data: vec![1; FRAME_BYTES],
         }
     }
 
@@ -368,6 +396,26 @@ mod tests {
         assert_eq!(service.loaded(), 4);
         // The stale generation never lands.
         assert_eq!(service.loaded(), 4);
+    }
+
+    #[test]
+    fn yuv420_converts_to_rgba() {
+        // 2x2: four luma samples, one U and one V.
+        let black = vec![0, 0, 0, 0, 128, 128];
+        let rgba = yuv420_to_rgba(2, 2, &black).unwrap();
+        assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
+        // Neutral chroma stays achromatic.
+        let gray = vec![128, 128, 128, 128, 128, 128];
+        let rgba = yuv420_to_rgba(2, 2, &gray).unwrap();
+        assert_eq!(&rgba[..4], &[128, 128, 128, 255]);
+        // Red-dominant chroma stays red-dominant.
+        let red = vec![76, 76, 76, 76, 85, 255];
+        let rgba = yuv420_to_rgba(2, 2, &red).unwrap();
+        assert!(rgba[0] > 200 && rgba[1] < 20 && rgba[2] < 20, "{rgba:?}");
+        // Truncated data is rejected.
+        assert_eq!(yuv420_to_rgba(2, 2, &[0; 5]), None);
+        // Odd sizes round the chroma plane up.
+        assert!(yuv420_to_rgba(3, 3, &[128; 9 + 4 + 4]).is_some());
     }
 
     #[test]
