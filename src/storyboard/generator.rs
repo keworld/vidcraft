@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::map::{frame_size_for, Layout, FRAMES_PER_SECOND};
+use super::map::{frame_size_for, Layout, INTERVAL_MS};
 use super::service::Generation;
 
 /// One decoded frame (already cropped to the video aspect), stored as a
@@ -468,7 +468,8 @@ pub fn slot_for_pts(pts: f64, slot_count: usize) -> Option<usize> {
         return None;
     }
     // Epsilon: 10.2 * 5 is 50.999... in floating point.
-    let slot = (pts * FRAMES_PER_SECOND as f64 + 1e-6).floor() as usize;
+    // Same 333 ms grid as the layout (integer milliseconds).
+    let slot = (pts * 1000.0 / INTERVAL_MS as f64 + 1e-6).floor() as usize;
     (slot < slot_count).then_some(slot)
 }
 
@@ -476,7 +477,8 @@ pub fn slot_for_pts(pts: f64, slot_count: usize) -> Option<usize> {
 /// showinfo so each output frame can be mapped to its exact slot.
 pub fn window_args(input: &str, start_s: f64, width: usize, height: usize) -> Vec<String> {
     let filter = format!(
-        "fps={FRAMES_PER_SECOND},{},showinfo",
+        "fps=1/{:.3},{},showinfo",
+        INTERVAL_MS as f64 / 1000.0,
         scale_filter(width, height)
     );
     [
@@ -578,14 +580,14 @@ mod tests {
 
     #[test]
     fn fine_args_use_the_interval() {
-        let args = fine_args("/media/movie.mkv", 200, 160, 90);
+        let args = fine_args("/media/movie.mkv", INTERVAL_MS, 160, 90);
         assert!(!args.contains(&"-skip_frame".to_string()), "every frame is decoded");
         let filter = args
             .windows(2)
             .find(|pair| pair[0] == "-vf")
             .map(|pair| pair[1].clone())
             .unwrap();
-        assert!(filter.starts_with("fps=1/0.200,"));
+        assert!(filter.starts_with("fps=1/0.333,"));
         assert!(filter.contains("scale=160:90"));
         // No per-point seek in the sequential pass.
         assert!(!args.contains(&"-ss".to_string()));
@@ -640,11 +642,14 @@ mod tests {
 
     #[test]
     fn pts_maps_to_its_exact_slot() {
+        let step = INTERVAL_MS as f64 / 1000.0;
         assert_eq!(slot_for_pts(0.0, 100), Some(0));
-        assert_eq!(slot_for_pts(10.2, 100), Some(51));
-        assert_eq!(slot_for_pts(10.19, 100), Some(50));
-        assert_eq!(slot_for_pts(19.999, 100), Some(99));
-        assert_eq!(slot_for_pts(20.0, 100), None);
+        assert_eq!(slot_for_pts(step - 0.001, 100), Some(0));
+        assert_eq!(slot_for_pts(step, 100), Some(1));
+        assert_eq!(slot_for_pts(step * 3.0, 100), Some(3));
+        assert_eq!(slot_for_pts(step * 3.0 + step * 0.9, 100), Some(3));
+        assert_eq!(slot_for_pts(10.2, 100), Some(30));
+        assert_eq!(slot_for_pts(step * 100.0, 100), None);
         assert_eq!(slot_for_pts(-1.0, 100), None);
         assert_eq!(slot_for_pts(f64::NAN, 100), None);
     }
@@ -660,7 +665,7 @@ mod tests {
             .find(|pair| pair[0] == "-vf")
             .map(|pair| pair[1].clone())
             .unwrap();
-        assert!(filter.starts_with("fps=5,"));
+        assert!(filter.starts_with("fps=1/0.333,"));
         assert!(filter.ends_with(",showinfo"));
         assert!(filter.contains("scale=160:90"));
     }

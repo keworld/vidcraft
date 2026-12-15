@@ -8,10 +8,12 @@ pub const THUMB_H: usize = 90;
 /// variable-size; this is only used for RAM estimates.
 pub const FRAME_BUDGET_BYTES: usize = 8 * 1024;
 /// Thumbnails per second of video: FIXED for every media, so seek precision
-/// never depends on duration. 5/s (one every 200 ms) is the comfort point:
-/// consecutive images stay clearly related while scrubbing, and 10/s merely
-/// doubles memory and generation cost for little perceptual gain.
-pub const FRAMES_PER_SECOND: u32 = 5;
+/// never depends on duration. Measured with the hover probe: no cursor update
+/// (fast or slow movement) ever stepped <= 0.2 s, so 5/s was never resolved;
+/// the slowest deliberate movements still step ~0.6-1.4 s, so 3/s (333 ms)
+/// keeps the positional error under a third of a second while cutting frames,
+/// RAM and generation work by ~40 % versus 5/s.
+pub const FRAMES_PER_SECOND: u32 = 3;
 /// Spacing between two thumbnails, derived from the fixed rate.
 pub const INTERVAL_MS: u64 = 1000 / FRAMES_PER_SECOND as u64;
 
@@ -78,16 +80,17 @@ mod tests {
 
     #[test]
     fn layout_is_a_fixed_rate_for_every_media() {
-        // Fixed 5 frames per second, whatever the duration.
+        // Fixed 3 frames per second (333 ms grid), whatever the duration.
+        assert_eq!(INTERVAL_MS, 333);
         let short = Layout::for_duration(5 * 60 * 1000);
         assert_eq!(short.interval_ms, INTERVAL_MS);
-        assert_eq!(short.slot_count, 5 * 60 * 5);
+        assert_eq!(short.slot_count, 901);
         let long = Layout::for_duration(10 * 60 * 1000);
         assert_eq!(long.interval_ms, INTERVAL_MS);
-        assert_eq!(long.slot_count, 10 * 60 * 5);
-        // Two hours: no cap, ~2 GB of frames by policy (no RAM budget).
+        assert_eq!(long.slot_count, 1802);
+        // Two hours: no cap (no RAM budget).
         let movie = Layout::for_duration(2 * 60 * 60 * 1000);
-        assert_eq!(movie.slot_count, 2 * 60 * 60 * 5);
+        assert_eq!(movie.slot_count, 21622);
         assert_eq!(movie.interval_ms, INTERVAL_MS);
         // Degenerate durations still give one usable slot.
         let tiny = Layout::for_duration(0);
@@ -112,8 +115,8 @@ mod tests {
     #[test]
     fn one_hour_fits_the_500_mb_budget() {
         let hour = Layout::for_duration(60 * 60 * 1000);
-        // Fixed 5 frames/s: the seek experience is unchanged.
-        assert_eq!(hour.slot_count, 5 * 60 * 60);
+        // Fixed 3 frames/s.
+        assert_eq!(hour.slot_count, 10811);
         let bytes = hour.slot_count * FRAME_BUDGET_BYTES;
         assert!(bytes <= 500 * 1024 * 1024, "1h = {bytes} bytes");
     }
