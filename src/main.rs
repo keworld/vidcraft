@@ -30,6 +30,7 @@ mod subtitle;
 mod resume;
 mod thumbnail;
 mod file_id;
+mod storyboard;
 
 
 /// Parsed command line.
