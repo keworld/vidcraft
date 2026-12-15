@@ -9,7 +9,12 @@ pub const THUMB_H: usize = 90;
 pub const FRAME_BUDGET_BYTES: usize = 8 * 1024;
 /// Density bounds. The rate is computed from the duration, never fixed.
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 10;
+/// Upper bound: the typical source frame rate. Above it consecutive slots
+/// repeat the same decoded frame, so nothing new is shown. (24 fps is a
+/// motion-playback threshold, not a limit for static previews - what matters
+/// here is positional error, which the duration model bounds by the measured
+/// cursor step.)
+pub const MAX_FPS: u32 = 30;
 /// Calibration from the hover probe (`seek-full.csv`, 1785 px bar): the
 /// slowest 10 % of cursor steps were 0.46 s on a 35 min video. Steps grow
 /// linearly with duration (same hand speed, `Δt ∝ T/W`), so a slot no wider
@@ -96,11 +101,11 @@ mod tests {
         assert_eq!(frames_per_second(35 * 60 * 1000), 3);
         let probe = Layout::for_duration(35 * 60 * 1000);
         assert_eq!(probe.interval_ms, 333);
-        // Short videos are dense...
+        // Short videos are dense (capped at the source frame rate)...
         assert_eq!(frames_per_second(2 * 60 * 1000), MAX_FPS);
         let short = Layout::for_duration(2 * 60 * 1000);
-        assert_eq!(short.interval_ms, 100);
-        assert_eq!(short.slot_count, 1200);
+        assert_eq!(short.interval_ms, 33);
+        assert_eq!(short.slot_count, 3637);
         // ...long videos are sparse, down to the floor.
         assert_eq!(frames_per_second(2 * 60 * 60 * 1000), MIN_FPS);
         let movie = Layout::for_duration(2 * 60 * 60 * 1000);
@@ -114,7 +119,7 @@ mod tests {
         // Degenerate durations still give one usable slot.
         let tiny = Layout::for_duration(0);
         assert_eq!(tiny.slot_count, 1);
-        assert_eq!(tiny.interval_ms, 100);
+        assert_eq!(tiny.interval_ms, 33);
     }
 
     #[test]
