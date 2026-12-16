@@ -1105,6 +1105,8 @@ impl VidCraftApp {
             } else {
                 target
             };
+            // Commit bypasses hover debounce: serve this exact slot first.
+            self.storyboard.demand_commit(target);
             self.seek_to_exact(target);
             if output.drag_released || output.wheel_released {
                 let resume = self.scrub_resume.take().unwrap_or(false);

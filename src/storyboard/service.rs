@@ -194,8 +194,7 @@ impl StoryboardService {
         let slot = layout.slot_for_time(time_s);
         let texture = self.texture_for_slot(ctx, slot);
         if texture.is_none() {
-            // Nothing there yet: the generator serves this window before any
-            // background work.
+            // Nothing there yet: ask the generator scheduler to prioritize it.
             if let Some(generator) = &self.generator {
                 generator.demand(time_s);
             }
@@ -204,6 +203,13 @@ impl StoryboardService {
             time: layout.time_for_slot(slot),
             texture: texture?,
         })
+    }
+
+    /// Commit (click/release): demand bypassing hover debounce.
+    pub fn demand_commit(&self, time_s: f64) {
+        if let Some(generator) = &self.generator {
+            generator.demand_commit(time_s);
+        }
     }
 
     fn texture_for_slot(
