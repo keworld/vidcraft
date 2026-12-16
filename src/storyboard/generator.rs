@@ -481,6 +481,389 @@ fn extract_point(
     }
 }
 
+/// Pure gap-scheduler for storyboard generation (Phase 2a).
+///
+/// This module is deterministic and has no I/O. It is wired into the runtime
+/// in a later phase; for now it only proves the decision rules with tests.
+pub mod scheduler {
+    use std::collections::BTreeMap;
+
+    /// Milliseconds since an arbitrary monotonic origin (test-friendly time).
+    pub type Ms = u64;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ExitKind {
+        /// Child stopped at its requested range end / EOF naturally.
+        Natural,
+        /// Scheduler killed it (restart/cancel). Must NOT count as failure.
+        Killed,
+        /// Non-zero exit or spawn failure. Counts as no-progress when applicable.
+        Crashed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Event {
+        CursorChanged { slot: usize },
+        CursorCommit { slot: usize },
+        FrameDecoded { pts_ms: u64 },
+        ChildExited { made_progress: bool, kind: ExitKind },
+        /// End of file observed. `last_decoded_pts_ms` is the PTS of the last
+        /// decoded frame (if any); used to fill the tail when EOF was reached
+        /// before the nominal last slot (file shorter / rounding).
+        EndOfFile { last_decoded_pts_ms: Option<u64> },
+        /// Wake-up tick (e.g. WaitUntil deadline reached).
+        Tick,
+        Cancel,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ChildRun {
+        pub start_slot: usize,
+        /// Exclusive end slot (the gap range limit at spawn time).
+        pub end_slot: usize,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Action {
+        Continue,
+        /// Wait until the given deadline (scheduler should wake then).
+        WaitUntil(Ms),
+        /// Kill current child (if any) and spawn a new child starting at `slot`.
+        Restart { slot: usize },
+        /// Spawn a child for the given gap range [start_slot, end_slot).
+        SpawnGap { start_slot: usize, end_slot: usize },
+        /// All slots filled or unfillable; no child should run.
+        Done,
+        /// Cancel: kill child and exit.
+        Cancel,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Config {
+        pub slot_count: usize,
+        /// Frames per second of the slot grid (slots are 1/fps seconds).
+        pub fps: u32,
+        /// Dwell debounce in ms before restarting on hover.
+        pub t_dwell_ms: Ms,
+        /// Max defer while hovering continuously over missing slots.
+        pub max_defer_ms: Ms,
+        /// Break-even distance (video seconds). Within this, keep decoding.
+        pub breakeven_s: f64,
+        /// Failure count before a frontier slot becomes unfillable.
+        pub max_failures: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct State {
+        pub filled: Vec<bool>,
+        pub unfillable: Vec<bool>,
+        pub frontier_failures: BTreeMap<usize, u32>,
+        /// PTS of the last decoded frame (video seconds).
+        pub decode_pos: Option<f64>,
+        pub child: Option<ChildRun>,
+        pub cursor_slot: Option<usize>,
+        pub cursor_changed_at: Option<Ms>,
+        /// First time cursor entered a missing slot that was not Continued.
+        pub pending_since: Option<Ms>,
+    }
+
+    impl State {
+        pub fn new(slot_count: usize) -> Self {
+            Self {
+                filled: vec![false; slot_count],
+                unfillable: vec![false; slot_count],
+                frontier_failures: BTreeMap::new(),
+                decode_pos: None,
+                child: None,
+                cursor_slot: None,
+                cursor_changed_at: None,
+                pending_since: None,
+            }
+        }
+
+        pub fn filled_count(&self) -> usize {
+            self.filled.iter().filter(|&&v| v).count()
+        }
+
+        pub fn unfillable_count(&self) -> usize {
+            self.unfillable.iter().filter(|&&v| v).count()
+        }
+
+        pub fn is_done(&self) -> bool {
+            let total = self.filled.len();
+            total == 0 || self.filled_count() + self.unfillable_count() >= total
+        }
+
+        pub fn slot_time_s(&self, slot: usize, fps: u32) -> f64 {
+            slot as f64 / fps.max(1) as f64
+        }
+
+        fn is_missing(&self, slot: usize) -> bool {
+            slot < self.filled.len() && !self.filled[slot] && !self.unfillable[slot]
+        }
+    }
+
+    fn clamp_slot(slot: usize, slot_count: usize) -> Option<usize> {
+        if slot_count == 0 { return None; }
+        Some(slot.min(slot_count - 1))
+    }
+
+    /// Find first missing (fillable gap) slot at/after `from`, else None.
+    pub fn next_gap_start(state: &State, from: usize) -> Option<usize> {
+        let n = state.filled.len();
+        if n == 0 { return None; }
+        let start = from.min(n.saturating_sub(1));
+        (start..n).find(|&s| state.is_missing(s))
+    }
+
+    /// Find earliest missing slot in whole range.
+    pub fn earliest_gap_start(state: &State) -> Option<usize> {
+        next_gap_start(state, 0)
+    }
+
+    /// End (exclusive) of contiguous gap starting at `start` (missing slots only).
+    pub fn gap_end(state: &State, start: usize) -> usize {
+        let n = state.filled.len();
+        let mut end = start;
+        while end < n && state.is_missing(end) {
+            end += 1;
+        }
+        end
+    }
+
+    /// Gap that contains `slot` (missing). Returns (start,end) or None.
+    pub fn gap_containing(state: &State, slot: usize) -> Option<(usize, usize)> {
+        if !state.is_missing(slot) { return None; }
+        let mut start = slot;
+        while start > 0 && state.is_missing(start - 1) { start -= 1; }
+        Some((start, gap_end(state, start)))
+    }
+
+    /// First missing slot in a range [start,end).
+    pub fn first_missing_in_range(state: &State, start: usize, end: usize) -> Option<usize> {
+        (start..end.min(state.filled.len())).find(|&s| state.is_missing(s))
+    }
+
+    pub fn slot_for_pts_ms(pts_ms: u64, fps: u32, slot_count: usize) -> Option<usize> {
+        if fps == 0 || slot_count == 0 { return None; }
+        let pts_s = pts_ms as f64 / 1000.0;
+        let slot = (pts_s * fps as f64 + 1e-6).floor() as usize;
+        (slot < slot_count).then_some(slot)
+    }
+
+    fn mark_filled(state: &mut State, slot: usize) {
+        if slot < state.filled.len() && !state.filled[slot] && !state.unfillable[slot] {
+            state.filled[slot] = true;
+            state.frontier_failures.remove(&slot);
+        }
+    }
+
+    fn child_covers_cursor_near(state: &State, cfg: &Config, cursor: usize) -> bool {
+        let Some(child) = state.child else { return false; };
+        if cursor < child.start_slot || cursor >= child.end_slot { return false; }
+        let Some(decode_pos) = state.decode_pos else {
+            // No progress known yet: only "near" if cursor is at/before start.
+            return cursor == child.start_slot;
+        };
+        let cursor_t = state.slot_time_s(cursor, cfg.fps);
+        (cursor_t - decode_pos) <= cfg.breakeven_s
+    }
+
+    fn pick_gap_spawn(state: &State, cfg: &Config) -> Option<(usize, usize)> {
+        if state.is_done() { return None; }
+        // (1) gap containing cursor -> start at cursor slot.
+        if let Some(cursor) = state.cursor_slot {
+            if let Some((_start, end)) = gap_containing(state, cursor) {
+                return Some((cursor, end));
+            }
+        }
+        // (2) gap at/after decode_pos -> start at gap start.
+        let from = state.decode_pos
+            .map(|p| (p * cfg.fps as f64 + 1e-6).floor() as usize)
+            .unwrap_or(0);
+        if let Some(start) = next_gap_start(state, from) {
+            let end = gap_end(state, start);
+            return Some((start, end));
+        }
+        // (3) earliest gap -> start at gap start.
+        if let Some(start) = earliest_gap_start(state) {
+            let end = gap_end(state, start);
+            return Some((start, end));
+        }
+        None
+    }
+
+    /// Pure decision function. Mutates `state` only with scheduler-owned state
+    /// (timestamps, pending_since, filled/unfillable bookkeeping on frame/exit)
+    /// and returns the action to take.
+    pub fn next_action(state: &mut State, cfg: &Config, event: Event, now: Ms) -> Action {
+        match event {
+            Event::Cancel => {
+                state.child = None;
+                state.pending_since = None;
+                Action::Cancel
+            }
+            Event::CursorChanged { slot } => {
+                let slot = match clamp_slot(slot, state.filled.len()) { Some(s) => s, None => return Action::Done };
+                state.cursor_slot = Some(slot);
+                state.cursor_changed_at = Some(now); // always, even when Continue
+                if !state.is_missing(slot) {
+                    state.pending_since = None;
+                    return Action::Continue;
+                }
+                if child_covers_cursor_near(state, cfg, slot) {
+                    state.pending_since = None;
+                    return Action::Continue;
+                }
+                let pending = *state.pending_since.get_or_insert(now);
+                let changed = state.cursor_changed_at.unwrap_or(now);
+                let dwell = changed.saturating_add(cfg.t_dwell_ms);
+                let max_defer = pending.saturating_add(cfg.max_defer_ms);
+                let deadline = dwell.min(max_defer);
+                if now >= deadline {
+                    state.pending_since = None;
+                    state.child = Some(ChildRun { start_slot: slot, end_slot: gap_end(state, slot).max(slot + 1) });
+                    return Action::Restart { slot };
+                }
+                Action::WaitUntil(deadline)
+            }
+            Event::CursorCommit { slot } => {
+                let slot = match clamp_slot(slot, state.filled.len()) { Some(s) => s, None => return Action::Done };
+                state.cursor_slot = Some(slot);
+                state.cursor_changed_at = Some(now);
+                state.pending_since = None;
+                if !state.is_missing(slot) {
+                    return Action::Continue;
+                }
+                state.child = Some(ChildRun { start_slot: slot, end_slot: gap_end(state, slot).max(slot + 1) });
+                Action::Restart { slot }
+            }
+            Event::FrameDecoded { pts_ms } => {
+                if let Some(slot) = slot_for_pts_ms(pts_ms, cfg.fps, state.filled.len()) {
+                    mark_filled(state, slot);
+                    state.decode_pos = Some(pts_ms as f64 / 1000.0);
+                }
+                if state.is_done() {
+                    state.child = None;
+                    Action::Done
+                } else {
+                    Action::Continue
+                }
+            }
+            Event::ChildExited { made_progress, kind } => {
+                let old_child = state.child.take();
+                if kind != ExitKind::Killed {
+                    if !made_progress {
+                        if let Some(child) = old_child {
+                            if let Some(frontier) = first_missing_in_range(state, child.start_slot, child.end_slot) {
+                                let count = state.frontier_failures.entry(frontier).or_insert(0);
+                                *count += 1;
+                                if *count >= cfg.max_failures {
+                                    state.unfillable[frontier] = true;
+                                    state.frontier_failures.remove(&frontier);
+                                }
+                            }
+                        }
+                    } else {
+                        // progress was made; clear failures for slots that got filled is handled by mark_filled
+                    }
+                }
+                // After exit, if cursor is pending and due, prefer cursor gap (rule 5(1)).
+                if let Some(cursor) = state.cursor_slot {
+                    if state.is_missing(cursor) {
+                        if let Some(pending) = state.pending_since {
+                            let changed = state.cursor_changed_at.unwrap_or(pending);
+                            let deadline = changed.saturating_add(cfg.t_dwell_ms).min(pending.saturating_add(cfg.max_defer_ms));
+                            if now >= deadline {
+                                state.pending_since = None;
+                                state.child = Some(ChildRun { start_slot: cursor, end_slot: gap_end(state, cursor).max(cursor + 1) });
+                                return Action::Restart { slot: cursor };
+                            }
+                            return Action::WaitUntil(deadline);
+                        }
+                    }
+                }
+                if state.is_done() {
+                    return Action::Done;
+                }
+                match pick_gap_spawn(state, cfg) {
+                    Some((start, end)) => {
+                        state.child = Some(ChildRun { start_slot: start, end_slot: end.max(start + 1) });
+                        if Some(start) == state.cursor_slot {
+                            Action::Restart { slot: start }
+                        } else {
+                            Action::SpawnGap { start_slot: start, end_slot: end.max(start + 1) }
+                        }
+                    }
+                    None => {
+                        state.child = None;
+                        Action::Done
+                    }
+                }
+            }
+            Event::EndOfFile { last_decoded_pts_ms } => {
+                // Treat like a natural exit with no child range info; pick next gap.
+                state.child = None;
+                if let Some(pts_ms) = last_decoded_pts_ms {
+                    if let Some(last_slot) = slot_for_pts_ms(pts_ms, cfg.fps, state.filled.len()) {
+                        // Fill tail slots that are beyond last decoded slot but within
+                        // the nominal range when we've reached EOF (last frame stands in).
+                        // Only fill slots after last_slot up to end of file range.
+                        let mut s = last_slot + 1;
+                        while s < state.filled.len() {
+                            if state.is_missing(s) {
+                                // mark as filled by last-frame stand-in
+                                state.filled[s] = true;
+                                state.frontier_failures.remove(&s);
+                            }
+                            s += 1;
+                        }
+                        state.decode_pos = Some(pts_ms as f64 / 1000.0);
+                    }
+                }
+                if state.is_done() { return Action::Done; }
+                match pick_gap_spawn(state, cfg) {
+                    Some((start, end)) => {
+                        state.child = Some(ChildRun { start_slot: start, end_slot: end.max(start + 1) });
+                        if Some(start) == state.cursor_slot {
+                            Action::Restart { slot: start }
+                        } else {
+                            Action::SpawnGap { start_slot: start, end_slot: end.max(start + 1) }
+                        }
+                    }
+                    None => Action::Done,
+                }
+            }
+            Event::Tick => {
+                // Wake: if cursor is pending and deadline reached, restart.
+                if let Some(cursor) = state.cursor_slot {
+                    if state.is_missing(cursor) {
+                        if let Some(pending) = state.pending_since {
+                            let changed = state.cursor_changed_at.unwrap_or(pending);
+                            let deadline = changed.saturating_add(cfg.t_dwell_ms).min(pending.saturating_add(cfg.max_defer_ms));
+                            if now >= deadline {
+                                state.pending_since = None;
+                                state.child = Some(ChildRun { start_slot: cursor, end_slot: gap_end(state, cursor).max(cursor + 1) });
+                                return Action::Restart { slot: cursor };
+                            }
+                            return Action::WaitUntil(deadline);
+                        }
+                    }
+                }
+                if state.is_done() { return Action::Done; }
+                // No pending cursor action; if no child, pick next gap.
+                if state.child.is_none() {
+                    if let Some((start, end)) = pick_gap_spawn(state, cfg) {
+                        state.child = Some(ChildRun { start_slot: start, end_slot: end.max(start + 1) });
+                        return Action::SpawnGap { start_slot: start, end_slot: end.max(start + 1) };
+                    }
+                }
+                Action::Continue
+            }
+        }
+    }
+}
+
 /// PTS printed by ffmpeg's showinfo filter (`pts_time:12.345`).
 pub fn parse_showinfo_pts(line: &str) -> Option<f64> {
     let rest = line.split("pts_time:").nth(1)?;
@@ -837,6 +1220,403 @@ mod tests {
     /// - PV_THUMB_PROBE=<media file> (required)
     /// - PV_THUMB_DURATION_MS=<ms> (optional; if missing, probed via ffprobe)
     /// - PV_THUMB_RUNS=<n> (optional, default 5)
+
+    fn test_cfg() -> super::scheduler::Config {
+        super::scheduler::Config {
+            slot_count: 10,
+            fps: 1,
+            t_dwell_ms: 80,
+            max_defer_ms: 300,
+            breakeven_s: 2.0,
+            max_failures: 3,
+        }
+    }
+
+    #[test]
+    fn scheduler_cursor_in_filled_is_noop() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut st = State::new(10);
+        st.filled[3] = true;
+        let a = next_action(&mut st, &test_cfg(), Event::CursorChanged { slot: 3 }, 100);
+        assert_eq!(a, Action::Continue);
+        assert_eq!(st.pending_since, None);
+        assert_eq!(st.cursor_changed_at, Some(100));
+    }
+
+    #[test]
+    fn scheduler_cursor_in_unfillable_is_noop() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut st = State::new(10);
+        st.unfillable[4] = true;
+        let a = next_action(&mut st, &test_cfg(), Event::CursorChanged { slot: 4 }, 100);
+        assert_eq!(a, Action::Continue);
+        assert_eq!(st.pending_since, None);
+    }
+
+    #[test]
+    fn scheduler_child_covers_cursor_near_continues() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, State};
+        let mut st = State::new(10);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 10 });
+        st.decode_pos = Some(3.0);
+        let a = next_action(&mut st, &test_cfg(), Event::CursorChanged { slot: 4 }, 100);
+        assert_eq!(a, Action::Continue);
+        assert_eq!(st.pending_since, None);
+        assert_eq!(st.cursor_changed_at, Some(100));
+    }
+
+    #[test]
+    fn scheduler_child_covers_cursor_far_waits_then_restarts() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, State};
+        let mut cfg = test_cfg();
+        cfg.breakeven_s = 2.0;
+        let mut st = State::new(20);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 20 });
+        st.decode_pos = Some(1.0);
+        let a = next_action(&mut st, &cfg, Event::CursorChanged { slot: 8 }, 1000);
+        assert_eq!(a, Action::WaitUntil(1080));
+        assert_eq!(st.pending_since, Some(1000));
+        assert_eq!(st.cursor_changed_at, Some(1000));
+        let a2 = next_action(&mut st, &cfg, Event::Tick, 1079);
+        assert_eq!(a2, Action::WaitUntil(1080));
+        let a3 = next_action(&mut st, &cfg, Event::Tick, 1080);
+        assert_eq!(a3, Action::Restart { slot: 8 });
+        assert_eq!(st.pending_since, None);
+    }
+
+    #[test]
+    fn scheduler_startup_far_restarts_after_dwell() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, State};
+        let mut cfg = test_cfg();
+        cfg.slot_count = 600;
+        let mut st = State::new(600);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 600 });
+        st.decode_pos = Some(30.0);
+        let a = next_action(&mut st, &cfg, Event::CursorChanged { slot: 480 }, 0);
+        assert_eq!(a, Action::WaitUntil(80));
+        let a2 = next_action(&mut st, &cfg, Event::Tick, 80);
+        assert_eq!(a2, Action::Restart { slot: 480 });
+    }
+
+    #[test]
+    fn scheduler_cursor_outside_child_range_waits_then_restarts() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, State};
+        let mut st = State::new(20);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 5 });
+        st.decode_pos = Some(2.0);
+        let a = next_action(&mut st, &test_cfg(), Event::CursorChanged { slot: 10 }, 500);
+        assert_eq!(a, Action::WaitUntil(580));
+        let a2 = next_action(&mut st, &test_cfg(), Event::Tick, 580);
+        assert_eq!(a2, Action::Restart { slot: 10 });
+    }
+
+    #[test]
+    fn scheduler_pending_since_cleared_when_cursor_enters_filled() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, State};
+        let mut st = State::new(20);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 20 });
+        st.decode_pos = Some(1.0);
+        st.filled[10] = true;
+        let a = next_action(&mut st, &test_cfg(), Event::CursorChanged { slot: 15 }, 0);
+        assert!(matches!(a, Action::WaitUntil(_)));
+        assert_eq!(st.pending_since, Some(0));
+        let a2 = next_action(&mut st, &test_cfg(), Event::CursorChanged { slot: 10 }, 20);
+        assert_eq!(a2, Action::Continue);
+        assert_eq!(st.pending_since, None);
+    }
+
+    #[test]
+    fn scheduler_fast_scan_under_dwell_no_restart() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut cfg = test_cfg();
+        cfg.t_dwell_ms = 80;
+        cfg.max_defer_ms = 300;
+        let mut st = State::new(100);
+        let mut restarts = 0usize;
+        let mut now = 0u64;
+        for slot in 0..20 {
+            let a = next_action(&mut st, &cfg, Event::CursorChanged { slot }, now);
+            match a {
+                Action::Restart { .. } => restarts += 1,
+                Action::WaitUntil(_) | Action::Continue => {}
+                other => panic!("unexpected {other:?}"),
+            }
+            now += 10;
+        }
+        assert_eq!(restarts, 0, "fast scan must not restart while moving");
+        assert!(st.pending_since.is_some());
+    }
+
+    #[test]
+    fn scheduler_fast_scan_then_stop_restarts_once() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut cfg = test_cfg();
+        cfg.t_dwell_ms = 80;
+        cfg.max_defer_ms = 1000;
+        let mut st = State::new(100);
+        let mut now = 0u64;
+        for slot in 0..10 {
+            let _ = next_action(&mut st, &cfg, Event::CursorChanged { slot }, now);
+            now += 10;
+        }
+        let a = next_action(&mut st, &cfg, Event::Tick, now + 80);
+        assert_eq!(a, Action::Restart { slot: 9 });
+    }
+
+    #[test]
+    fn scheduler_slow_scan_max_defer_fires() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut cfg = test_cfg();
+        cfg.t_dwell_ms = 80;
+        cfg.max_defer_ms = 300;
+        let mut st = State::new(100);
+        let mut now = 0u64;
+        for slot in 0..4 { // 0,100,200,300
+            let a = next_action(&mut st, &cfg, Event::CursorChanged { slot }, now);
+            if let Action::Restart { .. } = a {
+                assert_eq!(now, 300);
+                assert_eq!(slot, 3);
+                return;
+            }
+            now += 100;
+        }
+        panic!("expected max_defer restart");
+    }
+
+    #[test]
+    fn scheduler_child_exited_picks_cursor_gap_start_at_cursor() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, ExitKind, State};
+        let mut st = State::new(10);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 10 });
+        st.cursor_slot = Some(7);
+        st.cursor_changed_at = Some(100);
+        st.pending_since = Some(100);
+        let a = next_action(&mut st, &test_cfg(), Event::ChildExited { made_progress: true, kind: ExitKind::Natural }, 200);
+        assert_eq!(a, Action::Restart { slot: 7 });
+    }
+
+    #[test]
+    fn scheduler_child_exited_picks_next_gap_after_decode_pos() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, ExitKind, State};
+        let mut st = State::new(10);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 5 });
+        st.decode_pos = Some(4.0);
+        st.filled[0] = true; st.filled[1] = true; st.filled[2] = true; st.filled[3] = true; st.filled[4] = true;
+        let a = next_action(&mut st, &test_cfg(), Event::ChildExited { made_progress: true, kind: ExitKind::Natural }, 0);
+        assert_eq!(a, Action::SpawnGap { start_slot: 5, end_slot: 10 });
+    }
+
+    #[test]
+    fn scheduler_child_exited_wraps_to_earliest_gap() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, ExitKind, State};
+        let mut st = State::new(10);
+        st.child = Some(ChildRun { start_slot: 5, end_slot: 10 });
+        st.decode_pos = Some(9.0);
+        st.filled[5] = true; st.filled[6] = true; st.filled[7] = true; st.filled[8] = true; st.filled[9] = true;
+        let a = next_action(&mut st, &test_cfg(), Event::ChildExited { made_progress: true, kind: ExitKind::Natural }, 0);
+        assert_eq!(a, Action::SpawnGap { start_slot: 0, end_slot: 5 });
+    }
+
+    #[test]
+    fn scheduler_eof_fills_tail_beyond_last_pts() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut cfg = test_cfg();
+        cfg.slot_count = 5;
+        let mut st = State::new(5);
+        st.filled[0] = true; st.filled[1] = true; st.filled[2] = true;
+        let a = next_action(&mut st, &cfg, Event::EndOfFile { last_decoded_pts_ms: Some(2000) }, 0);
+        assert_eq!(a, Action::Done);
+        assert!(st.filled[3]);
+        assert!(st.filled[4]);
+    }
+
+    #[test]
+    fn scheduler_repeated_no_progress_marks_unfillable_then_done() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, ExitKind, State};
+        let mut cfg = test_cfg();
+        cfg.slot_count = 3;
+        cfg.max_failures = 3;
+        let mut st = State::new(3);
+        for i in 0..3 {
+            st.child = Some(ChildRun { start_slot: 0, end_slot: 3 });
+            let _ = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Crashed }, i);
+        }
+        assert!(st.unfillable[0], "frontier slot should be unfillable after N failures");
+        for i in 0..3 {
+            st.child = Some(ChildRun { start_slot: 1, end_slot: 3 });
+            let _ = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Natural }, 10 + i);
+        }
+        assert!(st.unfillable[1]);
+        for i in 0..3 {
+            st.child = Some(ChildRun { start_slot: 2, end_slot: 3 });
+            let a = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Crashed }, 20 + i);
+            if i == 2 {
+                assert_eq!(a, Action::Done);
+            }
+        }
+        assert!(st.unfillable[2]);
+        assert!(st.is_done());
+    }
+
+    #[test]
+    fn scheduler_no_infinite_spawn_on_no_progress() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, ExitKind, State};
+        let mut cfg = test_cfg();
+        cfg.slot_count = 1;
+        cfg.max_failures = 2;
+        let mut st = State::new(1);
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 1 });
+        let a1 = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Crashed }, 0);
+        assert!(matches!(a1, Action::SpawnGap { .. } | Action::Restart { .. }));
+        st.child = Some(ChildRun { start_slot: 0, end_slot: 1 });
+        let a2 = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Crashed }, 1);
+        assert_eq!(a2, Action::Done);
+        assert!(st.unfillable[0]);
+    }
+
+    #[test]
+    fn scheduler_killed_does_not_count_as_failure() {
+        use super::scheduler::{next_action, Action, ChildRun, Event, ExitKind, State};
+        let mut cfg = test_cfg();
+        cfg.slot_count = 2;
+        cfg.max_failures = 1;
+        let mut st = State::new(2);
+        for _ in 0..5 {
+            st.child = Some(ChildRun { start_slot: 0, end_slot: 2 });
+            let a = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Killed }, 0);
+            assert!(!st.unfillable[0]);
+            assert!(matches!(a, Action::SpawnGap { .. } | Action::Restart { .. } | Action::WaitUntil(_) | Action::Done));
+        }
+    }
+
+    #[test]
+    fn scheduler_bitset_full_means_done() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut st = State::new(3);
+        st.filled = vec![true, true, true];
+        let a = next_action(&mut st, &test_cfg(), Event::Tick, 0);
+        assert_eq!(a, Action::Done);
+    }
+
+    #[test]
+    fn scheduler_cursor_after_done_is_noop() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut st = State::new(3);
+        st.filled = vec![true, true, true];
+        let a = next_action(&mut st, &test_cfg(), Event::CursorChanged { slot: 1 }, 100);
+        assert_eq!(a, Action::Continue);
+    }
+
+    #[test]
+    fn scheduler_frame_decoded_fills_and_done_when_complete() {
+        use super::scheduler::{next_action, Action, Event, State};
+        let mut cfg = test_cfg();
+        cfg.slot_count = 2;
+        cfg.fps = 1;
+        let mut st = State::new(2);
+        st.filled[0] = true;
+        let a = next_action(&mut st, &cfg, Event::FrameDecoded { pts_ms: 1000 }, 0);
+        assert_eq!(a, Action::Done);
+        assert!(st.filled[1]);
+        assert_eq!(st.decode_pos, Some(1.0));
+    }
+
+    #[test]
+    fn scheduler_condvar_thread_cursor_wakes_cancel_wakes_done_exits() {
+        // Phase 2a: test-only scheduler loop proving condvar/thread contract.
+        // No production runtime wiring changed.
+        use super::scheduler::{next_action, Action, Config, Event, State};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Mailbox {
+            state: Mutex<MailState>,
+            wake: Condvar,
+        }
+        #[derive(Default)]
+        struct MailState {
+            cursor: Option<usize>,
+            cancelled: bool,
+            // when true, simulate that all frames are already filled (Done path)
+            force_done: bool,
+        }
+        impl Mailbox {
+            fn set_cursor(&self, slot: usize) { let mut s = self.state.lock().unwrap(); s.cursor = Some(slot); self.wake.notify_all(); }
+            fn cancel(&self) { let mut s = self.state.lock().unwrap(); s.cancelled = true; self.wake.notify_all(); }
+            fn force_done(&self) { let mut s = self.state.lock().unwrap(); s.force_done = true; self.wake.notify_all(); }
+        }
+
+        let cfg = Config { slot_count: 10, fps: 1, t_dwell_ms: 10, max_defer_ms: 100, breakeven_s: 1.0, max_failures: 3 };
+        let mailbox = Arc::new(Mailbox::default());
+        let mb = mailbox.clone();
+        let handle = std::thread::spawn(move || {
+            let mut st = State::new(cfg.slot_count);
+            let mut cursor_seen = false;
+            loop {
+                let event = {
+                    let mut s = mb.state.lock().unwrap();
+                    loop {
+                        if s.cancelled { break Event::Cancel; }
+                        if s.force_done {
+                            // mark all filled so Tick -> Done
+                            st.filled.fill(true);
+                            break Event::Tick;
+                        }
+                        if let Some(slot) = s.cursor.take() {
+                            cursor_seen = true;
+                            break Event::CursorChanged { slot };
+                        }
+                        s = mb.wake.wait_timeout(s, Duration::from_millis(50)).unwrap().0;
+                        // timeout -> Tick
+                        if !cursor_seen {
+                            // keep waiting
+                            continue;
+                        } else {
+                            break Event::Tick;
+                        }
+                    }
+                };
+                let action = next_action(&mut st, &cfg, event, 0);
+                match action {
+                    Action::Cancel | Action::Done => return action,
+                    Action::Continue | Action::WaitUntil(_) | Action::Restart { .. } | Action::SpawnGap { .. } => {}
+                }
+            }
+        });
+
+        // cursor wakes
+        mailbox.set_cursor(5);
+        std::thread::sleep(Duration::from_millis(30));
+        // Done path exits cleanly
+        mailbox.force_done();
+        let result = handle.join().expect("thread exits cleanly");
+        assert_eq!(result, Action::Done);
+
+        // cancel wakes/exits cleanly (separate thread)
+        let mailbox2 = Arc::new(Mailbox::default());
+        let mb2 = mailbox2.clone();
+        let cfg2 = Config { slot_count: 10, fps: 1, t_dwell_ms: 10, max_defer_ms: 100, breakeven_s: 1.0, max_failures: 3 };
+        let handle2 = std::thread::spawn(move || {
+            let mut st = State::new(cfg2.slot_count);
+            loop {
+                let event = {
+                    let mut s = mb2.state.lock().unwrap();
+                    while !s.cancelled && s.cursor.is_none() {
+                        s = mb2.wake.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
+                    }
+                    if s.cancelled { Event::Cancel } else { Event::CursorChanged { slot: s.cursor.take().unwrap() } }
+                };
+                let action = next_action(&mut st, &cfg2, event, 0);
+                if matches!(action, Action::Cancel | Action::Done) { return action; }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        mailbox2.cancel();
+        let result2 = handle2.join().expect("thread exits cleanly on cancel");
+        assert_eq!(result2, Action::Cancel);
+    }
+
     #[test]
     #[ignore = "manual probe: Phase 2.0 baseline harness (needs PV_THUMB_PROBE)"]
     fn probe_phase20_baseline_harness() {
