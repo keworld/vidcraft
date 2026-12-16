@@ -207,17 +207,18 @@ pub fn fit_contain(area: egui::Rect, size: Vec2) -> egui::Rect {
     egui::Rect::from_center_size(area.center(), size * scale)
 }
 
-/// Paint a thumbnail over the whole video surface (shown while scrubbing in
-/// place of the video, exactly on the video's rect).
-pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+/// Paint a thumbnail over the video surface while scrubbing. The image is
+/// the frame: no black backdrop, rounded corners, fitted to the surface so it
+/// scales with the video area and keeps its aspect (the video's own).
+pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, corner_radius: f32) {
     let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
     let fitted = fit_contain(rect, texture.size_vec2());
-    ui.painter().image(
-        texture.id(),
-        fitted,
-        egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        egui::Color32::WHITE,
+    let radius = egui::CornerRadius::same(corner_radius.round().clamp(0.0, 255.0) as u8);
+    ui.painter().add(
+        egui::epaint::RectShape::filled(fitted, radius, egui::Color32::WHITE).with_texture(
+            texture.id(),
+            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        ),
     );
 }
 
@@ -283,6 +284,50 @@ mod tests {
         };
         assert!(event_hits_video(rect, &wheel, Some(inside), &free, no_block));
         assert!(!event_hits_video(rect, &wheel, Some(outside), &free, no_block));
+    }
+
+    #[test]
+    fn thumbnail_paints_only_the_fitted_rounded_image() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "thumb",
+            egui::ColorImage::filled([16, 9], egui::Color32::RED),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut surface = egui::Rect::NOTHING;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(200.0, 100.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                surface = ui.max_rect();
+                paint_thumbnail(ui, &texture, 8.0);
+            },
+        );
+        let painted: Vec<egui::epaint::RectShape> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect.clone()),
+                _ => None,
+            })
+            .collect();
+        let has_black_rect = output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == egui::Color32::BLACK)
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(painted.len(), 1, "one textured rect, no black backdrop");
+        let rect = &painted[0];
+        // The frame is the fitted image (surface aspect kept, no bars)...
+        assert_eq!(rect.rect, fit_contain(surface, texture.size_vec2()));
+        // ...rounded and textured with the thumbnail.
+        assert_eq!(rect.corner_radius, egui::CornerRadius::same(8));
+        assert_eq!(rect.brush.as_ref().unwrap().fill_texture_id, texture.id());
+        assert!(!has_black_rect);
     }
 
     #[test]

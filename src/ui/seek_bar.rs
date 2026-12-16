@@ -869,7 +869,7 @@ pub fn golden_radius(size: Vec2) -> f32 {
     (short * phi.powi(-6)).clamp(0.0, short / 2.0)
 }
 
-/// Tooltip rect: a 1:5 miniature of the video surface, centered on
+/// Tooltip size budget: a 1:5 miniature of the video surface, centered on
 /// `anchor_x`, with its bottom edge at `bottom`, kept inside `screen`.
 pub fn tooltip_rect(video_rect: Rect, anchor_x: f32, bottom: f32, screen: Rect) -> Rect {
     let size = (video_rect.size() / 5.0).max(egui::vec2(48.0, 27.0));
@@ -877,6 +877,28 @@ pub fn tooltip_rect(video_rect: Rect, anchor_x: f32, bottom: f32, screen: Rect) 
     let max_x = (screen.right() - size.x - 4.0).max(min_x);
     let x = (anchor_x - size.x / 2.0).clamp(min_x, max_x);
     Rect::from_min_size(Pos2::new(x, bottom - size.y), size)
+}
+
+/// Frame of the tooltip thumbnail: as large as the 1:5 surface budget allows,
+/// but hugging the image aspect (no black bars), centered on `anchor_x` with
+/// its bottom edge at `bottom`, kept inside `screen`.
+pub fn tooltip_image_rect(
+    video_rect: Rect,
+    anchor_x: f32,
+    bottom: f32,
+    screen: Rect,
+    image_size: Vec2,
+) -> Rect {
+    let budget = tooltip_rect(video_rect, anchor_x, bottom, screen);
+    let size = crate::ui::video_surface::fit_contain(
+        Rect::from_min_size(Pos2::ZERO, budget.size()),
+        image_size,
+    )
+    .size();
+    Rect::from_min_size(
+        Pos2::new(budget.center().x - size.x / 2.0, bottom - size.y),
+        size,
+    )
 }
 
 fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
@@ -917,23 +939,24 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
         painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, Color32::WHITE);
         return;
     };
-    // 1:5 miniature of the video display surface: same aspect, same black
-    // side bars for portrait video.
+    // The frame hugs the image: the 1:5 miniature of the video display
+    // surface only sets the size budget, so the thumbnail stays proportional
+    // to the video area while never showing black bars.
     let surface = video_rect.unwrap_or(screen);
-    let rect = tooltip_rect(surface, anchor.x, bottom, screen);
-    // Only the OUTER frame is rounded; the image and the time chip inside keep
-    // square corners. The radius is a small golden-ratio fraction of the size.
-    let radius = golden_radius(rect.size());
-    painter.rect_filled(rect, radius, Color32::BLACK);
-    // Inset past the border and the rounded corner so the frame never cuts
-    // into the image (the image itself keeps square corners).
-    let inset = (radius * 0.35).max(3.0);
-    let fitted = crate::ui::video_surface::fit_contain(rect.shrink(inset), texture.size_vec2());
-    painter.image(
-        texture.id(),
-        fitted,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
+    let rect = tooltip_image_rect(surface, anchor.x, bottom, screen, texture.size_vec2());
+    // The image itself is rounded; the radius is a small golden-ratio
+    // fraction of its size.
+    let radius = golden_radius(rect.size()).round();
+    painter.add(
+        egui::epaint::RectShape::filled(
+            rect,
+            egui::CornerRadius::same(radius as u8),
+            Color32::WHITE,
+        )
+        .with_texture(
+            texture.id(),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        ),
     );
     // 2 px border in the active theme accent (same as the seek fill).
     painter.rect_stroke(
@@ -1945,11 +1968,34 @@ mod tests {
         // Near the right edge it stays inside the screen.
         let rect = tooltip_rect(video, 1199.0, bottom, screen);
         assert!(screen.contains_rect(rect));
-        // Portrait video: the tooltip keeps the SURFACE aspect; the side bars
-        // come from fitting the portrait frame inside it (video_surface).
+        // Portrait surface: the size budget still follows the surface; the
+        // painted frame hugs the image inside it (tooltip_image_rect).
         let portrait = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 800.0));
         let rect = tooltip_rect(portrait, 300.0, bottom, screen);
         assert_eq!(rect.size(), portrait.size() / 5.0);
+    }
+
+    #[test]
+    fn tooltip_image_frame_hugs_the_image_and_scales_with_the_surface() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let video = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1000.0, 500.0));
+        let image = Vec2::new(1920.0, 1080.0); // the video's own aspect
+        let rect = tooltip_image_rect(video, 500.0, 700.0, screen, image);
+        assert_eq!(rect.bottom(), 700.0);
+        assert_eq!(rect.center().x, 500.0);
+        // No black bars: the frame has the image aspect.
+        assert!((rect.width() / rect.height() - image.x / image.y).abs() < 1e-4);
+        // It never exceeds the 1:5 surface budget.
+        assert!(rect.width() <= video.width() / 5.0 + 0.01);
+        assert!(rect.height() <= video.height() / 5.0 + 0.01);
+        // Proportional to the video surface: doubling it doubles the frame.
+        let big_video = Rect::from_min_size(video.min, video.size() * 2.0);
+        let big = tooltip_image_rect(big_video, 500.0, 700.0, screen, image);
+        assert!((big.width() - 2.0 * rect.width()).abs() < 0.5);
+        assert!((big.height() - 2.0 * rect.height()).abs() < 0.5);
+        // Near the right edge it stays inside the screen.
+        let edge = tooltip_image_rect(video, 1199.0, 700.0, screen, image);
+        assert!(screen.contains_rect(edge));
     }
 
     #[test]
