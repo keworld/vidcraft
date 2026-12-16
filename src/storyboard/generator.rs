@@ -375,11 +375,17 @@ fn run(
 /// 1221 ms, 3 threads 997 ms (-18 %), 4 threads 985 ms (-19 %); more threads
 /// do not help. The demand decoders stay single-threaded.
 fn fine_pass_threads() -> usize {
-    std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map(|count| count.get())
-        .unwrap_or(2)
-        .saturating_sub(1)
-        .clamp(1, 4)
+        .unwrap_or(2);
+    decode_threads_for(cores)
+}
+
+/// Pure mapping from available CPU cores to background decode threads.
+/// One core is reserved for playback; result is clamped to [1, 4].
+/// The cap-at-4 choice is an assumption measured only on a 4-core machine.
+pub fn decode_threads_for(cores: usize) -> usize {
+    cores.saturating_sub(1).clamp(1, 4)
 }
 
 /// Serves the hovered window first: the user is looking there.
@@ -686,6 +692,18 @@ mod tests {
         assert_eq!(slot_for_pts(step * 100.0, 100, 3), None);
         assert_eq!(slot_for_pts(-1.0, 100, 3), None);
         assert_eq!(slot_for_pts(f64::NAN, 100, 3), None);
+    }
+
+    #[test]
+    fn decode_threads_for_respects_boundaries() {
+        // 1 core -> keep at least 1 decode thread.
+        assert_eq!(decode_threads_for(1), 1);
+        // 2 cores -> reserve 1 for playback.
+        assert_eq!(decode_threads_for(2), 1);
+        // 4 cores -> 3 decode threads (measured sweet spot on a 4-core machine).
+        assert_eq!(decode_threads_for(4), 3);
+        // 8 cores -> capped at 4 (cap is an assumption, measured only on a 4-core machine).
+        assert_eq!(decode_threads_for(8), 4);
     }
 
     #[test]
