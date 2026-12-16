@@ -36,31 +36,32 @@ use crate::ui_state::{self, UiState, UiValue};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
-/// After releasing a scrub, the thumbnail overlay stays until the exact seek
-/// is on screen (or a short timeout), then the video is shown again and
+/// After releasing a scrub, the thumbnail overlay stays until mpv reports the
+/// seek finished (`PLAYBACK_RESTART`), then the video is shown again and
 /// playback resumes if it was playing before.
 #[derive(Debug, Clone, Copy)]
 struct SeekHandoff {
-    target: f64,
     deadline: Instant,
     resume: bool,
 }
 
 impl SeekHandoff {
-    /// How long to wait for the exact seek before showing the video anyway.
-    const TIMEOUT: Duration = Duration::from_millis(500);
+    /// Safety net only: mpv always reports playback restart after a seek, but
+    /// a lost event must not leave the thumbnail covering the video forever.
+    const TIMEOUT: Duration = Duration::from_secs(2);
 
-    fn new(target: f64, now: Instant, resume: bool) -> Self {
+    fn new(now: Instant, resume: bool) -> Self {
         Self {
-            target,
             deadline: now + Self::TIMEOUT,
             resume,
         }
     }
 
-    /// The overlay can be removed: the engine is at the target or time is up.
-    fn ready(&self, now: Instant, position: f64) -> bool {
-        now >= self.deadline || (position - self.target).abs() <= 0.5
+    /// The overlay can be removed: the seek is finished or time is up.
+    /// `seeking` comes from mpv's playback-restart signal, not from
+    /// `time-pos` (which jumps to the target before the new frame is drawn).
+    fn ready(&self, now: Instant, seeking: bool) -> bool {
+        now >= self.deadline || !seeking
     }
 }
 
@@ -1090,9 +1091,6 @@ impl VidCraftApp {
             // Contract: dragging shows the SAME image in tooltip and overlay.
             self.overlay_thumbnail = self.hover_thumbnail.clone();
         }
-        if !self.seek_bar.is_scrubbing() && self.seek_handoff.is_none() {
-            self.overlay_thumbnail = None;
-        }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             // WYSIWYG: a scrub release goes exactly to the image the overlay
@@ -1110,9 +1108,16 @@ impl VidCraftApp {
             self.seek_to_exact(target);
             if output.drag_released || output.wheel_released {
                 let resume = self.scrub_resume.take().unwrap_or(false);
-                // Keep the thumbnail overlay until the exact frame is on screen.
-                self.seek_handoff = Some(SeekHandoff::new(target, now, resume));
+                // Keep the thumbnail overlay until mpv reports the seek done.
+                self.seek_handoff = Some(SeekHandoff::new(now, resume));
             }
+        }
+        // Drop the overlay only when neither a scrub nor a seek handoff needs
+        // it. This runs after the commit above: on the release frame the
+        // handoff is already set, so the image shown during the drag stays up
+        // until the new frame is ready instead of flashing the old one.
+        if !self.seek_bar.is_scrubbing() && self.seek_handoff.is_none() {
+            self.overlay_thumbnail = None;
         }
         // Offer to start over when the file resumes at a remembered position.
         if let Some(position) = self.resume_offer {
@@ -2047,10 +2052,10 @@ impl eframe::App for VidCraftApp {
         events_time += jobs_start.elapsed();
         self.run_commands(ui.ctx());
         self.pump_seek_queue(now);
-        // Hand the screen back to the video once the exact frame is ready.
+        // Hand the screen back to the video once mpv reports the seek done.
         if let Some(handoff) = self.seek_handoff {
             self.player.refresh_position();
-            if handoff.ready(now, self.player.position()) {
+            if handoff.ready(now, self.player.is_seeking()) {
                 self.seek_handoff = None;
                 self.hover_thumbnail = None;
                 self.overlay_thumbnail = None;
@@ -2237,16 +2242,16 @@ mod tests {
     }
 
     #[test]
-    fn seek_handoff_waits_for_the_exact_frame_or_the_timeout() {
+    fn seek_handoff_waits_for_playback_restart_or_the_timeout() {
         let now = Instant::now();
-        let handoff = SeekHandoff::new(120.0, now, true);
-        // Still on the old frame: keep the overlay.
-        assert!(!handoff.ready(now, 60.0));
-        // The exact seek landed.
-        assert!(handoff.ready(now + Duration::from_millis(100), 120.2));
-        // Or the timeout wins and the overlay must still go away.
-        assert!(!handoff.ready(now + Duration::from_millis(100), 60.0));
-        assert!(handoff.ready(now + SeekHandoff::TIMEOUT, 60.0));
+        let handoff = SeekHandoff::new(now, true);
+        // mpv is still seeking: keep the overlay even if time-pos moved.
+        assert!(!handoff.ready(now, true));
+        // Playback restarted: the new frame is on screen.
+        assert!(handoff.ready(now + Duration::from_millis(100), false));
+        // Or the safety timeout wins and the overlay must still go away.
+        assert!(!handoff.ready(now + Duration::from_millis(100), true));
+        assert!(handoff.ready(now + SeekHandoff::TIMEOUT, true));
     }
 
     #[test]

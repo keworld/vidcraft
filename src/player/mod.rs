@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use crate::player::mpv::{
     mpv_event, mpv_event_end_file, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR,
     MPV_END_FILE_REASON_QUIT, MPV_END_FILE_REASON_STOP, MPV_EVENT_END_FILE,
-    MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE, MPV_FORMAT_DOUBLE,
+    MPV_EVENT_FILE_LOADED, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE,
+    MPV_FORMAT_DOUBLE,
 };
 use crate::player::types::{
     validate_ab_loop, validate_aspect, validate_pan, validate_rotation, validate_seek_absolute,
@@ -86,6 +87,8 @@ pub struct Player {
     last_position_signal: Instant,
     last_end_reason: Option<EndReasonT>,
     file_generation: u64,
+    /// A seek command was issued and mpv has not reported playback restart.
+    seeking: bool,
 }
 
 impl Player {
@@ -108,6 +111,7 @@ impl Player {
             last_position_signal: Instant::now(),
             last_end_reason: None,
             file_generation: 0,
+            seeking: false,
         }
     }
 
@@ -370,6 +374,8 @@ impl Player {
         if mpv::command(self.handle, &arg_refs) < 0 {
             return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
         }
+        // Cleared by MPV_EVENT_PLAYBACK_RESTART once the new frame is ready.
+        self.seeking = true;
         Ok(())
     }
 
@@ -381,6 +387,7 @@ impl Player {
         if mpv::command(self.handle, &arg_refs) < 0 {
             return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
         }
+        self.seeking = true;
         Ok(())
     }
 
@@ -545,6 +552,12 @@ impl Player {
     /// subtitle state when it changes.
     pub fn file_generation(&self) -> u64 {
         self.file_generation
+    }
+
+    /// A seek was issued and mpv has not reported `PLAYBACK_RESTART` yet: the
+    /// new frame is not necessarily on screen.
+    pub fn is_seeking(&self) -> bool {
+        self.seeking
     }
 
     fn track_count(&self) -> i64 {
@@ -891,6 +904,9 @@ impl Player {
                 if ev.data.is_null() {
                     return;
                 }
+                // A pending seek dies with the file; do not wait for a
+                // playback restart that will never come.
+                self.seeking = false;
                 let end = unsafe { &*(ev.data as *const mpv_event_end_file) };
                 let reason = match end.reason {
                     MPV_END_FILE_REASON_EOF => EndReasonT::Eof,
@@ -920,6 +936,7 @@ impl Player {
                 self.position = 0.0;
                 self.idle = false;
                 self.state = PlaybackStateT::Playing;
+                self.seeking = false;
                 self.file_generation = self.file_generation.wrapping_add(1);
                 let mut flag = 1;
                 if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
@@ -1017,6 +1034,10 @@ impl Player {
                     _ => {}
                 }
             }
+            MPV_EVENT_PLAYBACK_RESTART => {
+                // The seek (or unpause) is complete: the new frame is ready.
+                self.seeking = false;
+            }
             _ => {}
         }
     }
@@ -1067,6 +1088,58 @@ mod tests {
         // Regression: playing must pause and paused must play.
         assert!(should_pause(0));
         assert!(!should_pause(1));
+    }
+
+    #[test]
+    fn playback_restart_clears_the_seek_in_flight_flag() {
+        let mut player = Player::new();
+        player.seeking = true;
+        player.handle_event(mpv::mpv_event {
+            event_id: mpv::MPV_EVENT_PLAYBACK_RESTART,
+            error: 0,
+            reply_userdata: 0,
+            data: std::ptr::null_mut(),
+        });
+        assert!(!player.is_seeking());
+    }
+
+    /// Manual probe: does a seek while paused report `PLAYBACK_RESTART`, and
+    /// does `time-pos` reach the target before that? Needs real mpv + a file.
+    #[test]
+    #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
+    fn probe_seek_completion_signal() {
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let mut player = Player::new();
+        player.initialize(true).expect("headless init");
+        player.load(&path, "").expect("load");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while player.duration() <= 0.0 && Instant::now() < deadline {
+            player.process_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(player.duration() > 0.0, "file must load");
+        // The scrub path pauses before seeking.
+        player.pause().expect("pause");
+        player.process_events();
+        player.seek_absolute(20.0, false).expect("seek");
+        let started = Instant::now();
+        let (mut pos_at, mut restart_at) = (None, None);
+        while started.elapsed() < Duration::from_secs(5) {
+            player.process_events();
+            player.refresh_position();
+            if pos_at.is_none() && (player.position() - 20.0).abs() <= 0.05 {
+                pos_at = Some(started.elapsed());
+            }
+            if !player.is_seeking() {
+                restart_at = Some(started.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!(
+            "paused seek: time-pos hit target at {pos_at:?}, playback restart at {restart_at:?}"
+        );
+        assert!(restart_at.is_some(), "mpv must report playback restart");
     }
 
     #[test]
