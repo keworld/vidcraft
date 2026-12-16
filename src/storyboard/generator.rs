@@ -393,54 +393,24 @@ fn demand_worker(
         let Some(center) = demand.wait() else {
             return;
         };
-        extract_window(context, center, demand, results, cancel);
+        extract_point(context, center, demand, results, cancel);
     }
 }
 
-/// Range decoded ahead of the cursor.
-const DEMAND_AHEAD_S: f64 = 10.0;
-
-/// Serves the hovered area with one decoder: seek to the cursor itself with
-/// `-noaccurate_seek` (start at the nearest keyframe, no decode-and-discard),
-/// so the cursor frame arrives as early as possible and the frames between
-/// that keyframe and the cursor are kept for free. H.264 cannot be decoded
-/// backwards, so a second "previous" decoder would only contend for CPU.
-fn extract_window(
+/// Serves the hovered position: decode from the nearest keyframe and emit
+/// exactly the frame of that slot. One image per hovered position - no
+/// speculative range.
+fn extract_point(
     context: &DecodeContext,
     center: f64,
     demand: &Demand,
     results: &Sender<GeneratedFrame>,
     cancel: &AtomicBool,
 ) {
-    decode_range(
-        context,
-        center,
-        center + DEMAND_AHEAD_S,
-        center,
-        demand,
-        results,
-        cancel,
-    );
-}
-
-/// Decode from `start` (keyframe before it) to `end` and emit frames on the
-/// fixed grid, mapped by the real PTS printed by showinfo (exact even when
-/// seeking).
-fn decode_range(
-    context: &DecodeContext,
-    start: f64,
-    end: f64,
-    center: f64,
-    demand: &Demand,
-    results: &Sender<GeneratedFrame>,
-    cancel: &AtomicBool,
-) {
-    if end <= start {
-        return;
-    }
+    let target = context.layout.slot_for_time(center);
     let args = window_args(
         &context.path,
-        start,
+        center,
         context.width,
         context.height,
         context.layout.fps,
@@ -480,19 +450,24 @@ fn decode_range(
         let Ok(pts) = pts_receiver.recv() else {
             break;
         };
-        if pts > end + 1e-3 {
-            break;
-        }
         let Some(slot) = slot_for_pts(pts, context.layout.slot_count, context.layout.fps) else {
             continue;
         };
-        let _ = results.send(GeneratedFrame {
-            generation: context.generation,
-            slot,
-            width: context.width,
-            height: context.height,
-            frame: Frame { data },
-        });
+        // The keyframe lead-in is decoded on the way; only the slot the user
+        // points at is kept.
+        if slot < target {
+            continue;
+        }
+        if slot == target {
+            let _ = results.send(GeneratedFrame {
+                generation: context.generation,
+                slot,
+                width: context.width,
+                height: context.height,
+                frame: Frame { data },
+            });
+        }
+        break;
     }
     stop(child);
     if let Some(reader) = reader {
@@ -819,7 +794,7 @@ mod tests {
             let Ok(frame) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
                 continue;
             };
-            if frame.slot as f64 >= demand_time * 5.0 {
+            if frame.slot as f64 >= demand_time * layout.fps as f64 {
                 served = Some(demand_start.elapsed());
                 break;
             }
