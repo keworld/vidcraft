@@ -95,10 +95,10 @@ struct CursorDemand {
     commit: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum RuntimeEvent {
-    FrameDecoded { pts_ms: u64 },
-    ChildExited { made_progress: bool, kind: scheduler::ExitKind, last_pts_ms: Option<u64> },
+    FrameDecoded { pts: f64 },
+    ChildExited { made_progress: bool, kind: scheduler::ExitKind, last_pts: Option<f64> },
 }
 
 #[derive(Debug, Default)]
@@ -428,6 +428,82 @@ pub fn max_live_children() -> usize {
     MAX_LIVE_CHILDREN.load(Ordering::Relaxed)
 }
 
+/// Test-only scheduler trace (Phase 3a measurements). The production build
+/// has none of this instrumentation.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub struct SchedEvent {
+    pub kind: &'static str,
+    pub t_ms: u64,
+    pub slot: usize,
+    pub value_ms: Option<u64>,
+}
+
+#[cfg(test)]
+static SCHED_EVENTS: Mutex<Vec<SchedEvent>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn take_sched_events() -> Vec<SchedEvent> {
+    SCHED_EVENTS
+        .lock()
+        .map(|mut events| events.drain(..).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+fn sched_event(kind: &'static str, t_ms: u64, slot: usize, value_ms: Option<u64>) {
+    if let Ok(mut events) = SCHED_EVENTS.lock() {
+        events.push(SchedEvent {
+            kind,
+            t_ms,
+            slot,
+            value_ms,
+        });
+    }
+}
+
+/// Runtime defaults. Phase 3a may override them from test-only env vars; the
+/// frozen values become the constants after the gate.
+fn runtime_config(layout: Layout) -> scheduler::Config {
+    #[allow(unused_mut)] // test-only env overrides below
+    let mut cfg = scheduler::Config {
+        slot_count: layout.slot_count,
+        fps: layout.fps,
+        t_dwell_ms: 80,
+        max_defer_ms: 300,
+        breakeven_s: 2.0,
+        max_failures: 3,
+    };
+    #[cfg(test)]
+    {
+        if let Some(value) = std::env::var("PV_THUMB_T_DWELL")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            cfg.t_dwell_ms = value;
+        }
+        if let Some(value) = std::env::var("PV_THUMB_MAX_DEFER")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            cfg.max_defer_ms = value;
+        }
+        if let Some(value) = std::env::var("PV_THUMB_BREAKEVEN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            cfg.breakeven_s = value;
+        }
+        if let Some(value) = std::env::var("PV_THUMB_MAX_FAILURES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            cfg.max_failures = value;
+        }
+    }
+    cfg
+}
+
 struct ChildSession {
     child: Child,
     frames: std::sync::mpsc::Receiver<(f64, Vec<u8>)>,
@@ -454,6 +530,9 @@ impl ChildSession {
             context.height,
             context.layout.fps,
         );
+        if std::env::var_os("PV_THUMB_SCHED_PROBE").is_some() {
+            eprintln!("SCHED args={:?}", args);
+        }
         let mut child = spawn_ffmpeg_with_stderr(&args)?;
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
@@ -586,15 +665,7 @@ fn run_scheduler(
 ) {
     use scheduler::{next_action, Action, ChildRun, Event, State};
 
-    let cfg = scheduler::Config {
-        slot_count: context.layout.slot_count,
-        fps: context.layout.fps,
-        // Assumptions until Phase 3a measures and freezes them.
-        t_dwell_ms: 80,
-        max_defer_ms: 300,
-        breakeven_s: 2.0,
-        max_failures: 3,
-    };
+    let cfg = runtime_config(context.layout);
     let started = std::time::Instant::now();
     let now_ms = || started.elapsed().as_millis() as u64;
     let probe = std::env::var_os("PV_THUMB_SCHED_PROBE").is_some();
@@ -605,7 +676,7 @@ fn run_scheduler(
         end_slot: cfg.slot_count.max(1),
     });
     let mut wait_until: Option<scheduler::Ms> = None;
-    let mut last_pts_ms: Option<u64> = None;
+    let mut last_pts: Option<f64> = None;
     let mut last_jpeg: Option<Vec<u8>> = None;
     let mut restart_at: Option<std::time::Instant> = None;
     let mut restarts = 0usize;
@@ -626,6 +697,8 @@ fn run_scheduler(
             if let Some(child) = session.take() {
                 child.finish(true);
             }
+            #[cfg(test)]
+            sched_event("cancel", now_ms(), 0, Some(restarts as u64));
             if probe {
                 eprintln!("SCHED exit=cancel restarts={restarts} filled={}/{}", state.filled_count(), cfg.slot_count);
             }
@@ -634,37 +707,45 @@ fn run_scheduler(
 
         // Apply the decision (spawn/kill) before doing any more I/O.
         if let Some(action) = pending.take() {
-            let (start_slot, is_restart) = match action {
-                Action::Restart { slot } => (slot, true),
-                Action::SpawnGap { start_slot, .. } => (start_slot, false),
+            let (start_slot, end_slot, is_restart) = match action {
+                Action::Restart { slot } => (slot, (slot + 1).min(cfg.slot_count), true),
+                Action::SpawnGap { start_slot, end_slot } => (start_slot, end_slot, false),
                 Action::Done | Action::Cancel => {
                     if let Some(child) = session.take() {
                         child.finish(true);
                     }
+                    #[cfg(test)]
+                    sched_event("done", now_ms(), 0, Some(restarts as u64));
                     if probe {
                         eprintln!("SCHED exit=done filled={}/{} unfillable={} restarts={}",
                             state.filled_count(), cfg.slot_count, state.unfillable_count(), restarts);
                     }
                     return;
                 }
-                Action::Continue | Action::WaitUntil(_) => (usize::MAX, false),
+                Action::Continue | Action::WaitUntil(_) => (usize::MAX, 0, false),
             };
             if start_slot != usize::MAX {
                 if let Some(child) = session.take() {
                     child.finish(true);
                 }
                 if state.child.is_none() {
+                    // The first gap covers the whole media; never collapse it
+                    // to a single slot just because the scheduler had no run.
                     state.child = Some(ChildRun {
                         start_slot,
-                        end_slot: (start_slot + 1).min(cfg.slot_count),
+                        end_slot: end_slot.max(start_slot + 1).min(cfg.slot_count),
                     });
                 }
                 session = ChildSession::start(&context, &cfg, &state);
-                last_pts_ms = None;
+                last_pts = None;
                 last_jpeg = None;
+                #[cfg(test)]
+                sched_event("spawn", now_ms(), start_slot, None);
                 if is_restart {
                     restarts += 1;
                     restart_at = Some(std::time::Instant::now());
+                    #[cfg(test)]
+                    sched_event("restart", now_ms(), start_slot, None);
                     if probe {
                         eprintln!("SCHED restart slot={start_slot} t_ms={}", now_ms());
                     }
@@ -699,17 +780,18 @@ fn run_scheduler(
             let received = child.frames.recv_timeout(std::time::Duration::from_millis(10));
             match received {
                 Ok((pts, data)) => {
-                    let pts_ms = (pts * 1000.0).round() as u64;
-                    last_pts_ms = Some(pts_ms);
+                    last_pts = Some(pts);
                     last_jpeg = Some(data);
-                    let slot = scheduler::slot_for_pts_ms(pts_ms, cfg.fps, cfg.slot_count);
+                    // Map the exact PTS: rounding to whole milliseconds first
+                    // skips/repeats slots at 30 fps (33.333 ms period).
+                    let slot = slot_for_pts(pts, cfg.slot_count, cfg.fps);
                     if let Some(slot) = slot {
                         if slot >= child.min_slot {
                             let before = state.filled_count();
                             let action = next_action(
                                 &mut state,
                                 &cfg,
-                                Event::FrameDecoded { pts_ms },
+                                Event::FrameDecoded { pts },
                                 now_ms(),
                             );
                             if state.filled_count() > before {
@@ -724,10 +806,13 @@ fn run_scheduler(
                                     });
                                 }
                                 if let Some(restarted) = restart_at.take() {
+                                    let latency = restarted.elapsed().as_millis() as u64;
+                                    #[cfg(test)]
+                                    sched_event("restart_latency", now_ms(), slot, Some(latency));
                                     if probe {
                                         eprintln!(
                                             "SCHED restart_latency_ms={} slot={slot}",
-                                            restarted.elapsed().as_millis()
+                                            latency
                                         );
                                     }
                                 }
@@ -741,6 +826,12 @@ fn run_scheduler(
                     let run = state.child;
                     let (kind, filled_at_start) = child.finish(false);
                     let made_progress = state.filled_count() > filled_at_start;
+                    if probe {
+                        eprintln!(
+                            "SCHED child_exited kind={kind:?} made_progress={made_progress} last_pts={last_pts:?} run={run:?} filled={}/{}",
+                            state.filled_count(), cfg.slot_count
+                        );
+                    }
                     let action = next_action(
                         &mut state,
                         &cfg,
@@ -749,22 +840,21 @@ fn run_scheduler(
                     );
                     // EOF tail fill: only when the child actually reached its
                     // requested range end or the file end (never on early exit).
-                    let reaches_end = run.is_some_and(|r| {
-                        let last_s = last_pts_ms.unwrap_or(0) as f64 / 1000.0;
-                        last_s + 1.0 / cfg.fps.max(1) as f64 + 1e-3
-                            >= r.end_slot as f64 / cfg.fps.max(1) as f64
-                    });
+                    // Tail fill with the last decoded frame is only valid at
+                    // the end of the file. A naturally stopped mid-file gap
+                    // must be filled by the next gap, not by a fake stand-in
+                    // that would cover slots far beyond the requested range.
                     let at_file_end = run.is_some_and(|r| r.end_slot >= cfg.slot_count);
                     if kind == scheduler::ExitKind::Natural
-                        && last_pts_ms.is_some()
-                        && (reaches_end || at_file_end)
+                        && last_pts.is_some()
+                        && at_file_end
                     {
                         let before = state.filled.clone();
                         let eof_action = next_action(
                             &mut state,
                             &cfg,
                             Event::EndOfFile {
-                                last_decoded_pts_ms: last_pts_ms,
+                                last_decoded_pts: last_pts,
                             },
                             now_ms(),
                         );
@@ -829,6 +919,8 @@ fn run_scheduler(
         }
 
         if state.is_done() && session.is_none() {
+            #[cfg(test)]
+            sched_event("done", now_ms(), 0, Some(restarts as u64));
             if probe {
                 eprintln!("SCHED exit=done filled={}/{} unfillable={} restarts={}",
                     state.filled_count(), cfg.slot_count, state.unfillable_count(), restarts);
@@ -875,16 +967,16 @@ pub mod scheduler {
         Crashed,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum Event {
         CursorChanged { slot: usize },
         CursorCommit { slot: usize },
-        FrameDecoded { pts_ms: u64 },
+        FrameDecoded { pts: f64 },
         ChildExited { made_progress: bool, kind: ExitKind },
-        /// End of file observed. `last_decoded_pts_ms` is the PTS of the last
-        /// decoded frame (if any); used to fill the tail when EOF was reached
-        /// before the nominal last slot (file shorter / rounding).
-        EndOfFile { last_decoded_pts_ms: Option<u64> },
+        /// End of file observed. `last_decoded_pts` is the exact PTS (seconds)
+        /// of the last decoded frame (if any); used to fill the tail when EOF
+        /// was reached before the nominal last slot (file shorter / rounding).
+        EndOfFile { last_decoded_pts: Option<f64> },
         /// Wake-up tick (e.g. WaitUntil deadline reached).
         Tick,
         Cancel,
@@ -1018,11 +1110,10 @@ pub mod scheduler {
         (start..end.min(state.filled.len())).find(|&s| state.is_missing(s))
     }
 
+    /// Millisecond convenience wrapper for pure tests. Runtime events carry
+    /// exact f64 PTS; do not use this for frame mapping at >=30 fps.
     pub fn slot_for_pts_ms(pts_ms: u64, fps: u32, slot_count: usize) -> Option<usize> {
-        if fps == 0 || slot_count == 0 { return None; }
-        let pts_s = pts_ms as f64 / 1000.0;
-        let slot = (pts_s * fps as f64 + 1e-6).floor() as usize;
-        (slot < slot_count).then_some(slot)
+        super::slot_for_pts(pts_ms as f64 / 1000.0, slot_count, fps)
     }
 
     fn mark_filled(state: &mut State, slot: usize) {
@@ -1112,10 +1203,10 @@ pub mod scheduler {
                 state.child = Some(ChildRun { start_slot: slot, end_slot: gap_end(state, slot).max(slot + 1) });
                 Action::Restart { slot }
             }
-            Event::FrameDecoded { pts_ms } => {
-                if let Some(slot) = slot_for_pts_ms(pts_ms, cfg.fps, state.filled.len()) {
+            Event::FrameDecoded { pts } => {
+                if let Some(slot) = super::slot_for_pts(pts, state.filled.len(), cfg.fps) {
                     mark_filled(state, slot);
-                    state.decode_pos = Some(pts_ms as f64 / 1000.0);
+                    state.decode_pos = Some(pts);
                 }
                 if state.is_done() {
                     state.child = None;
@@ -1175,11 +1266,11 @@ pub mod scheduler {
                     }
                 }
             }
-            Event::EndOfFile { last_decoded_pts_ms } => {
+            Event::EndOfFile { last_decoded_pts } => {
                 // Treat like a natural exit with no child range info; pick next gap.
                 state.child = None;
-                if let Some(pts_ms) = last_decoded_pts_ms {
-                    if let Some(last_slot) = slot_for_pts_ms(pts_ms, cfg.fps, state.filled.len()) {
+                if let Some(pts) = last_decoded_pts {
+                    if let Some(last_slot) = super::slot_for_pts(pts, state.filled.len(), cfg.fps) {
                         // Fill tail slots that are beyond last decoded slot but within
                         // the nominal range when we've reached EOF (last frame stands in).
                         // Only fill slots after last_slot up to end of file range.
@@ -1192,7 +1283,7 @@ pub mod scheduler {
                             }
                             s += 1;
                         }
-                        state.decode_pos = Some(pts_ms as f64 / 1000.0);
+                        state.decode_pos = Some(pts);
                     }
                 }
                 if state.is_done() { return Action::Done; }
@@ -1253,9 +1344,10 @@ pub fn slot_for_pts(pts: f64, slot_count: usize, fps: u32) -> Option<usize> {
     if !pts.is_finite() || pts < 0.0 || slot_count == 0 || fps == 0 {
         return None;
     }
-    // Epsilon: a PTS exactly on a boundary must not fall into the previous
-    // slot because of floating point.
-    let slot = (pts * fps as f64 + 1e-6).floor() as usize;
+    // fps-filtered PTS land on the slot grid; showinfo prints 7 decimals, so
+    // allow a small grid-rounding epsilon (0.0333333 * 30 -> 1.0) while keeping
+    // floor semantics for PTS inside a slot interval.
+    let slot = (pts * fps as f64 + 1e-4).floor() as usize;
     (slot < slot_count).then_some(slot)
 }
 
@@ -1823,7 +1915,7 @@ mod tests {
         cfg.slot_count = 5;
         let mut st = State::new(5);
         st.filled[0] = true; st.filled[1] = true; st.filled[2] = true;
-        let a = next_action(&mut st, &cfg, Event::EndOfFile { last_decoded_pts_ms: Some(2000) }, 0);
+        let a = next_action(&mut st, &cfg, Event::EndOfFile { last_decoded_pts: Some(2.0) }, 0);
         assert_eq!(a, Action::Done);
         assert!(st.filled[3]);
         assert!(st.filled[4]);
@@ -1914,7 +2006,7 @@ mod tests {
         cfg.fps = 1;
         let mut st = State::new(2);
         st.filled[0] = true;
-        let a = next_action(&mut st, &cfg, Event::FrameDecoded { pts_ms: 1000 }, 0);
+        let a = next_action(&mut st, &cfg, Event::FrameDecoded { pts: 1.0 }, 0);
         assert_eq!(a, Action::Done);
         assert!(st.filled[1]);
         assert_eq!(st.decode_pos, Some(1.0));
@@ -2341,6 +2433,324 @@ mod tests {
             "I1: at most one ffmpeg child may be alive"
         );
         generator.cancel();
+    }
+
+    /// Phase 3a: one harness, env-selected sections. Run with
+    /// `--test-threads=1` because the scheduler trace is process-global.
+    ///
+    /// Env: PV_THUMB_PROBE, PV_THUMB_RUNS (>=5), PV_THUMB_STEP (sampled scan),
+    /// PV_THUMB_T_DWELL / PV_THUMB_MAX_DEFER / PV_THUMB_BREAKEVEN /
+    /// PV_THUMB_MAX_FAILURES (parameter sweep), PV_THUMB_SKIP_COVERAGE=1,
+    /// PV_THUMB_SKIP_RESTART=1.
+    #[test]
+    #[ignore = "manual probe: Phase 3a parameter sweep (needs PV_THUMB_PROBE)"]
+    fn probe_phase3a_parameter_sweep() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let runs: usize = std::env::var("PV_THUMB_RUNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(5);
+        let scan_step: usize = std::env::var("PV_THUMB_STEP")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(30);
+        let duration_ms = std::env::var("PV_THUMB_DURATION_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| probe_duration_ms(&path).expect("duration"));
+        let layout = Layout::for_media(duration_ms, probe_source_fps(&path));
+        let skip_coverage = std::env::var("PV_THUMB_SKIP_COVERAGE").as_deref() == Ok("1");
+        let skip_restart = std::env::var("PV_THUMB_SKIP_RESTART").as_deref() == Ok("1");
+        let dwell = std::env::var("PV_THUMB_T_DWELL").unwrap_or_else(|_| "80".to_string());
+        let max_defer = std::env::var("PV_THUMB_MAX_DEFER").unwrap_or_else(|_| "300".to_string());
+        let breakeven = std::env::var("PV_THUMB_BREAKEVEN").unwrap_or_else(|_| "2.0".to_string());
+        eprintln!(
+            "=== Phase 3a sweep: dwell={dwell} max_defer={max_defer} breakeven={breakeven} runs={runs} step={scan_step} ==="
+        );
+        eprintln!(
+            "media={path} duration_ms={duration_ms} fps={} slots={}",
+            layout.fps, layout.slot_count
+        );
+
+        // --- Pass thuần: coverage with no cursor events at all (v8.1 definition).
+        if !skip_coverage {
+            let mut coverage_ms: Vec<u128> = Vec::new();
+            let mut spawn_counts: Vec<usize> = Vec::new();
+            for run in 0..runs {
+                super::reset_child_counters();
+                let _ = super::take_sched_events();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut generator = Generator::spawn(
+                    GenerateRequest {
+                        generation: Generation(run as u64 + 1),
+                        path: path.clone(),
+                        layout,
+                    },
+                    tx,
+                );
+                let start = Instant::now();
+                let mut seen: HashSet<usize> = HashSet::new();
+                let deadline = start + Duration::from_secs(180);
+                let mut disconnected = false;
+                while Instant::now() < deadline {
+                    match rx.recv_timeout(Duration::from_millis(300)) {
+                        Ok(frame) => {
+                            seen.insert(frame.slot);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                let elapsed = start.elapsed().as_millis();
+                let events = super::take_sched_events();
+                let spawns = events.iter().filter(|event| event.kind == "spawn").count();
+                coverage_ms.push(elapsed);
+                spawn_counts.push(spawns);
+                eprintln!(
+                    "pass_thuần run {run}: {elapsed} ms slots={}/{} spawns={spawns} disconnected={disconnected} peak_children={}",
+                    seen.len(),
+                    layout.slot_count,
+                    super::max_live_children()
+                );
+                generator.cancel();
+            }
+            report_stats("pass_thuần_coverage_ms", &coverage_ms);
+            eprintln!("pass_thuần_spawns_per_run={spawn_counts:?}");
+        }
+
+        // --- Restart latency at >=5 positions with different keyframe distances.
+        if !skip_restart {
+            let positions: Vec<(f64, &str)> = vec![
+                (8.5, "0.167s after KF@8.333"),
+                (10.0, "1.667s after KF@8.333"),
+                (20.0, "3.333s after KF@16.667"),
+                (30.0, "5.000s after KF@25.000"),
+                (40.0, "6.667s after KF@33.333"),
+                (50.5, "0.500s after KF@50.000"),
+            ];
+            for (pos, label) in &positions {
+                let target_slot = layout.slot_for_time(*pos);
+                let mut cursor_ms: Vec<u128> = Vec::new();
+                let mut restart_ms: Vec<u128> = Vec::new();
+                for run in 0..runs {
+                    let _ = super::take_sched_events();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut generator = Generator::spawn(
+                        GenerateRequest {
+                            generation: Generation(100 + run as u64),
+                            path: path.clone(),
+                            layout,
+                        },
+                        tx,
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                    let started = Instant::now();
+                    generator.demand_commit(*pos);
+                    let mut got = false;
+                    let deadline = started + Duration::from_secs(15);
+                    while Instant::now() < deadline {
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(frame) if frame.slot == target_slot => {
+                                cursor_ms.push(started.elapsed().as_millis());
+                                got = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    let events = super::take_sched_events();
+                    if let Some(latency) = events
+                        .iter()
+                        .find(|event| event.kind == "restart_latency" && event.slot == target_slot)
+                        .and_then(|event| event.value_ms)
+                    {
+                        restart_ms.push(latency as u128);
+                    }
+                    eprintln!(
+                        "restart pos={pos}s ({label}) slot={target_slot} run={run}: cursor={} ms restart={:?} ms got={got}",
+                        cursor_ms.last().copied().unwrap_or(u128::MAX),
+                        restart_ms.last().copied()
+                    );
+                    generator.cancel();
+                }
+                report_stats(&format!("restart_pos_{pos}_cursor_ms"), &cursor_ms);
+                report_stats(&format!("restart_pos_{pos}_latency_ms"), &restart_ms);
+            }
+        }
+
+        // --- Cursor scenario §7 (sampled step, two speeds, >=5 runs each).
+        let slot_time = |slot: usize| slot as f64 / layout.fps as f64;
+        let pause_every_slots = (5.0 * layout.fps as f64).round() as usize;
+        for (label, step_ms) in &[("slow_100ms_per_slot", 100u64), ("fast_10ms_per_slot", 10u64)] {
+            let mut totals: Vec<u128> = Vec::new();
+            let mut medians: Vec<u128> = Vec::new();
+            let mut maxes: Vec<u128> = Vec::new();
+            let mut restart_counts: Vec<usize> = Vec::new();
+            let mut restart_latencies: Vec<Vec<u128>> = Vec::new();
+            for run in 0..runs {
+                super::reset_child_counters();
+                let _ = super::take_sched_events();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut generator = Generator::spawn(
+                    GenerateRequest {
+                        generation: Generation(200 + run as u64),
+                        path: path.clone(),
+                        layout,
+                    },
+                    tx,
+                );
+                let started = Instant::now();
+                let mut latencies: Vec<u128> = Vec::new();
+                let mut last_pause_slot = 0usize;
+                let mut slot = 0usize;
+                while slot < layout.slot_count {
+                    let t0 = Instant::now();
+                    generator.demand(slot_time(slot));
+                    let deadline = t0 + Duration::from_secs(10);
+                    let mut got = false;
+                    while Instant::now() < deadline {
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(frame) if frame.slot == slot => {
+                                latencies.push(t0.elapsed().as_millis());
+                                got = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    if !got {
+                        latencies.push(u128::MAX);
+                        eprintln!("{label} run {run}: timeout at slot {slot}");
+                    }
+                    if pause_every_slots > 0 && slot.saturating_sub(last_pause_slot) >= pause_every_slots {
+                        std::thread::sleep(Duration::from_millis(300));
+                        last_pause_slot = slot;
+                    }
+                    std::thread::sleep(Duration::from_millis(*step_ms));
+                    slot += scan_step;
+                    while rx.try_recv().is_ok() {}
+                }
+                totals.push(started.elapsed().as_millis());
+                let mut ok: Vec<u128> = latencies.iter().copied().filter(|value| *value != u128::MAX).collect();
+                ok.sort();
+                medians.push(percentile(&ok, 50));
+                maxes.push(ok.last().copied().unwrap_or(0));
+                let events = super::take_sched_events();
+                let restarts = events.iter().filter(|event| event.kind == "restart").count();
+                restart_counts.push(restarts);
+                restart_latencies.push(
+                    events
+                        .iter()
+                        .filter(|event| event.kind == "restart_latency")
+                        .filter_map(|event| event.value_ms.map(u128::from))
+                        .collect(),
+                );
+                eprintln!(
+                    "{label} run {run}: total={} ms n={} median={} ms max={} ms restarts={restarts} timeouts={} peak_children={}",
+                    totals.last().unwrap(),
+                    ok.len(),
+                    medians.last().unwrap(),
+                    maxes.last().unwrap(),
+                    latencies.len() - ok.len(),
+                    super::max_live_children()
+                );
+                generator.cancel();
+            }
+            report_stats(&format!("{label}_total_ms"), &totals);
+            report_stats(&format!("{label}_latency_median_per_run_ms"), &medians);
+            report_stats(&format!("{label}_latency_max_per_run_ms"), &maxes);
+            eprintln!("{label}_restarts_per_run={restart_counts:?}");
+            for (index, values) in restart_latencies.iter().enumerate() {
+                let mut sorted = values.clone();
+                sorted.sort();
+                eprintln!(
+                    "{label} run {index}: restart_latency n={} median={} ms max={} ms",
+                    sorted.len(),
+                    percentile(&sorted, 50),
+                    sorted.last().copied().unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    /// Phase 3a / C2: byte-identical frame at a slot reached by a mid-scan
+    /// restart and by a direct restart, for one CFR and one VFR file.
+    #[test]
+    #[ignore = "manual probe: Phase 3a C2 CFR/VFR (needs PV_THUMB_PROBE)"]
+    fn probe_phase3a_c2_cfr_vfr() {
+        use std::time::Duration;
+
+        let cfr = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let vfr = std::env::var("PV_THUMB_VFR").unwrap_or_else(|_| {
+            std::env::temp_dir().join("vidcraft-ssot-vfr-20s.mp4").to_string_lossy().into_owned()
+        });
+        for (label, path) in [("cfr", cfr.as_str()), ("vfr", vfr.as_str())] {
+            let duration_ms = probe_duration_ms(path).expect("duration");
+            let layout = Layout::for_media(duration_ms, probe_source_fps(path));
+            let target_s = (duration_ms as f64 / 1000.0 * 0.6).min(12.0);
+            let target_slot = layout.slot_for_time(target_s);
+            // Return (slot, bytes) of the first frame at/after the target.
+            // On VFR the fps filter rounds PTS to its grid, so the first slot
+            // can be one slot later than the requested one; both paths must
+            // nevertheless agree byte-for-byte.
+            let capture = |mid_scan: bool| -> Option<(usize, Vec<u8>)> {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut generator = Generator::spawn(
+                    GenerateRequest {
+                        generation: Generation(1),
+                        path: path.to_string(),
+                        layout,
+                    },
+                    tx,
+                );
+                if mid_scan {
+                    // Let the startup child produce a few frames, so the
+                    // commit really restarts from elsewhere.
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                    while rx.try_recv().is_ok() {}
+                }
+                generator.demand_commit(target_s);
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                let mut found = None;
+                while std::time::Instant::now() < deadline {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(frame) if frame.slot >= target_slot => {
+                            found = Some((frame.slot, frame.frame.data));
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                generator.cancel();
+                found
+            };
+            let a = capture(true);
+            let b = capture(false);
+            eprintln!(
+                "C2 {label}: r_fps={:?} duration_ms={duration_ms} layout_fps={} requested_slot={target_slot} mid_scan_slot={:?} direct_slot={:?} bytes={:?}/{:?} bytes_equal={}",
+                probe_source_fps(path),
+                layout.fps,
+                a.as_ref().map(|(slot, _)| *slot),
+                b.as_ref().map(|(slot, _)| *slot),
+                a.as_ref().map(|(_, data)| data.len()),
+                b.as_ref().map(|(_, data)| data.len()),
+                a.is_some() && a == b
+            );
+            assert!(a.is_some() && b.is_some(), "both restarts must produce a frame");
+            assert_eq!(a, b, "PTS-mapped slot must carry the same image");
+        }
     }
 
     fn probe_duration_ms(path: &str) -> Option<u64> {
