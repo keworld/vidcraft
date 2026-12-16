@@ -462,17 +462,22 @@ fn sched_event(kind: &'static str, t_ms: u64, slot: usize, value_ms: Option<u64>
     }
 }
 
-/// Runtime defaults. Phase 3a may override them from test-only env vars; the
-/// frozen values become the constants after the gate.
+/// Runtime defaults frozen by the Phase 3a gate. Tests may still override
+/// them through `PV_THUMB_*` env vars for sweeps; production uses these values.
+const DEFAULT_T_DWELL_MS: scheduler::Ms = 80;
+const DEFAULT_MAX_DEFER_MS: scheduler::Ms = 300;
+const DEFAULT_BREAKEVEN_S: f64 = 3.2;
+const DEFAULT_MAX_FAILURES: u32 = 3;
+
 fn runtime_config(layout: Layout) -> scheduler::Config {
     #[allow(unused_mut)] // test-only env overrides below
     let mut cfg = scheduler::Config {
         slot_count: layout.slot_count,
         fps: layout.fps,
-        t_dwell_ms: 80,
-        max_defer_ms: 300,
-        breakeven_s: 2.0,
-        max_failures: 3,
+        t_dwell_ms: DEFAULT_T_DWELL_MS,
+        max_defer_ms: DEFAULT_MAX_DEFER_MS,
+        breakeven_s: DEFAULT_BREAKEVEN_S,
+        max_failures: DEFAULT_MAX_FAILURES,
     };
     #[cfg(test)]
     {
@@ -679,6 +684,7 @@ fn run_scheduler(
     let mut last_pts: Option<f64> = None;
     let mut last_jpeg: Option<Vec<u8>> = None;
     let mut restart_at: Option<std::time::Instant> = None;
+    let mut restart_slot: Option<usize> = None;
     let mut restarts = 0usize;
 
     fn apply(action: Action, pending: &mut Option<Action>, wait_until: &mut Option<scheduler::Ms>) {
@@ -739,11 +745,14 @@ fn run_scheduler(
                 session = ChildSession::start(&context, &cfg, &state);
                 last_pts = None;
                 last_jpeg = None;
+                restart_at = None;
+                restart_slot = None;
                 #[cfg(test)]
                 sched_event("spawn", now_ms(), start_slot, None);
                 if is_restart {
                     restarts += 1;
                     restart_at = Some(std::time::Instant::now());
+                    restart_slot = Some(start_slot);
                     #[cfg(test)]
                     sched_event("restart", now_ms(), start_slot, None);
                     if probe {
@@ -795,6 +804,21 @@ fn run_scheduler(
                                 now_ms(),
                             );
                             if state.filled_count() > before {
+                                // Record the trace before publishing the frame:
+                                // probes observe the channel first, so the
+                                // event must already be visible at that point.
+                                if let Some(restarted) = restart_at.take() {
+                                    let latency = restarted.elapsed().as_millis() as u64;
+                                    let measured_slot = restart_slot.take().unwrap_or(slot);
+                                    #[cfg(test)]
+                                    sched_event("restart_latency", now_ms(), measured_slot, Some(latency));
+                                    if probe {
+                                        eprintln!(
+                                            "SCHED restart_latency_ms={} slot={measured_slot}",
+                                            latency
+                                        );
+                                    }
+                                }
                                 // First write wins: only a newly filled slot is emitted.
                                 if let Some(jpeg) = last_jpeg.clone() {
                                     let _ = results.send(GeneratedFrame {
@@ -804,17 +828,6 @@ fn run_scheduler(
                                         height: context.height,
                                         frame: Frame { data: jpeg },
                                     });
-                                }
-                                if let Some(restarted) = restart_at.take() {
-                                    let latency = restarted.elapsed().as_millis() as u64;
-                                    #[cfg(test)]
-                                    sched_event("restart_latency", now_ms(), slot, Some(latency));
-                                    if probe {
-                                        eprintln!(
-                                            "SCHED restart_latency_ms={} slot={slot}",
-                                            latency
-                                        );
-                                    }
                                 }
                             }
                             apply(action, &mut pending, &mut wait_until);
@@ -2421,7 +2434,8 @@ mod tests {
             }
         }
         eprintln!(
-            "truncated: seen={}/{} slots elapsed_ms={} disconnected={disconnected}",
+            "truncated: max_failures={} seen={}/{} slots elapsed_ms={} disconnected={disconnected}",
+            super::runtime_config(layout).max_failures,
             seen.len(),
             layout.slot_count,
             started.elapsed().as_millis()
@@ -2441,7 +2455,8 @@ mod tests {
     /// Env: PV_THUMB_PROBE, PV_THUMB_RUNS (>=5), PV_THUMB_STEP (sampled scan),
     /// PV_THUMB_T_DWELL / PV_THUMB_MAX_DEFER / PV_THUMB_BREAKEVEN /
     /// PV_THUMB_MAX_FAILURES (parameter sweep), PV_THUMB_SKIP_COVERAGE=1,
-    /// PV_THUMB_SKIP_RESTART=1.
+    /// PV_THUMB_SKIP_RESTART=1, PV_THUMB_SKIP_HOVER=1,
+    /// PV_THUMB_SKIP_CONTINUOUS=1, PV_THUMB_SKIP_CURSOR=1.
     #[test]
     #[ignore = "manual probe: Phase 3a parameter sweep (needs PV_THUMB_PROBE)"]
     fn probe_phase3a_parameter_sweep() {
@@ -2464,20 +2479,30 @@ mod tests {
         let layout = Layout::for_media(duration_ms, probe_source_fps(&path));
         let skip_coverage = std::env::var("PV_THUMB_SKIP_COVERAGE").as_deref() == Ok("1");
         let skip_restart = std::env::var("PV_THUMB_SKIP_RESTART").as_deref() == Ok("1");
-        let dwell = std::env::var("PV_THUMB_T_DWELL").unwrap_or_else(|_| "80".to_string());
-        let max_defer = std::env::var("PV_THUMB_MAX_DEFER").unwrap_or_else(|_| "300".to_string());
-        let breakeven = std::env::var("PV_THUMB_BREAKEVEN").unwrap_or_else(|_| "2.0".to_string());
+        let skip_hover = std::env::var("PV_THUMB_SKIP_HOVER").as_deref() == Ok("1");
+        let skip_continuous = std::env::var("PV_THUMB_SKIP_CONTINUOUS").as_deref() == Ok("1");
+        let skip_cursor = std::env::var("PV_THUMB_SKIP_CURSOR").as_deref() == Ok("1");
+        let dwell = std::env::var("PV_THUMB_T_DWELL")
+            .unwrap_or_else(|_| super::DEFAULT_T_DWELL_MS.to_string());
+        let max_defer = std::env::var("PV_THUMB_MAX_DEFER")
+            .unwrap_or_else(|_| super::DEFAULT_MAX_DEFER_MS.to_string());
+        let breakeven = std::env::var("PV_THUMB_BREAKEVEN")
+            .unwrap_or_else(|_| super::DEFAULT_BREAKEVEN_S.to_string());
+        let max_failures = std::env::var("PV_THUMB_MAX_FAILURES")
+            .unwrap_or_else(|_| super::DEFAULT_MAX_FAILURES.to_string());
         eprintln!(
-            "=== Phase 3a sweep: dwell={dwell} max_defer={max_defer} breakeven={breakeven} runs={runs} step={scan_step} ==="
+            "=== Phase 3a sweep: dwell={dwell} max_defer={max_defer} breakeven={breakeven} max_failures={max_failures} runs={runs} step={scan_step} ==="
         );
         eprintln!(
             "media={path} duration_ms={duration_ms} fps={} slots={}",
             layout.fps, layout.slot_count
         );
 
+        let mut coverage_ms: Vec<u128> = Vec::new();
+        let mut pooled_restart_ms: Vec<u128> = Vec::new();
+
         // --- Pass thuần: coverage with no cursor events at all (v8.1 definition).
         if !skip_coverage {
-            let mut coverage_ms: Vec<u128> = Vec::new();
             let mut spawn_counts: Vec<usize> = Vec::new();
             for run in 0..runs {
                 super::reset_child_counters();
@@ -2525,6 +2550,10 @@ mod tests {
         }
 
         // --- Restart latency at >=5 positions with different keyframe distances.
+        // Each measurement uses a fresh generator. The commit is sent before
+        // the startup child can fill the target; latency_restart comes from
+        // the scheduler trace (Restart -> first frame emitted), cursor latency
+        // is demand_commit -> that frame.
         if !skip_restart {
             let positions: Vec<(f64, &str)> = vec![
                 (8.5, "0.167s after KF@8.333"),
@@ -2549,16 +2578,17 @@ mod tests {
                         },
                         tx,
                     );
-                    std::thread::sleep(Duration::from_millis(50));
+                    // No settle sleep: a far commit must arrive before the
+                    // startup gap has filled the target slot.
+                    while rx.try_recv().is_ok() {}
                     let started = Instant::now();
                     generator.demand_commit(*pos);
-                    let mut got = false;
+                    let mut run_cursor: Option<u128> = None;
                     let deadline = started + Duration::from_secs(15);
                     while Instant::now() < deadline {
                         match rx.recv_timeout(Duration::from_millis(100)) {
                             Ok(frame) if frame.slot == target_slot => {
-                                cursor_ms.push(started.elapsed().as_millis());
-                                got = true;
+                                run_cursor = Some(started.elapsed().as_millis());
                                 break;
                             }
                             Ok(_) => {}
@@ -2567,60 +2597,65 @@ mod tests {
                         }
                     }
                     let events = super::take_sched_events();
-                    if let Some(latency) = events
+                    let restart = events
                         .iter()
                         .find(|event| event.kind == "restart_latency" && event.slot == target_slot)
-                        .and_then(|event| event.value_ms)
-                    {
+                        .and_then(|event| event.value_ms);
+                    if let Some(latency) = restart {
                         restart_ms.push(latency as u128);
+                        if let Some(cursor) = run_cursor {
+                            cursor_ms.push(cursor);
+                        }
                     }
                     eprintln!(
-                        "restart pos={pos}s ({label}) slot={target_slot} run={run}: cursor={} ms restart={:?} ms got={got}",
-                        cursor_ms.last().copied().unwrap_or(u128::MAX),
-                        restart_ms.last().copied()
+                        "restart pos={pos}s ({label}) slot={target_slot} run={run}: cursor={} ms restart={} ms got={} restarts={}",
+                        run_cursor.map(|value| value.to_string()).unwrap_or_else(|| "none".into()),
+                        restart.map(|value| value.to_string()).unwrap_or_else(|| "none".into()),
+                        run_cursor.is_some(),
+                        events.iter().filter(|event| event.kind == "restart").count()
                     );
                     generator.cancel();
                 }
                 report_stats(&format!("restart_pos_{pos}_cursor_ms"), &cursor_ms);
                 report_stats(&format!("restart_pos_{pos}_latency_ms"), &restart_ms);
+                pooled_restart_ms.extend(restart_ms);
             }
+            report_stats("restart_latency_pooled_ms", &pooled_restart_ms);
         }
 
-        // --- Cursor scenario §7 (sampled step, two speeds, >=5 runs each).
-        let slot_time = |slot: usize| slot as f64 / layout.fps as f64;
-        let pause_every_slots = (5.0 * layout.fps as f64).round() as usize;
-        for (label, step_ms) in &[("slow_100ms_per_slot", 100u64), ("fast_10ms_per_slot", 10u64)] {
-            let mut totals: Vec<u128> = Vec::new();
-            let mut medians: Vec<u128> = Vec::new();
-            let mut maxes: Vec<u128> = Vec::new();
-            let mut restart_counts: Vec<usize> = Vec::new();
-            let mut restart_latencies: Vec<Vec<u128>> = Vec::new();
-            for run in 0..runs {
-                super::reset_child_counters();
-                let _ = super::take_sched_events();
-                let (tx, rx) = std::sync::mpsc::channel();
-                let mut generator = Generator::spawn(
-                    GenerateRequest {
-                        generation: Generation(200 + run as u64),
-                        path: path.clone(),
-                        layout,
-                    },
-                    tx,
-                );
-                let started = Instant::now();
-                let mut latencies: Vec<u128> = Vec::new();
-                let mut last_pause_slot = 0usize;
-                let mut slot = 0usize;
-                while slot < layout.slot_count {
-                    let t0 = Instant::now();
-                    generator.demand(slot_time(slot));
-                    let deadline = t0 + Duration::from_secs(10);
-                    let mut got = false;
+        // --- Hover debounce: same far jumps via `demand` (not commit). This is
+        // the section used to choose T_dwell from restart count + latency.
+        if !skip_hover {
+            let positions: Vec<(f64, &str)> = vec![
+                (8.5, "0.167s after KF@8.333"),
+                (20.0, "3.333s after KF@16.667"),
+                (40.0, "6.667s after KF@33.333"),
+            ];
+            for (pos, label) in &positions {
+                let target_slot = layout.slot_for_time(*pos);
+                let mut cursor_ms: Vec<u128> = Vec::new();
+                let mut restart_ms: Vec<u128> = Vec::new();
+                let mut restart_counts: Vec<usize> = Vec::new();
+                for run in 0..runs {
+                    let _ = super::take_sched_events();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut generator = Generator::spawn(
+                        GenerateRequest {
+                            generation: Generation(300 + run as u64),
+                            path: path.clone(),
+                            layout,
+                        },
+                        tx,
+                    );
+                    while rx.try_recv().is_ok() {}
+                    let started = Instant::now();
+                    generator.demand(*pos);
+                    let mut run_cursor: Option<u128> = None;
+                    let deadline = started + Duration::from_secs(15);
                     while Instant::now() < deadline {
                         match rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(frame) if frame.slot == slot => {
-                                latencies.push(t0.elapsed().as_millis());
-                                got = true;
+                            Ok(frame) if frame.slot == target_slot => {
+                                run_cursor = Some(started.elapsed().as_millis());
                                 break;
                             }
                             Ok(_) => {}
@@ -2628,60 +2663,226 @@ mod tests {
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
-                    if !got {
-                        latencies.push(u128::MAX);
-                        eprintln!("{label} run {run}: timeout at slot {slot}");
-                    }
-                    if pause_every_slots > 0 && slot.saturating_sub(last_pause_slot) >= pause_every_slots {
-                        std::thread::sleep(Duration::from_millis(300));
-                        last_pause_slot = slot;
-                    }
-                    std::thread::sleep(Duration::from_millis(*step_ms));
-                    slot += scan_step;
-                    while rx.try_recv().is_ok() {}
-                }
-                totals.push(started.elapsed().as_millis());
-                let mut ok: Vec<u128> = latencies.iter().copied().filter(|value| *value != u128::MAX).collect();
-                ok.sort();
-                medians.push(percentile(&ok, 50));
-                maxes.push(ok.last().copied().unwrap_or(0));
-                let events = super::take_sched_events();
-                let restarts = events.iter().filter(|event| event.kind == "restart").count();
-                restart_counts.push(restarts);
-                restart_latencies.push(
-                    events
+                    let events = super::take_sched_events();
+                    let restarts = events.iter().filter(|event| event.kind == "restart").count();
+                    let latency = events
                         .iter()
-                        .filter(|event| event.kind == "restart_latency")
-                        .filter_map(|event| event.value_ms.map(u128::from))
-                        .collect(),
+                        .find(|event| event.kind == "restart_latency" && event.slot == target_slot)
+                        .and_then(|event| event.value_ms);
+                    restart_counts.push(restarts);
+                    if let Some(value) = latency {
+                        restart_ms.push(value as u128);
+                    }
+                    if let (Some(cursor), Some(_)) = (run_cursor, latency) {
+                        cursor_ms.push(cursor);
+                    }
+                    eprintln!(
+                        "hover pos={pos}s ({label}) slot={target_slot} run={run}: cursor={} ms restart={} ms restarts={restarts}",
+                        run_cursor.map(|value| value.to_string()).unwrap_or_else(|| "none".into()),
+                        latency.map(|value| value.to_string()).unwrap_or_else(|| "none".into())
+                    );
+                    generator.cancel();
+                }
+                eprintln!("hover_pos_{pos}_restarts_per_run={restart_counts:?}");
+                report_stats(&format!("hover_pos_{pos}_cursor_ms"), &cursor_ms);
+                report_stats(&format!("hover_pos_{pos}_latency_ms"), &restart_ms);
+            }
+        }
+
+        // --- Continuous hover: events closer than T_dwell keep resetting the
+        // debounce; max_defer is the only bound. Used to choose max_defer.
+        if !skip_continuous {
+            let targets: Vec<f64> = vec![10.0, 20.0, 30.0, 40.0, 50.0];
+            let final_slot = layout.slot_for_time(*targets.last().expect("targets"));
+            let mut total_ms: Vec<u128> = Vec::new();
+            let mut restarts: Vec<usize> = Vec::new();
+            for run in 0..runs {
+                let _ = super::take_sched_events();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut generator = Generator::spawn(
+                    GenerateRequest {
+                        generation: Generation(400 + run as u64),
+                        path: path.clone(),
+                        layout,
+                    },
+                    tx,
                 );
+                while rx.try_recv().is_ok() {}
+                let started = Instant::now();
+                for target in &targets {
+                    generator.demand(*target);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                let deadline = started + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(frame) if frame.slot == final_slot => break,
+                        Ok(_) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                total_ms.push(started.elapsed().as_millis());
+                let events = super::take_sched_events();
+                let count = events.iter().filter(|event| event.kind == "restart").count();
+                restarts.push(count);
                 eprintln!(
-                    "{label} run {run}: total={} ms n={} median={} ms max={} ms restarts={restarts} timeouts={} peak_children={}",
-                    totals.last().unwrap(),
-                    ok.len(),
-                    medians.last().unwrap(),
-                    maxes.last().unwrap(),
-                    latencies.len() - ok.len(),
-                    super::max_live_children()
+                    "continuous_hover run={run}: total={} ms restarts={count} final_slot={final_slot}",
+                    total_ms.last().unwrap()
                 );
                 generator.cancel();
             }
-            report_stats(&format!("{label}_total_ms"), &totals);
-            report_stats(&format!("{label}_latency_median_per_run_ms"), &medians);
-            report_stats(&format!("{label}_latency_max_per_run_ms"), &maxes);
-            eprintln!("{label}_restarts_per_run={restart_counts:?}");
-            for (index, values) in restart_latencies.iter().enumerate() {
-                let mut sorted = values.clone();
-                sorted.sort();
-                eprintln!(
-                    "{label} run {index}: restart_latency n={} median={} ms max={} ms",
-                    sorted.len(),
-                    percentile(&sorted, 50),
-                    sorted.last().copied().unwrap_or(0)
-                );
+            report_stats("continuous_hover_total_ms", &total_ms);
+            eprintln!("continuous_hover_restarts_per_run={restarts:?}");
+        }
+
+        if !skip_cursor {
+            // --- Cursor scenario §7 (sampled step, two speeds, >=5 runs each).
+            // New runtime has first-write-wins: a slot already emitted is a cache
+            // hit (0 ms), it is not re-decoded. We keep every frame on the channel
+            // instead of draining slots that a later demand still needs.
+            let slot_time = |slot: usize| slot as f64 / layout.fps as f64;
+            let pause_every_slots = (5.0 * layout.fps as f64).round() as usize;
+            for (label, step_ms) in &[("slow_100ms_per_slot", 100u64), ("fast_10ms_per_slot", 10u64)] {
+                let mut totals: Vec<u128> = Vec::new();
+                let mut medians: Vec<u128> = Vec::new();
+                let mut miss_medians: Vec<u128> = Vec::new();
+                let mut maxes: Vec<u128> = Vec::new();
+                let mut cache_hits: Vec<usize> = Vec::new();
+                let mut restart_counts: Vec<usize> = Vec::new();
+                let mut restart_latencies: Vec<Vec<u128>> = Vec::new();
+                for run in 0..runs {
+                    super::reset_child_counters();
+                    let _ = super::take_sched_events();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut generator = Generator::spawn(
+                        GenerateRequest {
+                            generation: Generation(200 + run as u64),
+                            path: path.clone(),
+                            layout,
+                        },
+                        tx,
+                    );
+                    let started = Instant::now();
+                    let mut arrived_at: std::collections::HashMap<usize, Instant> = std::collections::HashMap::new();
+                    let mut latencies: Vec<u128> = Vec::new();
+                    let mut miss_latencies: Vec<u128> = Vec::new();
+                    let mut hits = 0usize;
+                    let mut last_pause_slot = 0usize;
+                    let mut slot = 0usize;
+                    while slot < layout.slot_count {
+                        while let Ok(frame) = rx.try_recv() {
+                            arrived_at.entry(frame.slot).or_insert_with(Instant::now);
+                        }
+                        let t0 = Instant::now();
+                        generator.demand(slot_time(slot));
+                        let deadline = t0 + Duration::from_secs(10);
+                        if let Some(arrived) = arrived_at.get(&slot) {
+                            let _ = arrived;
+                            latencies.push(0);
+                            hits += 1;
+                        } else {
+                            let mut got = false;
+                            while Instant::now() < deadline {
+                                match rx.recv_timeout(Duration::from_millis(100)) {
+                                    Ok(frame) => {
+                                        let arrived = Instant::now();
+                                        arrived_at.entry(frame.slot).or_insert(arrived);
+                                        if frame.slot == slot {
+                                            let latency = arrived.duration_since(t0).as_millis();
+                                            latencies.push(latency);
+                                            miss_latencies.push(latency);
+                                            got = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                            if !got {
+                                latencies.push(u128::MAX);
+                                miss_latencies.push(u128::MAX);
+                                eprintln!("{label} run {run}: timeout at slot {slot}");
+                            }
+                        }
+                        if pause_every_slots > 0 && slot.saturating_sub(last_pause_slot) >= pause_every_slots {
+                            std::thread::sleep(Duration::from_millis(300));
+                            last_pause_slot = slot;
+                        }
+                        std::thread::sleep(Duration::from_millis(*step_ms));
+                        slot += scan_step;
+                    }
+                    totals.push(started.elapsed().as_millis());
+                    cache_hits.push(hits);
+                    let mut ok: Vec<u128> = latencies.iter().copied().filter(|value| *value != u128::MAX).collect();
+                    ok.sort();
+                    medians.push(percentile(&ok, 50));
+                    maxes.push(ok.last().copied().unwrap_or(0));
+                    let mut ok_miss: Vec<u128> = miss_latencies.iter().copied().filter(|value| *value != u128::MAX).collect();
+                    ok_miss.sort();
+                    miss_medians.push(percentile(&ok_miss, 50));
+                    let events = super::take_sched_events();
+                    let restarts = events.iter().filter(|event| event.kind == "restart").count();
+                    restart_counts.push(restarts);
+                    restart_latencies.push(
+                        events
+                            .iter()
+                            .filter(|event| event.kind == "restart_latency")
+                            .filter_map(|event| event.value_ms.map(u128::from))
+                            .collect(),
+                    );
+                    eprintln!(
+                        "{label} run {run}: total={} ms n={} cache_hits={} median={} ms miss_median={} ms max={} ms restarts={restarts} timeouts={} peak_children={}",
+                        totals.last().unwrap(),
+                        ok.len(),
+                        hits,
+                        medians.last().unwrap(),
+                        miss_medians.last().unwrap(),
+                        maxes.last().unwrap(),
+                        latencies.len() - ok.len(),
+                        super::max_live_children()
+                    );
+                    generator.cancel();
+                }
+                report_stats(&format!("{label}_total_ms"), &totals);
+                report_stats(&format!("{label}_latency_median_per_run_ms"), &medians);
+                report_stats(&format!("{label}_latency_miss_median_per_run_ms"), &miss_medians);
+                report_stats(&format!("{label}_latency_max_per_run_ms"), &maxes);
+                eprintln!("{label}_cache_hits_per_run={cache_hits:?}");
+                eprintln!("{label}_restarts_per_run={restart_counts:?}");
+                for (index, values) in restart_latencies.iter().enumerate() {
+                    let mut sorted = values.clone();
+                    sorted.sort();
+                    eprintln!(
+                        "{label} run {index}: restart_latency n={} median={} ms max={} ms",
+                        sorted.len(),
+                        percentile(&sorted, 50),
+                        sorted.last().copied().unwrap_or(0)
+                    );
+                }
             }
         }
-    }
+
+        if !coverage_ms.is_empty() && !pooled_restart_ms.is_empty() {
+            let mut cov = coverage_ms.clone();
+            cov.sort_unstable();
+            let median_cov = median(&cov);
+            let throughput =
+                (duration_ms as f64 / 1000.0) / (median_cov as f64 / 1000.0);
+            let mut lat = pooled_restart_ms.clone();
+            lat.sort_unstable();
+            let median_lat = median(&lat);
+            let measured_breakeven = (median_lat as f64 / 1000.0) * throughput;
+            eprintln!(
+                "measured_throughput_video_s_per_wall_s={throughput:.4} slots_per_s={:.2}",
+                layout.slot_count as f64 / (median_cov as f64 / 1000.0)
+            );
+            eprintln!(
+                "measured_breakeven_s={measured_breakeven:.3} from restart_latency_median_ms={median_lat} and coverage_median_ms={median_cov}"
+            );
+        }
+        }
 
     /// Phase 3a / C2: byte-identical frame at a slot reached by a mid-scan
     /// restart and by a direct restart, for one CFR and one VFR file.
@@ -2767,11 +2968,22 @@ mod tests {
         sorted[idx]
     }
 
+    /// Conventional median: average the two middle samples for even n.
+    fn median(sorted: &[u128]) -> u128 {
+        if sorted.is_empty() { return 0; }
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2
+        }
+    }
+
     fn report_stats(label: &str, values: &[u128]) {
         if values.is_empty() { eprintln!("{label}: no data"); return; }
         let mut sorted = values.to_vec();
         sorted.sort();
-        let median = percentile(&sorted, 50);
+        let median = median(&sorted);
         let max = *sorted.last().unwrap();
         let min = *sorted.first().unwrap();
         eprintln!("{label}: n={} min={} ms median={} ms max={} ms values={:?}", sorted.len(), min, median, max, values);
