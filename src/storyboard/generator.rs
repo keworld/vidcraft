@@ -826,4 +826,231 @@ mod tests {
             "cancel must kill and reap ffmpeg"
         );
     }
+
+    /// Phase 2.0 baseline harness (old architecture, before gap scheduler).
+    ///
+    /// Measurement point "cursor -> frame" = from `Generator::demand(t)` call
+    /// to the matching-slot `GeneratedFrame` received on the channel (texture/UI
+    /// upload is NOT counted). All runs happen in one process/session.
+    ///
+    /// Env:
+    /// - PV_THUMB_PROBE=<media file> (required)
+    /// - PV_THUMB_DURATION_MS=<ms> (optional; if missing, probed via ffprobe)
+    /// - PV_THUMB_RUNS=<n> (optional, default 5)
+    #[test]
+    #[ignore = "manual probe: Phase 2.0 baseline harness (needs PV_THUMB_PROBE)"]
+    fn probe_phase20_baseline_harness() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let runs: usize = std::env::var("PV_THUMB_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let duration_ms: u64 = std::env::var("PV_THUMB_DURATION_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| probe_duration_ms(&path).expect("duration"));
+        let source_fps = probe_source_fps(&path);
+        let layout = Layout::for_media(duration_ms, source_fps);
+        eprintln!("=== Phase 2.0 baseline harness (old architecture) ===");
+        eprintln!("media={path}");
+        eprintln!("duration_ms={duration_ms} source_fps={source_fps:?} layout_fps={} slots={}", layout.fps, layout.slot_count);
+        eprintln!("runs={runs} (same process/session)");
+        eprintln!("measurement_point=cursor->frame = demand() call -> matching GeneratedFrame on channel (no texture/UI)");
+
+        // --- Coverage time (no cursor). "Pass thuần" equivalent on old arch:
+        // time from spawn to all slots observed on channel.
+        let mut coverage_ms: Vec<u128> = Vec::new();
+        for run in 0..runs {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut generator = Generator::spawn(
+                GenerateRequest { generation: Generation(run as u64 + 1), path: path.clone(), layout },
+                tx,
+            );
+            let start = Instant::now();
+            let mut seen: HashSet<usize> = HashSet::new();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while seen.len() < layout.slot_count && Instant::now() < deadline {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(frame) => { seen.insert(frame.slot); }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let elapsed = start.elapsed().as_millis();
+            coverage_ms.push(elapsed);
+            eprintln!("coverage run {run}: {elapsed} ms, slots={}/{}", seen.len(), layout.slot_count);
+            generator.cancel();
+        }
+        report_stats("coverage_ms(no_cursor_old_arch)", &coverage_ms);
+
+        // --- Cursor scenario (§7) demand latency.
+        // Two speeds: slow ~100ms/slot, fast ~10ms/slot. Pause 300ms every 5s worth of slots.
+        // For each visited slot we call demand(slot_time) and wait for that slot frame.
+        // We run the scenario against a fresh generator per run (same process).
+        let slot_count = layout.slot_count;
+        let slot_time = |slot: usize| -> f64 { (slot as f64) / (layout.fps as f64) };
+        let scan_step: usize = std::env::var("PV_THUMB_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        eprintln!("scan_step={scan_step} (visit every Nth slot; plan states scan to end - sampled to keep runtime bounded, documented)");
+        for &(label, step_ms) in &[("slow_100ms_per_slot", 100u64), ("fast_10ms_per_slot", 10u64)] {
+            let mut run_latencies_ms: Vec<Vec<u128>> = Vec::new();
+            let mut restart_counts: Vec<usize> = Vec::new(); // demand calls issued (proxy; old arch has no restart concept)
+            for run in 0..runs {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut generator = Generator::spawn(
+                    GenerateRequest { generation: Generation(100 + run as u64), path: path.clone(), layout },
+                    tx,
+                );
+                // Drain nothing initially; we will demand as we go.
+                let mut seen: HashSet<usize> = HashSet::new();
+                let mut latencies: Vec<u128> = Vec::new();
+                let mut demands: usize = 0;
+                let start = Instant::now();
+                let mut slot: usize = 0;
+                let mut last_pause_slot: usize = 0;
+                // 5 seconds worth of slots
+                let pause_every_slots = (5.0 * layout.fps as f64).round() as usize;
+                while slot < slot_count {
+                    let t = slot_time(slot);
+                    let t0 = Instant::now();
+                    generator.demand(t);
+                    demands += 1;
+                    // wait for matching slot frame (or timeout)
+                    let mut got = false;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Instant::now() < deadline {
+                        match rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(frame) => {
+                                seen.insert(frame.slot);
+                                if frame.slot == slot {
+                                    latencies.push(t0.elapsed().as_millis());
+                                    got = true;
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    if !got {
+                        // record timeout as sentinel (u128::MAX) but keep going
+                        latencies.push(u128::MAX);
+                        eprintln!("{label} run {run}: timeout waiting slot {slot} t={t:.3}s");
+                    }
+                    // pause 300ms every ~5s of content
+                    if pause_every_slots > 0 && slot - last_pause_slot >= pause_every_slots {
+                        std::thread::sleep(Duration::from_millis(300));
+                        last_pause_slot = slot;
+                    }
+                    // advance by scan_step slots (sampled; speed controls pacing)
+                    std::thread::sleep(Duration::from_millis(step_ms));
+                    slot += scan_step;
+                    // Also drain any extra frames to avoid unbounded channel growth
+                    while let Ok(frame) = rx.try_recv() { seen.insert(frame.slot); }
+                }
+                let total = start.elapsed().as_millis();
+                eprintln!("{label} run {run}: total={total} ms demands={demands} seen={}/{} latencies_recorded={}", seen.len(), slot_count, latencies.len());
+                run_latencies_ms.push(latencies);
+                restart_counts.push(demands);
+                generator.cancel();
+            }
+            // Aggregate per-run medians/max (excluding timeouts)
+            let mut medians: Vec<u128> = Vec::new();
+            let mut maxes: Vec<u128> = Vec::new();
+            for (i, lats) in run_latencies_ms.iter().enumerate() {
+                let mut ok: Vec<u128> = lats.iter().copied().filter(|v| *v != u128::MAX).collect();
+                ok.sort();
+                let median = percentile(&ok, 50);
+                let max = ok.last().copied().unwrap_or(0);
+                let timeouts = lats.iter().filter(|v| **v == u128::MAX).count();
+                eprintln!("{label} run {i}: latency median={median} ms max={max} ms timeouts={timeouts} demands={}", restart_counts[i]);
+                medians.push(median);
+                maxes.push(max);
+            }
+            report_stats(&format!("{label} latency_median_ms_per_run"), &medians);
+            report_stats(&format!("{label} latency_max_ms_per_run"), &maxes);
+            eprintln!("{label} demands_per_run={restart_counts:?} (old arch: 1 demand per visited slot; no restart concept)");
+        }
+
+        // --- Restart/keyframe-distance latency (>=5 positions, different preceding keyframe distances).
+        // GOP assumed 250 frames at 30fps = 8.333s (verified for SSOT file; record actual).
+        // We measure each position with a FRESH generator so fine-pass position doesn't hide demand latency.
+        let positions: Vec<(f64, &str)> = vec![
+            (8.5,  "0.167s after KF@8.333"),
+            (10.0, "1.667s after KF@8.333"),
+            (20.0, "3.333s after KF@16.667"),
+            (30.0, "5.000s after KF@25.000"),
+            (40.0, "6.667s after KF@33.333"),
+            (50.5, "0.500s after KF@50.000"),
+        ];
+        eprintln!("restart/keyframe-distance probe: {} positions, {} runs each, fresh generator per measurement", positions.len(), runs);
+        eprintln!("note: GOP/keyframe distances are for SSOT 30fps g=250 file; verify with ffprobe");
+        for (pos, label) in &positions {
+            let mut lats: Vec<u128> = Vec::new();
+            let target_slot = ((*pos) * layout.fps as f64 + 1e-6).floor() as usize;
+            for run in 0..runs {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mut generator = Generator::spawn(
+                    GenerateRequest { generation: Generation(200 + run as u64), path: path.clone(), layout },
+                    tx,
+                );
+                // small settle to let generator thread start (not counted)
+                std::thread::sleep(Duration::from_millis(50));
+                let t0 = Instant::now();
+                generator.demand(*pos);
+                let mut got = false;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(frame) => {
+                            if frame.slot == target_slot {
+                                lats.push(t0.elapsed().as_millis());
+                                got = true;
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if !got { lats.push(u128::MAX); eprintln!("  pos {pos}s ({label}) run {run}: TIMEOUT slot={target_slot}"); }
+                else { eprintln!("  pos {pos}s ({label}) run {run}: {} ms (slot {target_slot})", lats.last().unwrap()); }
+                generator.cancel();
+            }
+            let mut ok: Vec<u128> = lats.iter().copied().filter(|v| *v != u128::MAX).collect();
+            ok.sort();
+            eprintln!("  pos {pos}s ({label}): median={} ms max={} ms n_ok={}/{}", percentile(&ok,50), ok.last().copied().unwrap_or(0), ok.len(), lats.len());
+        }
+    }
+
+    fn probe_duration_ms(path: &str) -> Option<u64> {
+        let output = Command::new("ffprobe")
+            .args(["-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1", &format!("file:{path}")])
+            .output().ok()?;
+        let s: f64 = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
+        Some((s * 1000.0).round() as u64)
+    }
+
+    fn percentile(sorted: &[u128], p: usize) -> u128 {
+        if sorted.is_empty() { return 0; }
+        let idx = (p * (sorted.len() - 1)) / 100;
+        sorted[idx]
+    }
+
+    fn report_stats(label: &str, values: &[u128]) {
+        if values.is_empty() { eprintln!("{label}: no data"); return; }
+        let mut sorted = values.to_vec();
+        sorted.sort();
+        let median = percentile(&sorted, 50);
+        let max = *sorted.last().unwrap();
+        let min = *sorted.first().unwrap();
+        eprintln!("{label}: n={} min={} ms median={} ms max={} ms values={:?}", sorted.len(), min, median, max, values);
+        if sorted.len() >= 20 {
+            eprintln!("{label}: p95={} ms", percentile(&sorted, 95));
+        } else {
+            eprintln!("{label}: p95=not reported (n < 20); report median+max");
+        }
+    }
 }
