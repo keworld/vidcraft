@@ -156,6 +156,11 @@ impl Player {
             let _ = mpv::set_option_string(handle, "log-file", "/tmp/pv-mpv.log");
             let _ = mpv::set_option_string(handle, "msg-level", "all=v");
         }
+        // Opt-in JSON IPC for read-only measurement probes (Phase 3b frame-drop
+        // counters). Must be set before mpv_initialize; no effect when unset.
+        if let Ok(path) = std::env::var("PV_MPV_IPC") {
+            let _ = mpv::set_option_string(handle, "input-ipc-server", &path);
+        }
         let rc = mpv::initialize(handle);
         if rc < 0 {
             mpv::destroy(handle);
