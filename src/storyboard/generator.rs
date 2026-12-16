@@ -95,12 +95,6 @@ struct CursorDemand {
     commit: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum RuntimeEvent {
-    FrameDecoded { pts: f64 },
-    ChildExited { made_progress: bool, kind: scheduler::ExitKind, last_pts: Option<f64> },
-}
-
 #[derive(Debug, Default)]
 struct Demand {
     state: Mutex<DemandState>,
@@ -110,7 +104,6 @@ struct Demand {
 #[derive(Debug, Default)]
 struct DemandState {
     cursor: Option<CursorDemand>,
-    events: Vec<RuntimeEvent>,
     /// Set under the same lock as the condvar: no lost wake-up on shutdown.
     cancelled: bool,
 }
@@ -130,17 +123,6 @@ impl Demand {
         }
     }
 
-    fn push_event(&self, event: RuntimeEvent) {
-        if let Ok(mut state) = self.state.lock() {
-            state.events.push(event);
-            self.wake.notify_all();
-        }
-    }
-
-    fn peek(&self) -> Option<f64> {
-        self.state.lock().ok().and_then(|state| state.cursor.map(|c| c.time_s))
-    }
-
     /// Wake the worker and make it exit. Must be called before joining the
     /// generator thread, or the waiter would never wake up.
     fn cancel(&self) {
@@ -154,34 +136,19 @@ impl Demand {
         self.state.lock().map(|s| s.cancelled).unwrap_or(true)
     }
 
-    /// Block until a demand arrives or the generator is cancelled.
-    fn wait(&self) -> Option<f64> {
-        let mut state = self.state.lock().ok()?;
-        loop {
-            if state.cancelled {
-                return None;
-            }
-            if let Some(cursor) = state.cursor.take() {
-                return Some(cursor.time_s);
-            }
-            state = self.wake.wait(state).ok()?;
-        }
-    }
-
-    /// Wait for next control/event. Returns (cursor, events, cancelled).
-    fn wait_next(&self, timeout: std::time::Duration) -> (Option<CursorDemand>, Vec<RuntimeEvent>, bool) {
+    /// Wait for a cursor demand or cancellation. Returns (cursor, cancelled).
+    fn wait_next(&self, timeout: std::time::Duration) -> (Option<CursorDemand>, bool) {
         let mut state = match self.state.lock() {
             Ok(s) => s,
-            Err(_) => return (None, Vec::new(), true),
+            Err(_) => return (None, true),
         };
-        if !state.cancelled && state.cursor.is_none() && state.events.is_empty() {
+        if !state.cancelled && state.cursor.is_none() {
             let (guard, _) = self.wake.wait_timeout(state, timeout).unwrap_or_else(|e| e.into_inner());
             state = guard;
         }
         let cursor = state.cursor.take();
-        let events = std::mem::take(&mut state.events);
         let cancelled = state.cancelled;
-        (cursor, events, cancelled)
+        (cursor, cancelled)
     }
 }
 
@@ -222,7 +189,7 @@ impl Generator {
     /// Ask the thread to stop and wait for the child to be reaped.
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        // Wake the demand worker: it may be parked on the condvar.
+        // Wake the scheduler thread: it may be parked on the condvar.
         self.demand.cancel();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -240,39 +207,6 @@ impl Drop for Generator {
 /// video aspect. No padding - black bars are the display frame's job.
 pub fn scale_filter(width: usize, height: usize) -> String {
     format!("scale=iw*sar:ih,setsar=1,scale={width}:{height}")
-}
-
-/// ffmpeg arguments for the sequential fine pass.
-pub fn fine_args(input: &str, fps: u32, width: usize, height: usize) -> Vec<String> {
-    let filter = format!("fps={fps},{}", scale_filter(width, height));
-    let threads = fine_pass_threads().to_string();
-    [
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-threads",
-        threads.as_str(),
-        "-i",
-        &format!("file:{input}"),
-        "-map",
-        "0:v:0",
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        &filter,
-        "-c:v",
-        "mjpeg",
-        "-q:v",
-        "5",
-        "-f",
-        "image2pipe",
-        "pipe:1",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
 }
 
 /// Source frame rate of the first video stream, from ffprobe.
@@ -352,22 +286,14 @@ pub fn parse_probe_csv(text: &str) -> Option<f64> {
     Some(width * sar / height)
 }
 
+/// Spawn the single scheduler child. stderr is piped for the showinfo PTS
+/// stream and always drained by a reader thread (no unread-pipe deadlock).
 fn spawn_ffmpeg(args: &[String]) -> Option<Child> {
-    // stderr null: never leave an unread pipe behind (deadlock risk).
-    spawn_ffmpeg_stream(args, Stdio::null())
-}
-
-/// Like [`spawn_ffmpeg`], but stderr is piped for the showinfo PTS stream.
-fn spawn_ffmpeg_with_stderr(args: &[String]) -> Option<Child> {
-    spawn_ffmpeg_stream(args, Stdio::piped())
-}
-
-fn spawn_ffmpeg_stream(args: &[String], stderr: Stdio) -> Option<Child> {
     Command::new("ffmpeg")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(stderr)
+        .stderr(Stdio::piped())
         .spawn()
         .ok()
 }
@@ -434,7 +360,6 @@ pub fn max_live_children() -> usize {
 #[derive(Debug, Clone, Copy)]
 pub struct SchedEvent {
     pub kind: &'static str,
-    pub t_ms: u64,
     pub slot: usize,
     pub value_ms: Option<u64>,
 }
@@ -451,11 +376,10 @@ pub fn take_sched_events() -> Vec<SchedEvent> {
 }
 
 #[cfg(test)]
-fn sched_event(kind: &'static str, t_ms: u64, slot: usize, value_ms: Option<u64>) {
+fn sched_event(kind: &'static str, slot: usize, value_ms: Option<u64>) {
     if let Ok(mut events) = SCHED_EVENTS.lock() {
         events.push(SchedEvent {
             kind,
-            t_ms,
             slot,
             value_ms,
         });
@@ -538,7 +462,7 @@ impl ChildSession {
         if std::env::var_os("PV_THUMB_SCHED_PROBE").is_some() {
             eprintln!("SCHED args={:?}", args);
         }
-        let mut child = spawn_ffmpeg_with_stderr(&args)?;
+        let mut child = spawn_ffmpeg(&args)?;
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
@@ -704,7 +628,7 @@ fn run_scheduler(
                 child.finish(true);
             }
             #[cfg(test)]
-            sched_event("cancel", now_ms(), 0, Some(restarts as u64));
+            sched_event("cancel", 0, Some(restarts as u64));
             if probe {
                 eprintln!("SCHED exit=cancel restarts={restarts} filled={}/{}", state.filled_count(), cfg.slot_count);
             }
@@ -721,7 +645,7 @@ fn run_scheduler(
                         child.finish(true);
                     }
                     #[cfg(test)]
-                    sched_event("done", now_ms(), 0, Some(restarts as u64));
+                    sched_event("done", 0, Some(restarts as u64));
                     if probe {
                         eprintln!("SCHED exit=done filled={}/{} unfillable={} restarts={}",
                             state.filled_count(), cfg.slot_count, state.unfillable_count(), restarts);
@@ -748,13 +672,13 @@ fn run_scheduler(
                 restart_at = None;
                 restart_slot = None;
                 #[cfg(test)]
-                sched_event("spawn", now_ms(), start_slot, None);
+                sched_event("spawn", start_slot, None);
                 if is_restart {
                     restarts += 1;
                     restart_at = Some(std::time::Instant::now());
                     restart_slot = Some(start_slot);
                     #[cfg(test)]
-                    sched_event("restart", now_ms(), start_slot, None);
+                    sched_event("restart", start_slot, None);
                     if probe {
                         eprintln!("SCHED restart slot={start_slot} t_ms={}", now_ms());
                     }
@@ -811,7 +735,7 @@ fn run_scheduler(
                                     let latency = restarted.elapsed().as_millis() as u64;
                                     let measured_slot = restart_slot.take().unwrap_or(slot);
                                     #[cfg(test)]
-                                    sched_event("restart_latency", now_ms(), measured_slot, Some(latency));
+                                    sched_event("restart_latency", measured_slot, Some(latency));
                                     if probe {
                                         eprintln!(
                                             "SCHED restart_latency_ms={} slot={measured_slot}",
@@ -893,7 +817,7 @@ fn run_scheduler(
             }
             // Cursor can arrive while a child is decoding; the scheduler
             // decides Continue/WaitUntil/Restart.
-            let (cursor, _, cancelled) = demand.wait_next(std::time::Duration::ZERO);
+            let (cursor, cancelled) = demand.wait_next(std::time::Duration::ZERO);
             if cancelled {
                 let _ = session.take().map(|child| child.finish(true));
                 return;
@@ -915,7 +839,7 @@ fn run_scheduler(
                 ),
                 None => std::time::Duration::from_millis(50),
             };
-            let (cursor, _, cancelled) = demand.wait_next(timeout);
+            let (cursor, cancelled) = demand.wait_next(timeout);
             if cancelled {
                 return;
             }
@@ -933,7 +857,7 @@ fn run_scheduler(
 
         if state.is_done() && session.is_none() {
             #[cfg(test)]
-            sched_event("done", now_ms(), 0, Some(restarts as u64));
+            sched_event("done", 0, Some(restarts as u64));
             if probe {
                 eprintln!("SCHED exit=done filled={}/{} unfillable={} restarts={}",
                     state.filled_count(), cfg.slot_count, state.unfillable_count(), restarts);
@@ -941,23 +865,6 @@ fn run_scheduler(
             return;
         }
     }
-}
-
-/// Legacy thread mapping kept for `fine_args` (old pass, now unused by the
-/// runtime). Measurements quoted in §1 of the plan came from that pass; the
-/// scheduler child is deliberately single-threaded.
-fn fine_pass_threads() -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(2);
-    decode_threads_for(cores)
-}
-
-/// Pure mapping from available CPU cores to background decode threads.
-/// One core is reserved for playback; result is clamped to [1, 4].
-/// The cap-at-4 choice is an assumption measured only on a 4-core machine.
-pub fn decode_threads_for(cores: usize) -> usize {
-    cores.saturating_sub(1).clamp(1, 4)
 }
 
 /// Pure gap-scheduler for storyboard generation (Phase 2a).
@@ -1121,12 +1028,6 @@ pub mod scheduler {
     /// First missing slot in a range [start,end).
     pub fn first_missing_in_range(state: &State, start: usize, end: usize) -> Option<usize> {
         (start..end.min(state.filled.len())).find(|&s| state.is_missing(s))
-    }
-
-    /// Millisecond convenience wrapper for pure tests. Runtime events carry
-    /// exact f64 PTS; do not use this for frame mapping at >=30 fps.
-    pub fn slot_for_pts_ms(pts_ms: u64, fps: u32, slot_count: usize) -> Option<usize> {
-        super::slot_for_pts(pts_ms as f64 / 1000.0, slot_count, fps)
     }
 
     fn mark_filled(state: &mut State, slot: usize) {
@@ -1411,23 +1312,6 @@ pub fn range_args(
     ].to_vec()
 }
 
-/// Backward-compatible name kept for existing tests/call sites.
-pub fn window_args(
-    input: &str,
-    start_s: f64,
-    width: usize,
-    height: usize,
-    fps: u32,
-) -> Vec<String> {
-    // Large duration: behaves like old "decode forward" window. Legacy
-    // noaccurate seek is kept for the old call sites/tests.
-    let mut args = range_args(input, start_s, 999_999.0, width, height, fps);
-    if let Some(index) = args.iter().position(|arg| arg == "-ss") {
-        args.insert(index, "-noaccurate_seek".to_string());
-    }
-    args
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1463,36 +1347,20 @@ mod tests {
 
 
     #[test]
-    fn fine_args_use_the_interval() {
-        let args = fine_args("/media/movie.mkv", 3, 160, 90);
-        assert!(!args.contains(&"-skip_frame".to_string()), "every frame is decoded");
-        let filter = args
-            .windows(2)
-            .find(|pair| pair[0] == "-vf")
-            .map(|pair| pair[1].clone())
-            .unwrap();
-        assert!(filter.starts_with("fps=3,"));
-        assert!(filter.contains("scale=160:90"));
-        // No per-point seek in the sequential pass.
-        assert!(!args.contains(&"-ss".to_string()));
-    }
-
-
-    #[test]
     fn cancelling_demand_wakes_a_parked_worker() {
-        // Regression: cancel() joined the generator while the demand worker
-        // was parked on the condvar forever -> UI deadlock on media change.
+        // Regression: cancel() joined the generator while its thread was
+        // parked on the condvar forever -> UI deadlock on media change.
         let demand = Arc::new(Demand::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = demand.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(waiter.wait());
+            let _ = tx.send(waiter.wait_next(std::time::Duration::from_secs(60)));
         });
         std::thread::sleep(std::time::Duration::from_millis(50));
         demand.cancel();
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(2)),
-            Ok(None),
+            Ok((None, true)),
             "the waiter must wake and exit on cancel"
         );
     }
@@ -1539,18 +1407,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_threads_for_respects_boundaries() {
-        // 1 core -> keep at least 1 decode thread.
-        assert_eq!(decode_threads_for(1), 1);
-        // 2 cores -> reserve 1 for playback.
-        assert_eq!(decode_threads_for(2), 1);
-        // 4 cores -> 3 decode threads (measured sweet spot on a 4-core machine).
-        assert_eq!(decode_threads_for(4), 3);
-        // 8 cores -> capped at 4 (cap is an assumption, measured only on a 4-core machine).
-        assert_eq!(decode_threads_for(8), 4);
-    }
-
-    #[test]
     fn range_args_start_at_requested_slot_and_cover_the_gap() {
         // fps=3, gap [20,26) -> start 6.667s, duration 6/3 + 0.5/3 = 2.167s.
         let args = range_args("/media/movie.mkv", 20.0 / 3.0, 2.167, 160, 90, 3);
@@ -1591,22 +1447,6 @@ mod tests {
         let (start_s, duration_s) = range_for_gap(&state, &cfg, 2, 4);
         assert!((start_s - 2.0 / 3.0).abs() < 1e-6);
         assert!((duration_s - (7.5 / 3.0)).abs() < 1e-6, "start=slot 2, end=slot 9 + half slot");
-    }
-
-    #[test]
-    fn window_args_carry_copyts_and_showinfo() {
-        let args = window_args("/media/movie.mkv", 8.0, 160, 90, 3);
-        assert!(args.windows(2).any(|pair| pair == ["-ss", "8.000"]));
-        assert!(args.contains(&"-copyts".to_string()));
-        assert!(args.contains(&"-noaccurate_seek".to_string()));
-        let filter = args
-            .windows(2)
-            .find(|pair| pair[0] == "-vf")
-            .map(|pair| pair[1].clone())
-            .unwrap();
-        assert!(filter.starts_with("fps=3,"));
-        assert!(filter.ends_with(",showinfo"));
-        assert!(filter.contains("scale=160:90"));
     }
 
     #[test]
@@ -2110,7 +1950,10 @@ mod tests {
         assert_eq!(result2, Action::Cancel);
     }
 
-    /// Phase 2.0 baseline harness (old architecture, before gap scheduler).
+    /// Phase 2.0 baseline harness. The numbers in
+    /// `storyboard-phase20-baseline.md` were recorded at tag
+    /// `pre-scheduler-baseline`; the harness itself drives whatever `Generator`
+    /// is compiled in, so it still works for cursor-latency A/B runs.
     ///
     /// Measurement point "cursor -> frame" = from `Generator::demand(t)` call
     /// to the matching-slot `GeneratedFrame` received on the channel (texture/UI
@@ -2137,14 +1980,13 @@ mod tests {
             .unwrap_or_else(|| probe_duration_ms(&path).expect("duration"));
         let source_fps = probe_source_fps(&path);
         let layout = Layout::for_media(duration_ms, source_fps);
-        eprintln!("=== Phase 2.0 baseline harness (old architecture) ===");
+        eprintln!("=== Phase 2.0 baseline harness ===");
         eprintln!("media={path}");
         eprintln!("duration_ms={duration_ms} source_fps={source_fps:?} layout_fps={} slots={}", layout.fps, layout.slot_count);
         eprintln!("runs={runs} (same process/session)");
         eprintln!("measurement_point=cursor->frame = demand() call -> matching GeneratedFrame on channel (no texture/UI)");
 
-        // --- Coverage time (no cursor). "Pass thuần" equivalent on old arch:
-        // time from spawn to all slots observed on channel.
+        // --- Coverage time (no cursor): spawn to all slots observed.
         let mut coverage_ms: Vec<u128> = Vec::new();
         for run in 0..runs {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2167,7 +2009,7 @@ mod tests {
             eprintln!("coverage run {run}: {elapsed} ms, slots={}/{}", seen.len(), layout.slot_count);
             generator.cancel();
         }
-        report_stats("coverage_ms(no_cursor_old_arch)", &coverage_ms);
+        report_stats("coverage_ms(no_cursor)", &coverage_ms);
 
         // --- Cursor scenario (§7) demand latency.
         // Two speeds: slow ~100ms/slot, fast ~10ms/slot. Pause 300ms every 5s worth of slots.
@@ -2179,7 +2021,7 @@ mod tests {
         eprintln!("scan_step={scan_step} (visit every Nth slot; plan states scan to end - sampled to keep runtime bounded, documented)");
         for &(label, step_ms) in &[("slow_100ms_per_slot", 100u64), ("fast_10ms_per_slot", 10u64)] {
             let mut run_latencies_ms: Vec<Vec<u128>> = Vec::new();
-            let mut restart_counts: Vec<usize> = Vec::new(); // demand calls issued (proxy; old arch has no restart concept)
+            let mut restart_counts: Vec<usize> = Vec::new(); // demand calls issued (proxy; a pre-scheduler arch had no restart concept)
             for run in 0..runs {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let mut generator = Generator::spawn(
@@ -2254,7 +2096,7 @@ mod tests {
             }
             report_stats(&format!("{label} latency_median_ms_per_run"), &medians);
             report_stats(&format!("{label} latency_max_ms_per_run"), &maxes);
-            eprintln!("{label} demands_per_run={restart_counts:?} (old arch: 1 demand per visited slot; no restart concept)");
+            eprintln!("{label} demands_per_run={restart_counts:?} (1 demand per visited slot)");
         }
 
         // --- Restart/keyframe-distance latency (>=5 positions, different preceding keyframe distances).
