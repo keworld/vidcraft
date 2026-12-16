@@ -911,7 +911,7 @@ fn run_scheduler(
         } else {
             let timeout = match wait_until {
                 Some(deadline) => std::time::Duration::from_millis(
-                    deadline.saturating_sub(now_ms()).clamp(1, 50) as u64,
+                    deadline.saturating_sub(now_ms()).clamp(1, 50),
                 ),
                 None => std::time::Duration::from_millis(50),
             };
@@ -1585,8 +1585,8 @@ mod tests {
             state.filled[slot] = true;
         }
         // A long filled run after the next gap stops the merge.
-        for slot in 9..cfg.slot_count {
-            state.filled[slot] = true;
+        for slot in state.filled.iter_mut().skip(9) {
+            *slot = true;
         }
         let (start_s, duration_s) = range_for_gap(&state, &cfg, 2, 4);
         assert!((start_s - 2.0 / 3.0).abs() < 1e-6);
@@ -1713,17 +1713,6 @@ mod tests {
             "cancel must kill and reap ffmpeg"
         );
     }
-
-    /// Phase 2.0 baseline harness (old architecture, before gap scheduler).
-    ///
-    /// Measurement point "cursor -> frame" = from `Generator::demand(t)` call
-    /// to the matching-slot `GeneratedFrame` received on the channel (texture/UI
-    /// upload is NOT counted). All runs happen in one process/session.
-    ///
-    /// Env:
-    /// - PV_THUMB_PROBE=<media file> (required)
-    /// - PV_THUMB_DURATION_MS=<ms> (optional; if missing, probed via ffprobe)
-    /// - PV_THUMB_RUNS=<n> (optional, default 5)
 
     fn test_cfg() -> super::scheduler::Config {
         super::scheduler::Config {
@@ -2121,6 +2110,16 @@ mod tests {
         assert_eq!(result2, Action::Cancel);
     }
 
+    /// Phase 2.0 baseline harness (old architecture, before gap scheduler).
+    ///
+    /// Measurement point "cursor -> frame" = from `Generator::demand(t)` call
+    /// to the matching-slot `GeneratedFrame` received on the channel (texture/UI
+    /// upload is NOT counted). All runs happen in one process/session.
+    ///
+    /// Env:
+    /// - PV_THUMB_PROBE=<media file> (required)
+    /// - PV_THUMB_DURATION_MS=<ms> (optional; if missing, probed via ffprobe)
+    /// - PV_THUMB_RUNS=<n> (optional, default 5)
     #[test]
     #[ignore = "manual probe: Phase 2.0 baseline harness (needs PV_THUMB_PROBE)"]
     fn probe_phase20_baseline_harness() {
