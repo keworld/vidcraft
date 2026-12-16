@@ -245,8 +245,8 @@ pub fn parse_frame_rate(text: &str) -> Option<f64> {
     Some(num / den)
 }
 
-/// Display aspect ratio of the first video stream, from ffprobe.
-pub fn probe_display_aspect(path: &str) -> Option<f64> {
+/// Displayed size (SAR applied) of the first video stream, from ffprobe.
+pub fn probe_display_size(path: &str) -> Option<(f64, f64)> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -266,8 +266,8 @@ pub fn probe_display_aspect(path: &str) -> Option<f64> {
     parse_probe_csv(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Parse ffprobe `width,height,sar` into a display aspect ratio.
-pub fn parse_probe_csv(text: &str) -> Option<f64> {
+/// Parse ffprobe `width,height,sar` into the displayed (width, height).
+pub fn parse_probe_csv(text: &str) -> Option<(f64, f64)> {
     let line = text.lines().next()?.trim();
     let mut parts = line.split(',');
     let width: f64 = parts.next()?.trim().parse().ok()?;
@@ -283,7 +283,7 @@ pub fn parse_probe_csv(text: &str) -> Option<f64> {
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
-    Some(width * sar / height)
+    Some((width * sar, height))
 }
 
 /// Spawn the single scheduler child. stderr is piped for the showinfo PTS
@@ -319,11 +319,12 @@ fn run(
     cancel: Arc<AtomicBool>,
     demand: Arc<Demand>,
 ) {
-    let Some(display_aspect) = probe_display_aspect(&request.path) else {
+    let Some((display_width, display_height)) = probe_display_size(&request.path) else {
         // Unusable media/ffprobe: stop quietly, no fallback decode.
         return;
     };
-    let (width, height) = frame_size_for(display_aspect);
+    // Thumbnails are a fifth of the video's own displayed size.
+    let (width, height) = frame_size_for(display_width, display_height);
     let context = DecodeContext {
         path: request.path,
         layout: request.layout,
@@ -1334,13 +1335,13 @@ mod tests {
     }
 
     #[test]
-    fn ffprobe_csv_gives_the_display_aspect() {
-        assert!((parse_probe_csv("1920,1080,1:1\n").unwrap() - 16.0 / 9.0).abs() < 1e-6);
+    fn ffprobe_csv_gives_the_display_size() {
+        assert_eq!(parse_probe_csv("1920,1080,1:1\n"), Some((1920.0, 1080.0)));
         // Non-square pixels are honored.
-        assert!((parse_probe_csv("720,480,4:3").unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(parse_probe_csv("720,480,4:3"), Some((960.0, 480.0)));
         // Missing/invalid SAR means square pixels.
-        assert!((parse_probe_csv("640,480\n").unwrap() - 4.0 / 3.0).abs() < 1e-6);
-        assert!((parse_probe_csv("640,480,N/A").unwrap() - 4.0 / 3.0).abs() < 1e-6);
+        assert_eq!(parse_probe_csv("640,480\n"), Some((640.0, 480.0)));
+        assert_eq!(parse_probe_csv("640,480,N/A"), Some((640.0, 480.0)));
         assert_eq!(parse_probe_csv("0,480,1:1"), None);
         assert_eq!(parse_probe_csv(""), None);
     }

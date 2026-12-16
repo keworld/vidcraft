@@ -1,12 +1,14 @@
 //! Pure time <-> storyboard slot mapping (no I/O, no UI).
 
-/// Thumbnail size (fixed by the plan).
-pub const THUMB_W: usize = 160;
-pub const THUMB_H: usize = 90;
-/// Planning budget for one stored JPEG frame (8 KB). Measured q5 is ~2.2 KB
-/// on synthetic 1080p content; real footage compresses worse. Frames are
-/// variable-size; this is only used for RAM estimates.
-pub const FRAME_BUDGET_BYTES: usize = 8 * 1024;
+/// Thumbnails are one fifth of the video's displayed size: 1920x1080 ->
+/// 384x216. The seek-bar preview is itself a 1:5 miniature of the video
+/// surface, so this makes it sharp at its natural size.
+pub const THUMB_SCALE: usize = 5;
+/// Planning budget for one stored JPEG frame (16 KB, for a ~1080p source at
+/// 1/5 size). Measured q5 at the old 160x90 was ~2.2 KB on synthetic 1080p
+/// content; real footage compresses worse. Frames are variable-size; this is
+/// only used for RAM estimates.
+pub const FRAME_BUDGET_BYTES: usize = 16 * 1024;
 /// Density bounds. The rate is computed from the duration, never fixed.
 pub const MIN_FPS: u32 = 1;
 /// Fallback upper bound when the source frame rate is unknown. When it is
@@ -87,23 +89,27 @@ impl Layout {
     }
 }
 
-/// Thumbnail pixel size for a display aspect ratio: fit inside the
-/// THUMB_W x THUMB_H box, preserving the aspect. No letterbox is baked in -
-/// the black bars belong to the display frame, not to the stored image.
-pub fn frame_size_for(display_aspect: f64) -> (usize, usize) {
-    let aspect = if display_aspect.is_finite() && display_aspect > 0.0 {
-        display_aspect
-    } else {
-        THUMB_W as f64 / THUMB_H as f64
+/// Thumbnail pixel size for a video's displayed size: one fifth of it,
+/// preserving the display aspect. Dimensions are even for MJPEG 4:2:0
+/// chroma. No letterbox is baked in - bars belong to the display frame.
+pub fn frame_size_for(display_width: f64, display_height: f64) -> (usize, usize) {
+    let (display_width, display_height) =
+        if display_width.is_finite() && display_width > 0.0
+            && display_height.is_finite() && display_height > 0.0
+        {
+            (display_width, display_height)
+        } else {
+            (1920.0, 1080.0)
+        };
+    // Even (4:2:0 needs it) and at least 2 px.
+    let even = |value: f64| {
+        let rounded = value.round().max(2.0) as usize;
+        rounded + (rounded & 1)
     };
-    let box_aspect = THUMB_W as f64 / THUMB_H as f64;
-    if aspect >= box_aspect {
-        let height = ((THUMB_W as f64 / aspect).round() as usize).clamp(1, THUMB_H);
-        (THUMB_W, height)
-    } else {
-        let width = ((THUMB_H as f64 * aspect).round() as usize).clamp(1, THUMB_W);
-        (width, THUMB_H)
-    }
+    let width = even(display_width / THUMB_SCALE as f64);
+    // Height follows the (even) width so rounding never distorts the image.
+    let height = even(width as f64 * display_height / display_width);
+    (width, height)
 }
 
 #[cfg(test)]
@@ -174,20 +180,24 @@ mod tests {
     }
 
     #[test]
-    fn frame_size_keeps_the_video_aspect_without_padding() {
-        assert_eq!(frame_size_for(16.0 / 9.0), (THUMB_W, THUMB_H));
-        // 4:3 is limited by the height.
-        assert_eq!(frame_size_for(4.0 / 3.0), (120, THUMB_H));
-        // Portrait is limited by the height too, and stays narrow.
-        let (width, height) = frame_size_for(9.0 / 16.0);
-        assert_eq!(height, THUMB_H);
-        assert!(width <= THUMB_W / 2);
-        // Square and invalid inputs stay inside the box.
-        assert_eq!(frame_size_for(1.0), (THUMB_H, THUMB_H));
-        assert_eq!(frame_size_for(f64::NAN), (THUMB_W, THUMB_H));
-        for aspect in [0.5, 1.0, 1.33, 1.78, 2.39] {
-            let (w, h) = frame_size_for(aspect);
-            assert!(w >= 1 && h >= 1 && w <= THUMB_W && h <= THUMB_H);
+    fn frame_size_is_a_fifth_of_the_video_and_keeps_its_aspect() {
+        // Exactly the examples: one fifth, same aspect, no padding.
+        assert_eq!(frame_size_for(1920.0, 1080.0), (384, 216));
+        assert_eq!(frame_size_for(1080.0, 720.0), (216, 144));
+        // 4:3 and portrait follow the source, not a fixed box.
+        assert_eq!(frame_size_for(640.0, 480.0), (128, 96));
+        let (width, height) = frame_size_for(1080.0, 1920.0);
+        assert_eq!((width, height), (216, 384));
+        // Even dimensions (MJPEG 4:2:0) without distorting the aspect.
+        let (width, height) = frame_size_for(1366.0, 768.0);
+        assert_eq!((width % 2, height % 2), (0, 0));
+        assert!((width as f64 / height as f64 - 1366.0 / 768.0).abs() < 0.02);
+        // Invalid metadata falls back to 1080p at one fifth, never zero.
+        assert_eq!(frame_size_for(f64::NAN, 0.0), (384, 216));
+        for (w, h) in [(320.0, 240.0), (3840.0, 2160.0), (1.0, 1.0)] {
+            let (tw, th) = frame_size_for(w, h);
+            assert!(tw >= 2 && th >= 2, "{w}x{h} -> {tw}x{th}");
+            assert!(tw <= ((w / 5.0).round() as usize).max(2) + 1);
         }
     }
 
