@@ -251,6 +251,11 @@ impl StoryboardService {
     pub fn loaded(&self) -> usize {
         self.buffer.loaded()
     }
+
+    /// Identity of the media the current storyboard belongs to, if any.
+    pub fn media_key(&self) -> Option<&str> {
+        self.buffer.media_key()
+    }
 }
 
 /// Decode a stored JPEG frame to RGBA for the GPU. Returns the frame size.
@@ -367,6 +372,18 @@ mod tests {
         buffer.reset("other".to_string(), layout, Generation(3));
         assert_eq!(buffer.loaded(), 0);
         assert!(buffer.frame(0).is_none());
+    }
+
+    #[test]
+    fn media_key_identifies_the_active_storyboard() {
+        let layout = Layout::for_duration(10_000);
+        let mut service = StoryboardService::new();
+        assert_eq!(service.media_key(), None);
+        service.buffer.reset("file".to_string(), layout, Generation(1));
+        assert_eq!(service.media_key(), Some("file"));
+        // Closing the media forgets the identity (a later open regenerates).
+        service.reset();
+        assert_eq!(service.media_key(), None);
     }
 
     #[test]

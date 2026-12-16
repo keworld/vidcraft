@@ -1435,9 +1435,16 @@ impl VidCraftApp {
         self.overlay_thumbnail = None;
         self.seek_handoff = None;
         // New media: drop the old storyboard and start generating once the
-        // duration is known.
-        self.storyboard.reset();
-        self.storyboard_pending = true;
+        // duration is known. Replaying the same file (EOF -> play, seek to
+        // start, repeat one) reloads it through mpv but must NOT decode every
+        // thumbnail again: the RAM storyboard for that file is still valid.
+        if !storyboard_reusable(
+            self.storyboard.media_key(),
+            self.current_media_path().as_deref(),
+        ) {
+            self.storyboard.reset();
+            self.storyboard_pending = true;
+        }
     }
 
     /// Apply the selection rules to the current track list.
@@ -2111,6 +2118,16 @@ impl eframe::App for VidCraftApp {
     }
 }
 
+/// Whether a (re)loaded file is the media the storyboard already belongs to.
+/// Replaying the same file keeps the decoded thumbnails; a different file
+/// (or none) forces a fresh storyboard.
+fn storyboard_reusable(storyboard_key: Option<&str>, media_path: Option<&str>) -> bool {
+    match (storyboard_key, media_path) {
+        (Some(key), Some(path)) => key == crate::file_id::key_for(Path::new(path)),
+        _ => false,
+    }
+}
+
 /// Playlist entry to reload when an action needs a loaded file again
 /// (`current`, else the first entry), or None when idle with nothing to play.
 fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Option<usize> {
@@ -2230,6 +2247,17 @@ mod tests {
         // Or the timeout wins and the overlay must still go away.
         assert!(!handoff.ready(now + Duration::from_millis(100), 60.0));
         assert!(handoff.ready(now + SeekHandoff::TIMEOUT, 60.0));
+    }
+
+    #[test]
+    fn storyboard_is_reused_only_for_the_same_media() {
+        let key = crate::file_id::key_for(Path::new("/media/some-video.mkv"));
+        // Replay of the same file keeps the decoded storyboard.
+        assert!(storyboard_reusable(Some(&key), Some("/media/some-video.mkv")));
+        // A different file, no storyboard, or no media never reuses it.
+        assert!(!storyboard_reusable(Some(&key), Some("/media/other.mkv")));
+        assert!(!storyboard_reusable(None, Some("/media/some-video.mkv")));
+        assert!(!storyboard_reusable(Some(&key), None));
     }
 
     #[test]
