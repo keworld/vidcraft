@@ -128,6 +128,7 @@ fn show_open_url(ctx: &egui::Context, state: &mut DialogsState, outcome: &mut Di
     let mut submit = false;
     egui::Window::new("Open URL")
         .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
@@ -176,6 +177,7 @@ fn show_toolbar_customization(
     let mut open = true;
     egui::Window::new("Customize Toolbar")
         .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
@@ -200,6 +202,7 @@ fn show_about(ctx: &egui::Context, state: &mut DialogsState) {
     let mut open = true;
     egui::Window::new("About VidCraft")
         .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
@@ -249,6 +252,7 @@ fn show_preferences(
     let (mut apply, mut cancel) = (false, false);
     egui::Window::new("Preferences")
         .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(true)
         .default_width(480.0)
@@ -424,6 +428,7 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
     let mut reset: Option<String> = None;
     egui::Window::new("Keyboard Shortcuts")
         .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(true)
         .default_width(480.0)

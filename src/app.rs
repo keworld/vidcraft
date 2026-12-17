@@ -215,7 +215,9 @@ impl VidCraftApp {
             .add_file_filter_extensions("Playlist", vec!["m3u", "m3u8"])
             .add_file_filter_extensions("Subtitle", crate::subtitle::EXTENSIONS.to_vec())
             .add_save_extension("Playlist", "m3u8")
-            .default_save_extension("Playlist");
+            .default_save_extension("Playlist")
+            // Every dialog opens centered in the VidCraft window.
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
 
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
