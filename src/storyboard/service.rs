@@ -11,7 +11,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use egui::TextureHandle;
 
 use super::cache::StoryboardCache;
-use super::generator::{Frame, GenerateRequest, GeneratedFrame, Generator};
+use super::generator::{
+    Frame, GenerateRequest, GeneratedFrame, Generator, SpawnOptions, MAX_DECODE_THREADS,
+};
 use super::map::Layout;
 
 /// Media generation: results from an older generation are ignored.
@@ -128,6 +130,8 @@ pub struct StoryboardService {
     cache: Option<StoryboardCache>,
     /// Slots stored since the last cache checkpoint (resume safety).
     pending_slots: Vec<usize>,
+    /// Decoder threads for the ffmpeg child (Preferences; 1 = default).
+    threads: usize,
 }
 
 impl StoryboardService {
@@ -143,7 +147,13 @@ impl StoryboardService {
             texture_order: VecDeque::new(),
             cache: None,
             pending_slots: Vec::new(),
+            threads: 1,
         }
+    }
+
+    /// Decoder threads used by the next ffmpeg child (clamped to [1, 8]).
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.clamp(1, MAX_DECODE_THREADS);
     }
 
     /// Attach the persistent cache. The app opens the real one; unit tests
@@ -195,24 +205,31 @@ impl StoryboardService {
             }
             // Resume: the scheduler skips the restored slots and continues
             // at the first gap after them.
-            self.generator = Some(Generator::spawn_with_resume(
+            self.generator = Some(Generator::spawn_with(
                 GenerateRequest {
                     generation,
                     path: path.to_string(),
                     layout,
                 },
                 self.result_tx.clone(),
-                resume,
+                SpawnOptions {
+                    resume,
+                    threads: Some(self.threads),
+                },
             ));
             return;
         }
-        self.generator = Some(Generator::spawn(
+        self.generator = Some(Generator::spawn_with(
             GenerateRequest {
                 generation,
                 path: path.to_string(),
                 layout,
             },
             self.result_tx.clone(),
+            SpawnOptions {
+                resume: Vec::new(),
+                threads: Some(self.threads),
+            },
         ));
     }
 
@@ -626,6 +643,18 @@ mod tests {
         );
         assert_eq!(service.media_key(), Some("0123456789abcdef"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_threads_are_clamped_to_the_supported_range() {
+        let mut service = StoryboardService::new();
+        assert_eq!(service.threads, 1);
+        service.set_threads(0);
+        assert_eq!(service.threads, 1);
+        service.set_threads(4);
+        assert_eq!(service.threads, 4);
+        service.set_threads(999);
+        assert_eq!(service.threads, MAX_DECODE_THREADS);
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub struct DialogOutcome {
     pub resume_history_cleared: bool,
     /// Open this URL (Open URL dialog accepted).
     pub open_url: Option<String>,
+    /// Storyboard decoder threads changed: apply now (reload the storyboard).
+    pub storyboard_threads: Option<usize>,
 }
 
 /// Preferences draft, edited until OK.
@@ -25,6 +27,7 @@ pub struct DialogOutcome {
 struct PreferencesDraft {
     default_speed: String,
     seek_step: i32,
+    storyboard_threads: i32,
     resume_enabled: bool,
     clear_resume: bool,
     auto_scan: bool,
@@ -40,6 +43,11 @@ impl PreferencesDraft {
                 settings.get_f64("playback/defaultSpeed").unwrap_or(1.0)
             ),
             seek_step: settings.get_int("playback/seekStep").unwrap_or(5) as i32,
+            storyboard_threads: settings
+                .get_int("storyboard/threads")
+                .unwrap_or(1)
+                .clamp(1, crate::storyboard::generator::MAX_DECODE_THREADS as i64)
+                as i32,
             resume_enabled: settings
                 .get_bool(crate::resume::ENABLED_KEY)
                 .unwrap_or(true),
@@ -287,6 +295,23 @@ fn show_preferences(
                 ui.label("Resume history will be cleared when you press OK.");
             }
             ui.separator();
+            ui.heading("Storyboard");
+            ui.horizontal(|ui| {
+                ui.label("Decode threads:");
+                egui::ComboBox::from_id_salt("storyboard-threads")
+                    .selected_text(draft.storyboard_threads.to_string())
+                    .show_ui(ui, |ui| {
+                        for threads in 1..=crate::storyboard::generator::MAX_DECODE_THREADS {
+                            ui.selectable_value(
+                                &mut draft.storyboard_threads,
+                                threads as i32,
+                                threads.to_string(),
+                            );
+                        }
+                    });
+                ui.label("(applies immediately)");
+            });
+            ui.separator();
             ui.heading("Folder Scan");
             ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
             ui.checkbox(&mut draft.scan_recursive, "Recursive folder scan");
@@ -392,6 +417,12 @@ fn show_preferences(
                 } else {
                     settings.set("playback/defaultSpeed", speed);
                     settings.set("playback/seekStep", draft.seek_step);
+                    let previous_threads =
+                        settings.get_int("storyboard/threads").unwrap_or(1);
+                    settings.set("storyboard/threads", draft.storyboard_threads);
+                    if i64::from(draft.storyboard_threads) != previous_threads {
+                        outcome.storyboard_threads = Some(draft.storyboard_threads as usize);
+                    }
                     settings.set(crate::resume::ENABLED_KEY, draft.resume_enabled);
                     if draft.clear_resume {
                         crate::resume::clear_all(settings);
@@ -647,9 +678,11 @@ mod tests {
         let mut settings = Settings::with_defaults();
         settings.set("playback/defaultSpeed", 1.5);
         settings.set("playback/seekStep", 5);
+        settings.set("storyboard/threads", 4);
         let draft = PreferencesDraft::from_settings(&settings);
         assert_eq!(draft.default_speed, "1.50");
         assert_eq!(draft.seek_step, 5);
+        assert_eq!(draft.storyboard_threads, 4);
         assert!(draft.auto_scan);
         assert!(!draft.scan_recursive);
     }

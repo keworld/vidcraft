@@ -87,6 +87,19 @@ pub struct GenerateRequest {
     pub layout: Layout,
 }
 
+/// Upper bound for the configurable decoder threads (Preferences).
+pub const MAX_DECODE_THREADS: usize = 8;
+
+/// Optional knobs for one generation run.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOptions {
+    /// Slots already decoded (restored from the cache).
+    pub resume: Vec<bool>,
+    /// Decoder threads for the ffmpeg child (default 1, the measured
+    /// single-thread baseline); clamped to [1, MAX_DECODE_THREADS].
+    pub threads: Option<usize>,
+}
+
 /// Latest position the user is reviewing on the seek bar. Demand-first
 /// scheduling: it is served before any background work.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,22 +176,25 @@ pub struct Generator {
 impl Generator {
     /// Spawn the generation thread; frames are sent through `results`.
     pub fn spawn(request: GenerateRequest, results: Sender<GeneratedFrame>) -> Self {
-        Self::spawn_with_resume(request, results, Vec::new())
+        Self::spawn_with(request, results, SpawnOptions::default())
     }
 
-    /// Spawn with slots already decoded (restored from the cache): the
-    /// scheduler skips them and continues at the first missing gap after them.
-    pub fn spawn_with_resume(
+    /// Spawn with options: cached slots are skipped (resume) and the ffmpeg
+    /// child gets the configured decoder thread count.
+    pub fn spawn_with(
         request: GenerateRequest,
         results: Sender<GeneratedFrame>,
-        resume: Vec<bool>,
+        options: SpawnOptions,
     ) -> Self {
+        let threads = options.threads.unwrap_or(1).clamp(1, MAX_DECODE_THREADS);
+        let resume = options.resume;
         let cancel = Arc::new(AtomicBool::new(false));
         let demand = Arc::new(Demand::default());
         let thread_cancel = cancel.clone();
         let thread_demand = demand.clone();
-        let handle =
-            thread::spawn(move || run(request, results, thread_cancel, thread_demand, resume));
+        let handle = thread::spawn(move || {
+            run(request, results, thread_cancel, thread_demand, resume, threads)
+        });
         Self {
             cancel,
             demand,
@@ -330,6 +346,7 @@ struct DecodeContext {
     width: usize,
     height: usize,
     resume: Vec<bool>,
+    threads: usize,
 }
 
 fn run(
@@ -338,6 +355,7 @@ fn run(
     cancel: Arc<AtomicBool>,
     demand: Arc<Demand>,
     resume: Vec<bool>,
+    threads: usize,
 ) {
     let Some((display_width, display_height)) = probe_display_size(&request.path) else {
         // Unusable media/ffprobe: stop quietly, no fallback decode.
@@ -352,6 +370,7 @@ fn run(
         width,
         height,
         resume,
+        threads,
     };
     run_scheduler(context, results, cancel, demand);
 }
@@ -493,6 +512,7 @@ impl ChildSession {
             context.width,
             context.height,
             context.layout.fps,
+            context.threads,
         );
         if std::env::var_os("PV_THUMB_SCHED_PROBE").is_some() {
             eprintln!("SCHED args={:?}", args);
@@ -1386,6 +1406,7 @@ pub fn range_args(
     width: usize,
     height: usize,
     fps: u32,
+    threads: usize,
 ) -> Vec<String> {
     let filter = format!("fps={fps},{},showinfo", scale_filter(width, height));
     [
@@ -1394,7 +1415,7 @@ pub fn range_args(
         "-loglevel".to_string(),
         "info".to_string(),
         "-threads".to_string(),
-        "1".to_string(),
+        threads.clamp(1, MAX_DECODE_THREADS).to_string(),
         // Accurate seek: ffmpeg decodes the keyframe lead-in but discards it,
         // so the first emitted PTS is exactly the requested start slot and
         // `-t` is measured from that start (verified on SSOT, GOP 250).
@@ -1549,9 +1570,11 @@ mod tests {
     #[test]
     fn range_args_start_at_requested_slot_and_cover_the_gap() {
         // fps=3, gap [20,26) -> start 6.667s, duration 6/3 + 0.5/3 = 2.167s.
-        let args = range_args("/media/movie.mkv", 20.0 / 3.0, 2.167, 160, 90, 3);
+        let args = range_args("/media/movie.mkv", 20.0 / 3.0, 2.167, 160, 90, 3, 3);
         assert!(args.windows(2).any(|pair| pair == ["-ss", "6.667"]));
         assert!(args.windows(2).any(|pair| pair == ["-t", "2.167"]));
+        // The configured decoder thread count reaches the child.
+        assert!(args.windows(2).any(|pair| pair == ["-threads", "3"]));
         assert!(args.contains(&"-copyts".to_string()));
         // Accurate seek keeps the first emitted PTS on the requested slot;
         // noaccurate_seek would shift the range onto the preceding keyframe.

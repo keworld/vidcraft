@@ -224,6 +224,12 @@ impl VidCraftApp {
         // only disable the cache, never playback.
         let mut storyboard = StoryboardService::new();
         storyboard.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
+        storyboard.set_threads(
+            settings
+                .get_int("storyboard/threads")
+                .unwrap_or(1)
+                .max(1) as usize,
+        );
 
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
@@ -1161,6 +1167,27 @@ impl VidCraftApp {
     }
 
 
+    /// Re-open the current media so a new storyboard setting takes effect
+    /// now. The partial storyboard is checkpointed and resumed, so this does
+    /// not throw away decoded slots.
+    fn restart_storyboard(&mut self) {
+        let Some(path) = self.current_media_path() else {
+            return;
+        };
+        let duration = self.player.duration();
+        if duration <= 0.0 {
+            return;
+        }
+        let key = crate::file_id::key_for(Path::new(&path));
+        let source_fps = crate::storyboard::generator::probe_source_fps(&path);
+        self.storyboard.set_media(
+            &path,
+            &key,
+            (duration * 1000.0).round() as u64,
+            source_fps,
+        );
+    }
+
     /// Once per media, when the duration is known: start storyboard generation.
     fn pump_storyboard(&mut self) {
         if !self.storyboard_pending {
@@ -2043,6 +2070,12 @@ impl eframe::App for VidCraftApp {
                     self.apply_current_subtitle_selection();
                 }
                 self.notify_info("Preferences applied");
+            }
+            if let Some(threads) = outcome.storyboard_threads {
+                // Apply now: reload the active storyboard with the new thread
+                // count (cached slots are resumed, not decoded again).
+                self.storyboard.set_threads(threads);
+                self.restart_storyboard();
             }
             if let Some(url) = outcome.open_url {
                 self.open_paths(vec![PathBuf::from(url)], true);
