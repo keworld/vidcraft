@@ -3,7 +3,8 @@
 //! PhotoCraft-style SVG icon set.
 //!
 //! Control panel layout (user-approved): one row with
-//! `[previous | Play/Pause | Next | Stop | Rewind | Repeat | Shuffle]`, a
+//! `[previous | Play/Pause | Next | Stop | Rewind | Repeat | Shuffle]`,
+//! optionally followed by the resume offer `[Watch from start (mm:ss)]`, a
 //! flexible gap, then `[Mute | volume slider]`.
 
 use egui::{self, Vec2};
@@ -38,6 +39,8 @@ pub struct TransportChanges {
     pub volume_committed: bool,
     /// Mute was toggled to this value (apply to the player).
     pub mute: Option<bool>,
+    /// The resume offer was accepted: seek back to the start.
+    pub start_over: bool,
 }
 
 fn is_active(id: &str, state: &CheckableState) -> bool {
@@ -90,11 +93,15 @@ fn volume_slider(ui: &mut egui::Ui, volume: i32) -> Option<(egui::Response, i32)
     changed.then_some((response, value))
 }
 
+/// Draw the transport row. `resume_offer` is the remembered position, shown
+/// as a "Watch from start (mm:ss)" button right after Shuffle: it shares the
+/// row, so appearing never changes the control panel height.
 pub fn transport_panel(
     state: &mut CheckableState,
     ui: &mut egui::Ui,
     playing: bool,
     volume: i32,
+    resume_offer: Option<f64>,
 ) -> TransportChanges {
     let mut changes = TransportChanges::default();
     ui.horizontal(|ui| {
@@ -123,6 +130,17 @@ pub fn transport_panel(
                     actions::dispatch(id, state, checked);
                 } else {
                     actions::dispatch(id, state, true);
+                }
+            }
+            if *id == "playback.shuffle" {
+                if let Some(position) = resume_offer {
+                    let label = format!(
+                        "Watch from start ({})",
+                        crate::ui::seek_bar::format_time_fixed(position)
+                    );
+                    if ui.button(label).clicked() {
+                        changes.start_over = true;
+                    }
                 }
             }
         }
@@ -204,6 +222,14 @@ mod tests {
 
     #[test]
     fn changes_default_to_nothing() {
-        assert_eq!(TransportChanges::default(), TransportChanges { volume: None, volume_committed: false, mute: None });
+        assert_eq!(
+            TransportChanges::default(),
+            TransportChanges {
+                volume: None,
+                volume_committed: false,
+                mute: None,
+                start_over: false,
+            }
+        );
     }
 }

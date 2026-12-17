@@ -1132,27 +1132,19 @@ impl VidCraftApp {
         if !self.seek_bar.is_scrubbing() && self.seek_handoff.is_none() {
             self.overlay_thumbnail = None;
         }
-        // Offer to start over when the file resumes at a remembered position.
-        if let Some(position) = self.resume_offer {
-            ui.horizontal(|ui| {
-                if ui
-                    .button(format!(
-                        "Watch from start ({})",
-                        seek_bar::format_time_fixed(position)
-                    ))
-                    .clicked()
-                {
-                    self.start_over();
-                }
-            });
-        }
         let playing = self.player.state() == PlaybackState::Playing;
+        // The resume offer shares the transport row (after Shuffle): its
+        // appearance never changes the control panel height.
         let changes = crate::ui::transport_panel::transport_panel(
             &mut self.checkables,
             ui,
             playing,
             self.player.volume(),
+            self.resume_offer,
         );
+        if changes.start_over {
+            self.start_over();
+        }
         if let Some(volume) = changes.volume {
             let _ = self.player.set_volume(volume);
         }
