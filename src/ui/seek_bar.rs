@@ -1226,7 +1226,13 @@ pub fn seek_bar_ui_ex(
                     // Hover previews only inform the tooltip/thumbnail; the
                     // video is never seeked just because the pointer is over
                     // the bar. While a scrub runs, its update owns `preview`.
-                    if !state.is_scrubbing() {
+                    // On the release frame the scrub has just ended, so it
+                    // must keep owning it: otherwise the hover time would
+                    // replace the wheel target the commit is based on.
+                    if !state.is_scrubbing()
+                        && !output.drag_released
+                        && !output.wheel_released
+                    {
                         output.preview = Some(SeekPreview { time });
                     }
                     // Only a current image is shown, and its time is what the
@@ -1899,6 +1905,60 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn widget_wheel_release_commits_the_wheel_target_not_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        let at = |x: f32| Pos2::new(x, 13.0);
+        let start = Instant::now();
+        drive_at(&ctx, &mut state, vec![], 100.0, None, start);
+        drive_at(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerMoved(at(600.0))],
+            100.0,
+            None,
+            start,
+        );
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let output = drive_at(
+            &ctx,
+            &mut state,
+            vec![wheel],
+            100.0,
+            None,
+            start + Duration::from_millis(10),
+        );
+        let cursor = output.cursor_time.expect("tooltip follows the cursor");
+        let preview = output.preview.expect("overlay follows the wheel").time;
+        assert!((preview - cursor).abs() > 1.0, "wheel moved away from the cursor");
+        // Stop wheeling: the session settles and commits.
+        let release = drive_at(
+            &ctx,
+            &mut state,
+            vec![],
+            100.0,
+            None,
+            start + Duration::from_millis(10) + WHEEL_SETTLE + Duration::from_millis(1),
+        );
+        assert!(release.wheel_released);
+        // Regression: on the release frame the app turns the preview into the
+        // WYSIWYG commit target (via the overlay image), so it must still be
+        // the wheel position, never the cursor.
+        let release_preview = release.preview.expect("preview on release").time;
+        assert!(
+            (release_preview - cursor).abs() > 1.0,
+            "release preview {release_preview} jumped to the cursor {cursor}"
+        );
+        let committed = release.commit.expect("the wheel session commits");
+        assert!(committed < 10.0, "committed {committed}");
+    }
 
     #[test]
     fn widget_escape_cancels_a_drag() {
