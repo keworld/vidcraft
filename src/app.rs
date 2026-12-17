@@ -2083,9 +2083,11 @@ impl eframe::App for VidCraftApp {
             self.player.refresh_position();
             if handoff.ready(now, self.player.is_seeking()) {
                 self.seek_handoff = None;
-                self.hover_thumbnail = None;
                 self.overlay_thumbnail = None;
-                        if handoff.resume {
+                // hover_thumbnail is deliberately kept: the tooltip is drawn
+                // before the hover update next frame, so clearing it here
+                // blinks the thumbnail off for one frame when playback starts.
+                if handoff.resume {
                     let _ = self.player.play();
                 }
             }
