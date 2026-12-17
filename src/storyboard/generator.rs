@@ -186,6 +186,13 @@ impl Generator {
         self.demand.set_commit(time_s);
     }
 
+    /// Whether the generation thread has finished (every slot decided).
+    pub fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+    }
+
     /// Ask the thread to stop and wait for the child to be reaped.
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);

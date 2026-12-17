@@ -13,4 +13,5 @@ egui-file-dialog = "0.15"
 zune-jpeg = "0.5"
 usvg = { version = "0.50", default-features = false }
 tiny-skia-path = "0.12"
+rusqlite = "0.44.0"
 

@@ -1,6 +1,7 @@
 //! YouTube-style storyboard thumbnails: pure slot mapping, an ffmpeg-based
-//! generator and the in-memory service. RAM only - no thumbnail files.
+//! generator, the in-memory service and its persistent SQLite cache.
 
+pub mod cache;
 pub mod generator;
 pub mod map;
 pub mod service;

@@ -219,6 +219,12 @@ impl VidCraftApp {
             // Every dialog opens centered in the VidCraft window.
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
 
+        // Persistent storyboard cache (2 GiB SQLite, LRU): reopening a video
+        // restores its thumbnails instead of decoding them again. Failures
+        // only disable the cache, never playback.
+        let mut storyboard = StoryboardService::new();
+        storyboard.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
+
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
         // per video once mpv reports FILE_LOADED.
@@ -250,7 +256,7 @@ impl VidCraftApp {
             last_resume_save: Instant::now(),
             hover_thumbnail: None,
             overlay_thumbnail: None,
-            storyboard: StoryboardService::new(),
+            storyboard,
             storyboard_pending: false,
             preload_pending: false,
             seek_handoff: None,

@@ -1,13 +1,16 @@
 //! In-memory storyboard service: every frame of the active media is kept in
-//! RAM (no RAM budget by policy), while only a small window of GPU textures is
-//! uploaded around the pointer. Hover is a slot lookup - no decode, seek or
-//! file IO ever happens on the hover path. Nothing is written to disk.
+//! RAM (the working set, no RAM budget by policy), while only a small window
+//! of GPU textures is uploaded around the pointer. Hover is a slot lookup - no
+//! decode, seek or file IO ever happens on the hover path. Complete
+//! storyboards are also persisted in a SQLite cache (2 GiB LRU) so reopening a
+//! video does not decode them again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use egui::TextureHandle;
 
+use super::cache::StoryboardCache;
 use super::generator::{Frame, GenerateRequest, GeneratedFrame, Generator};
 use super::map::Layout;
 
@@ -95,6 +98,11 @@ impl StoryboardBuffer {
     pub fn loaded(&self) -> usize {
         self.loaded
     }
+
+    /// Stored frames by slot (`Some` = filled). Read by the cache.
+    pub fn slots(&self) -> &[Option<Frame>] {
+        &self.slots
+    }
 }
 
 /// One hover hit: the exact time of the slot image and its texture.
@@ -114,6 +122,7 @@ pub struct StoryboardService {
     next_generation: u64,
     textures: HashMap<usize, TextureHandle>,
     texture_order: VecDeque<usize>,
+    cache: Option<StoryboardCache>,
 }
 
 impl StoryboardService {
@@ -127,11 +136,19 @@ impl StoryboardService {
             next_generation: 0,
             textures: HashMap::new(),
             texture_order: VecDeque::new(),
+            cache: None,
         }
     }
 
+    /// Attach the persistent cache. The app opens the real one; unit tests
+    /// leave it off (they must not touch the user's cache).
+    pub fn set_cache(&mut self, cache: Option<StoryboardCache>) {
+        self.cache = cache;
+    }
+
     /// (Re)start generation for a media. The previous generator is cancelled
-    /// (killed and reaped) and every old frame/texture is dropped.
+    /// (killed and reaped) and every old frame/texture is dropped. A complete
+    /// cached storyboard is restored instead of spawning ffmpeg.
     pub fn set_media(
         &mut self,
         path: &str,
@@ -139,6 +156,9 @@ impl StoryboardService {
         duration_ms: u64,
         source_fps: Option<f64>,
     ) {
+        // Take what the outgoing generator already produced before dropping it.
+        self.drain_results(usize::MAX);
+        self.save_if_complete();
         self.generator = None;
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = Generation(self.next_generation);
@@ -147,6 +167,20 @@ impl StoryboardService {
         self.textures.clear();
         self.texture_order.clear();
         while self.results.try_recv().is_ok() {}
+        if let Some(cached) = self
+            .cache
+            .as_mut()
+            .and_then(|cache| cache.load(media_key, layout))
+        {
+            let (thumb_w, thumb_h) = cached.thumb;
+            for (slot, frame) in cached.frames.into_iter().enumerate() {
+                if let Some(frame) = frame {
+                    self.buffer
+                        .store(generation, slot, thumb_w, thumb_h, frame);
+                }
+            }
+            return;
+        }
         self.generator = Some(Generator::spawn(
             GenerateRequest {
                 generation,
@@ -159,6 +193,8 @@ impl StoryboardService {
 
     /// Media closed: cancel the generator and free every frame and texture.
     pub fn reset(&mut self) {
+        self.drain_results(usize::MAX);
+        self.save_if_complete();
         self.generator = None;
         self.buffer = StoryboardBuffer::new();
         self.textures.clear();
@@ -167,22 +203,70 @@ impl StoryboardService {
     }
 
     /// Store freshly generated frames (bounded per call so the UI never
-    /// stalls on a burst).
+    /// stalls on a burst). Persists the storyboard once generation finishes.
     pub fn poll(&mut self) {
-        for _ in 0..RESULT_BUDGET {
+        self.drain_results(RESULT_BUDGET);
+        let finished = self
+            .generator
+            .as_ref()
+            .is_some_and(Generator::is_finished);
+        if finished {
+            // The thread is done: one empty read means every frame it
+            // produced has been stored, so the storyboard can be persisted.
+            match self.results.try_recv() {
+                Ok(generated) => self.store_generated(generated),
+                Err(_) => {
+                    self.save_if_complete();
+                    // Drop joins the already finished thread.
+                    self.generator = None;
+                }
+            }
+        }
+    }
+
+    fn store_generated(&mut self, generated: GeneratedFrame) {
+        if generated.generation != self.buffer.generation() {
+            return;
+        }
+        self.buffer.store(
+            generated.generation,
+            generated.slot,
+            generated.width,
+            generated.height,
+            generated.frame,
+        );
+    }
+
+    fn drain_results(&mut self, budget: usize) {
+        for _ in 0..budget {
             let Ok(generated) = self.results.try_recv() else {
                 break;
             };
-            if generated.generation != self.buffer.generation() {
-                continue;
-            }
-            self.buffer.store(
-                generated.generation,
-                generated.slot,
-                generated.width,
-                generated.height,
-                generated.frame,
-            );
+            self.store_generated(generated);
+        }
+    }
+
+    /// Write the active storyboard to the cache when every slot is present.
+    /// Called when the generator finishes, before the media changes and at
+    /// shutdown; partial storyboards are not cached (they cannot resume).
+    fn save_if_complete(&mut self) {
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
+        let Some(layout) = self.buffer.layout() else {
+            return;
+        };
+        let Some(key) = self.buffer.media_key() else {
+            return;
+        };
+        let Some(thumb) = self.buffer.frame_size() else {
+            return;
+        };
+        if self.buffer.loaded() < layout.slot_count {
+            return;
+        }
+        if let Err(error) = cache.store(key, layout, thumb, self.buffer.slots()) {
+            eprintln!("vidcraft: storyboard cache write failed: {error}");
         }
     }
 
@@ -255,6 +339,15 @@ impl StoryboardService {
     /// Identity of the media the current storyboard belongs to, if any.
     pub fn media_key(&self) -> Option<&str> {
         self.buffer.media_key()
+    }
+}
+
+impl Drop for StoryboardService {
+    fn drop(&mut self) {
+        // Queued frames still belong to the storyboard: take them so a
+        // complete one is persisted on shutdown.
+        self.drain_results(usize::MAX);
+        self.save_if_complete();
     }
 }
 
@@ -434,6 +527,39 @@ mod tests {
         assert_eq!(service.loaded(), 4);
     }
 
+
+    #[test]
+    fn a_complete_cached_storyboard_is_restored_without_a_generator() {
+        let dir = std::env::temp_dir().join(format!(
+            "vidcraft-storyboard-service-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("storyboard.db");
+        let layout = Layout::for_media(60_000, Some(30.0));
+        let frames: Vec<Option<Frame>> = (0..layout.slot_count)
+            .map(|_| {
+                Some(Frame {
+                    data: TINY_JPEG.to_vec(),
+                })
+            })
+            .collect();
+        let mut cache = StoryboardCache::open(&path, 1 << 20).unwrap();
+        cache
+            .store("0123456789abcdef", layout, (16, 9), &frames)
+            .unwrap();
+
+        let mut service = StoryboardService::new();
+        service.set_cache(Some(cache));
+        service.set_media("/media/movie.mkv", "0123456789abcdef", 60_000, Some(30.0));
+        assert_eq!(service.loaded(), layout.slot_count);
+        assert!(
+            service.generator.is_none(),
+            "a cache hit must not spawn ffmpeg"
+        );
+        assert_eq!(service.media_key(), Some("0123456789abcdef"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn jpeg_frames_decode_to_rgba() {
