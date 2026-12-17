@@ -1175,6 +1175,42 @@ mod tests {
         assert!(restart_at.is_some(), "mpv must report playback restart");
     }
 
+    /// Manual probe: how long mpv takes to actually resume after pause.
+    #[test]
+    #[ignore = "manual probe: needs PV_THUMB_PROBE=<media file>"]
+    fn probe_resume_latency_after_pause() {
+        let path = std::env::var("PV_THUMB_PROBE").expect("set PV_THUMB_PROBE");
+        let mut player = Player::new();
+        player.initialize(true).expect("headless init");
+        player.load(&path, "").expect("load");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while player.duration() <= 0.0 && Instant::now() < deadline {
+            player.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(player.duration() > 0.0, "file must load");
+        std::thread::sleep(Duration::from_millis(500));
+        player.pause().expect("pause");
+        std::thread::sleep(Duration::from_millis(300));
+        player.process_events();
+        player.refresh_position();
+        let before = player.position();
+        let started = Instant::now();
+        player.play().expect("play");
+        let mut resumed_at = None;
+        while started.elapsed() < Duration::from_secs(2) {
+            player.process_events();
+            player.refresh_position();
+            if player.position() > before + 0.02 {
+                resumed_at = Some(started.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("unpause: position advanced 20 ms after {resumed_at:?} (paused at {before})");
+        assert!(resumed_at.is_some(), "playback must resume");
+    }
+
     #[test]
     fn player_initializes_headless() {
         let mut player = Player::new();

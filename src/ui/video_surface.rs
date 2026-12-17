@@ -3,7 +3,7 @@
 //! drag-to-pan, right-click context menu).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use egui::{Pos2, Rect, Vec2};
 
@@ -28,9 +28,7 @@ pub enum Gesture {
 /// without a window or GL context.
 #[derive(Debug, Clone)]
 pub struct ClickGestureRecognizer {
-    double_click_interval: Duration,
     drag_distance: f32,
-    pending_single: Option<Instant>,
     press_pos: Option<Pos2>,
     dragging: bool,
     last_pos: Option<Pos2>,
@@ -39,14 +37,12 @@ pub struct ClickGestureRecognizer {
 
 impl ClickGestureRecognizer {
     pub fn new() -> Self {
-        Self::with_timings(Duration::from_millis(400), 4.0)
+        Self::with_drag_distance(4.0)
     }
 
-    pub fn with_timings(double_click_interval: Duration, drag_distance: f32) -> Self {
+    pub fn with_drag_distance(drag_distance: f32) -> Self {
         Self {
-            double_click_interval,
             drag_distance,
-            pending_single: None,
             press_pos: None,
             dragging: false,
             last_pos: None,
@@ -69,7 +65,11 @@ impl ClickGestureRecognizer {
         None
     }
 
-    pub fn release(&mut self, pos: Pos2, now: Instant) -> Option<Gesture> {
+    /// A click (press and release without dragging) toggles play/pause
+    /// IMMEDIATELY: waiting to rule out a double click added 400 ms, and when
+    /// paused no mpv events repaint, so the wait was even longer there.
+    /// A double click toggles twice (net no change) and then goes fullscreen.
+    pub fn release(&mut self, pos: Pos2, _now: Instant) -> Option<Gesture> {
         let was_dragging = self.dragging;
         let start = self.press_pos.take();
         self.last_pos = None;
@@ -77,28 +77,13 @@ impl ClickGestureRecognizer {
         if was_dragging {
             return None;
         }
-        if let Some(start) = start {
-            if start.distance(pos) <= self.drag_distance {
-                self.pending_single = Some(now);
-            }
-        }
-        None
+        let start = start?;
+        (start.distance(pos) <= self.drag_distance).then_some(Gesture::TogglePlayPause)
     }
 
-    /// Called when the single-click one-shot timer elapses.
-    pub fn finish_single_click(&mut self, now: Instant) -> Option<Gesture> {
-        if let Some(at) = self.pending_single {
-            if now.duration_since(at) >= self.double_click_interval {
-                self.pending_single = None;
-                return Some(Gesture::TogglePlayPause);
-            }
-        }
-        None
-    }
-
-    /// A double click cancels the pending single click and toggles fullscreen.
+    /// The second click of a double click: fullscreen (the two immediate
+    /// toggles have already cancelled each other out).
     pub fn double_click(&mut self) -> Option<Gesture> {
-        self.pending_single = None;
         Some(Gesture::ToggleFullscreen)
     }
 
@@ -127,7 +112,6 @@ impl ClickGestureRecognizer {
     }
 
     pub fn cancel(&mut self) {
-        self.pending_single = None;
         self.press_pos = None;
         self.last_pos = None;
         self.dragging = false;
@@ -260,6 +244,7 @@ pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, picture
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn recognizer() -> (ClickGestureRecognizer, Instant) {
         (ClickGestureRecognizer::new(), Instant::now())
@@ -431,29 +416,27 @@ mod tests {
     }
 
     #[test]
-    fn single_click_fires_after_interval() {
+    fn single_click_toggles_immediately_on_release() {
         let (mut gesture, now) = recognizer();
         let pos = Pos2::new(10.0, 10.0);
         assert_eq!(gesture.press(MouseButton::Left, pos), None);
-        assert_eq!(gesture.release(pos, now), None);
-        assert_eq!(gesture.finish_single_click(now), None);
-        assert_eq!(
-            gesture.finish_single_click(now + Duration::from_millis(400)),
-            Some(Gesture::TogglePlayPause)
-        );
+        // No waiting to rule out a double click: the toggle is immediate.
+        assert_eq!(gesture.release(pos, now), Some(Gesture::TogglePlayPause));
     }
 
     #[test]
-    fn double_click_suppresses_single_click() {
+    fn double_click_toggles_twice_and_goes_fullscreen() {
         let (mut gesture, now) = recognizer();
         let pos = Pos2::new(10.0, 10.0);
         gesture.press(MouseButton::Left, pos);
-        gesture.release(pos, now);
-        assert_eq!(gesture.double_click(), Some(Gesture::ToggleFullscreen));
+        assert_eq!(gesture.release(pos, now), Some(Gesture::TogglePlayPause));
+        gesture.press(MouseButton::Left, pos);
+        // The second toggle cancels the first: net play state unchanged.
         assert_eq!(
-            gesture.finish_single_click(now + Duration::from_secs(1)),
-            None
+            gesture.release(pos, now + Duration::from_millis(100)),
+            Some(Gesture::TogglePlayPause)
         );
+        assert_eq!(gesture.double_click(), Some(Gesture::ToggleFullscreen));
     }
 
     #[test]

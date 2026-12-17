@@ -1998,9 +1998,6 @@ impl eframe::App for VidCraftApp {
                     gestures.push(g);
                 }
             }
-            if let Some(g) = self.gesture.finish_single_click(now) {
-                gestures.push(g);
-            }
             for gesture in gestures {
                 self.apply_gesture(gesture, ui);
             }
