@@ -1090,7 +1090,12 @@ impl VidCraftApp {
         // Hover and scrub are pure RAM lookups: the storyboard owns all
         // decoding, so nothing is requested from the UI thread here.
         if let Some(preview) = output.preview {
-            self.overlay_thumbnail = self.storyboard.lookup(ui.ctx(), preview.time);
+            // While a seek handoff covers the video, the overlay must keep the
+            // image of the committed frame: replacing it with the hover image
+            // would flash a different thumbnail just before playback resumes.
+            if self.seek_handoff.is_none() {
+                self.overlay_thumbnail = self.storyboard.lookup(ui.ctx(), preview.time);
+            }
         }
         if let Some(time) = output.cursor_time {
             self.hover_thumbnail = self.storyboard.lookup(ui.ctx(), time);
