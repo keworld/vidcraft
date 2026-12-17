@@ -42,8 +42,10 @@ pub struct CachedStoryboard {
     pub layout: Layout,
     /// Pixel size of the stored JPEG frames.
     pub thumb: (usize, usize),
-    /// One entry per slot; the cache only stores complete storyboards.
+    /// One entry per slot; `None` = still to decode (resume).
     pub frames: Vec<Option<Frame>>,
+    /// Every slot is present: no generation needed at all.
+    pub complete: bool,
 }
 
 /// SQLite-backed storyboard cache. One connection per app instance.
@@ -127,9 +129,9 @@ impl StoryboardCache {
             .map_err(|error| format!("set user_version: {error}"))
     }
 
-    /// Load a complete storyboard for `key`, or `None` when it is absent,
-    /// stale (layout mismatch), corrupt or incomplete. A rejected entry is
-    /// deleted so it is never read again.
+    /// Load the storyboard for `key` (possibly partial: resume), or `None`
+    /// when it is absent, stale (layout mismatch) or corrupt. A rejected
+    /// entry is deleted so it is never read again.
     pub fn load(&mut self, key: &str, layout: Layout) -> Option<CachedStoryboard> {
         if !is_valid_key(key) {
             return None;
@@ -167,11 +169,13 @@ impl StoryboardCache {
             }
         };
         let frames = frames?;
+        let complete = frames.iter().all(Option::is_some);
         let _ = self.touch(key);
         Some(CachedStoryboard {
             layout,
             thumb: (thumb_w as usize, thumb_h as usize),
             frames,
+            complete,
         })
     }
 
@@ -219,10 +223,8 @@ impl StoryboardCache {
             }
             frames[slot] = Some(Frame { data: jpeg });
         }
-        // Complete storyboards only: a hole means a torn/partial entry.
-        if frames.iter().any(Option::is_none) {
-            return Ok(None);
-        }
+        // Holes are a saved partial storyboard (resume), not corruption:
+        // writes are transactional, so a committed entry is consistent.
         Ok(Some(frames))
     }
 
@@ -302,6 +304,102 @@ impl StoryboardCache {
                     .map_err(|error| format!("insert frame {slot}: {error}"))?;
             }
         }
+        transaction
+            .commit()
+            .map_err(|error| format!("commit: {error}"))?;
+        self.evict()
+    }
+
+    /// Persist the frames decoded so far (resume support): creates the entry
+    /// if needed, inserts the given slots and enforces the budget. Safe to
+    /// call often; a killed app can then continue instead of starting over.
+    pub fn checkpoint(
+        &mut self,
+        key: &str,
+        layout: Layout,
+        thumb: (usize, usize),
+        frames: &[(usize, &Frame)],
+    ) -> Result<(), String> {
+        if !is_valid_key(key) {
+            return Err(format!("invalid storyboard cache key {key:?}"));
+        }
+        if frames.is_empty() {
+            return Ok(());
+        }
+        if let Some((slot, _)) = frames.iter().find(|(slot, _)| *slot >= layout.slot_count) {
+            return Err(format!("slot {slot} outside {} slots", layout.slot_count));
+        }
+        let transaction = self
+            .conn
+            .transaction()
+            .map_err(|error| format!("begin: {error}"))?;
+        // An entry describing other parameters can never be mixed with this one.
+        let existing = transaction
+            .query_row(
+                "SELECT fps, slot_count, duration_ms, thumb_w, thumb_h
+                 FROM storyboards WHERE key = ?1",
+                [key],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| format!("query metadata: {error}"))?;
+        if let Some((fps, slot_count, duration_ms, width, height)) = existing {
+            if fps != i64::from(layout.fps)
+                || slot_count != layout.slot_count as i64
+                || duration_ms != layout.duration_ms as i64
+                || width != thumb.0 as i64
+                || height != thumb.1 as i64
+            {
+                transaction
+                    .execute("DELETE FROM storyboards WHERE key = ?1", [key])
+                    .map_err(|error| format!("replace entry: {error}"))?;
+            }
+        }
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO storyboards
+                    (key, fps, slot_count, duration_ms, thumb_w, thumb_h, bytes, last_used)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                params![
+                    key,
+                    i64::from(layout.fps),
+                    layout.slot_count as i64,
+                    layout.duration_ms as i64,
+                    thumb.0 as i64,
+                    thumb.1 as i64,
+                    now_ms()
+                ],
+            )
+            .map_err(|error| format!("insert storyboard: {error}"))?;
+        {
+            let mut insert = transaction
+                .prepare("INSERT OR REPLACE INTO frames (key, slot, jpeg) VALUES (?1, ?2, ?3)")
+                .map_err(|error| format!("prepare insert: {error}"))?;
+            for (slot, frame) in frames {
+                insert
+                    .execute(params![key, *slot as i64, frame.data])
+                    .map_err(|error| format!("insert frame {slot}: {error}"))?;
+            }
+        }
+        // A replaced slot could differ in size: recount instead of adding up.
+        transaction
+            .execute(
+                "UPDATE storyboards SET
+                    bytes = (SELECT COALESCE(SUM(length(jpeg)), 0)
+                             FROM frames WHERE key = ?1),
+                    last_used = ?2
+                 WHERE key = ?1",
+                params![key, now_ms()],
+            )
+            .map_err(|error| format!("update entry: {error}"))?;
         transaction
             .commit()
             .map_err(|error| format!("commit: {error}"))?;
@@ -444,6 +542,7 @@ mod tests {
         assert_eq!(loaded.layout, layout);
         assert_eq!(loaded.thumb, (64, 36));
         assert_eq!(loaded.frames, frames);
+        assert!(loaded.complete);
         assert_eq!(cache.total_bytes().unwrap(), 10 * 6);
         // A different layout must never be reused (and is removed).
         assert!(cache.load("0123456789abcdef", Layout { fps: 5, ..layout }).is_none());
@@ -476,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_or_incomplete_entries_are_rejected() {
+    fn corrupt_entries_are_rejected_but_partial_ones_are_kept() {
         let path = temp_db("corrupt");
         let mut cache = StoryboardCache::open(&path, DEFAULT_BUDGET_BYTES).unwrap();
         let layout = layout(4);
@@ -487,13 +586,39 @@ mod tests {
             .execute("UPDATE frames SET jpeg = x'0102' WHERE slot = 2", [])
             .unwrap();
         assert!(cache.load("cccccccccccccccc", layout).is_none());
-        // A torn entry (missing slot) is rejected too.
+        // A saved partial entry (missing slot) is valid: it is resumed.
         cache.store("dddddddddddddddd", layout, (64, 36), &complete(4, 4)).unwrap();
         cache
             .conn
             .execute("DELETE FROM frames WHERE slot = 1", [])
             .unwrap();
-        assert!(cache.load("dddddddddddddddd", layout).is_none());
+        let loaded = cache.load("dddddddddddddddd", layout).expect("partial");
+        assert!(!loaded.complete);
+        assert_eq!(loaded.frames.iter().flatten().count(), 3);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn checkpoints_accumulate_for_resume() {
+        let path = temp_db("checkpoint");
+        let mut cache = StoryboardCache::open(&path, DEFAULT_BUDGET_BYTES).unwrap();
+        let layout = layout(10);
+        let (first, second, third) = (frame(1), frame(2), frame(3));
+        cache
+            .checkpoint("ffffffffffffffff", layout, (64, 36), &[(0, &first), (1, &second)])
+            .unwrap();
+        let loaded = cache.load("ffffffffffffffff", layout).expect("partial");
+        assert!(!loaded.complete);
+        assert_eq!(loaded.frames[0].as_ref(), Some(&first));
+        assert_eq!(loaded.frames[1].as_ref(), Some(&second));
+        assert!(loaded.frames[2].is_none());
+        // A later checkpoint continues the same entry.
+        cache
+            .checkpoint("ffffffffffffffff", layout, (64, 36), &[(2, &third)])
+            .unwrap();
+        let loaded = cache.load("ffffffffffffffff", layout).unwrap();
+        assert_eq!(loaded.frames.iter().flatten().count(), 3);
+        assert_eq!(cache.total_bytes().unwrap(), 18);
         cleanup(&path);
     }
 

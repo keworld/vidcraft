@@ -163,11 +163,22 @@ pub struct Generator {
 impl Generator {
     /// Spawn the generation thread; frames are sent through `results`.
     pub fn spawn(request: GenerateRequest, results: Sender<GeneratedFrame>) -> Self {
+        Self::spawn_with_resume(request, results, Vec::new())
+    }
+
+    /// Spawn with slots already decoded (restored from the cache): the
+    /// scheduler skips them and continues at the first missing gap after them.
+    pub fn spawn_with_resume(
+        request: GenerateRequest,
+        results: Sender<GeneratedFrame>,
+        resume: Vec<bool>,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let demand = Arc::new(Demand::default());
         let thread_cancel = cancel.clone();
         let thread_demand = demand.clone();
-        let handle = thread::spawn(move || run(request, results, thread_cancel, thread_demand));
+        let handle =
+            thread::spawn(move || run(request, results, thread_cancel, thread_demand, resume));
         Self {
             cancel,
             demand,
@@ -318,6 +329,7 @@ struct DecodeContext {
     generation: Generation,
     width: usize,
     height: usize,
+    resume: Vec<bool>,
 }
 
 fn run(
@@ -325,6 +337,7 @@ fn run(
     results: Sender<GeneratedFrame>,
     cancel: Arc<AtomicBool>,
     demand: Arc<Demand>,
+    resume: Vec<bool>,
 ) {
     let Some((display_width, display_height)) = probe_display_size(&request.path) else {
         // Unusable media/ffprobe: stop quietly, no fallback decode.
@@ -338,6 +351,7 @@ fn run(
         generation: request.generation,
         width,
         height,
+        resume,
     };
     run_scheduler(context, results, cancel, demand);
 }
@@ -607,11 +621,13 @@ fn run_scheduler(
     let now_ms = || started.elapsed().as_millis() as u64;
     let probe = std::env::var_os("PV_THUMB_SCHED_PROBE").is_some();
     let mut state = State::new(cfg.slot_count);
+    // Resume: slots restored from the cache are already decoded, so the first
+    // child starts at the gap after them instead of decoding from slot 0.
+    for (slot, filled) in context.resume.iter().enumerate().take(cfg.slot_count) {
+        state.filled[slot] = *filled;
+    }
     let mut session: Option<ChildSession> = None;
-    let mut pending = Some(Action::SpawnGap {
-        start_slot: 0,
-        end_slot: cfg.slot_count.max(1),
-    });
+    let mut pending = Some(scheduler::resume_action(&state));
     let mut wait_until: Option<scheduler::Ms> = None;
     let mut last_pts: Option<f64> = None;
     let mut last_jpeg: Option<Vec<u8>> = None;
@@ -1023,6 +1039,23 @@ pub mod scheduler {
             end += 1;
         }
         end
+    }
+
+    /// First action for a (possibly resumed) storyboard: continue at the gap
+    /// after the last filled slot, else at the earliest gap. With nothing
+    /// filled this is the whole-media spawn.
+    pub fn resume_action(state: &State) -> Action {
+        if state.is_done() {
+            return Action::Done;
+        }
+        let last = state.filled.iter().rposition(|filled| *filled).unwrap_or(0);
+        let start = next_gap_start(state, last)
+            .or_else(|| earliest_gap_start(state))
+            .unwrap_or(0);
+        Action::SpawnGap {
+            start_slot: start,
+            end_slot: gap_end(state, start),
+        }
     }
 
     /// Gap that contains `slot` (missing). Returns (start,end) or None.
@@ -1571,6 +1604,27 @@ mod tests {
             breakeven_s: 2.0,
             max_failures: 3,
         }
+    }
+
+    #[test]
+    fn scheduler_resume_starts_after_the_last_filled_slot() {
+        use super::scheduler::{resume_action, Action, State};
+        // Nothing cached: the whole media.
+        let mut st = State::new(10);
+        assert_eq!(resume_action(&st), Action::SpawnGap { start_slot: 0, end_slot: 10 });
+        // A forward pass stopped at slot 5: continue there, never at 0.
+        st.filled[..5].fill(true);
+        assert_eq!(resume_action(&st), Action::SpawnGap { start_slot: 5, end_slot: 10 });
+        // Holes before the frontier are not lost: they win once nothing is
+        // left after the last filled slot.
+        st.filled[8] = true;
+        assert_eq!(resume_action(&st), Action::SpawnGap { start_slot: 9, end_slot: 10 });
+        st.filled[9] = true;
+        // The remaining hole is [5, 8) (slot 8 is filled).
+        assert_eq!(resume_action(&st), Action::SpawnGap { start_slot: 5, end_slot: 8 });
+        // Everything cached: done, no child.
+        st.filled.fill(true);
+        assert_eq!(resume_action(&st), Action::Done);
     }
 
     #[test]

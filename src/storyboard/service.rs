@@ -1,9 +1,9 @@
 //! In-memory storyboard service: every frame of the active media is kept in
 //! RAM (the working set, no RAM budget by policy), while only a small window
 //! of GPU textures is uploaded around the pointer. Hover is a slot lookup - no
-//! decode, seek or file IO ever happens on the hover path. Complete
-//! storyboards are also persisted in a SQLite cache (2 GiB LRU) so reopening a
-//! video does not decode them again.
+//! decode, seek or file IO ever happens on the hover path. Storyboards are
+//! also persisted in a SQLite cache (2 GiB LRU, checkpointed while decoding)
+//! so reopening a video resumes instead of decoding it again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -24,6 +24,9 @@ const TEXTURE_WINDOW: usize = 128;
 
 /// How many generated frames are stored per UI frame (bounded memcpy work).
 const RESULT_BUDGET: usize = 64;
+/// New frames between two cache checkpoints. Bounds the work lost if the app
+/// is killed: with 64 frames a resume repeats at most a fraction of a second.
+const CHECKPOINT_FRAMES: usize = 64;
 
 /// RAM-only frame store of the active media.
 #[derive(Default)]
@@ -123,6 +126,8 @@ pub struct StoryboardService {
     textures: HashMap<usize, TextureHandle>,
     texture_order: VecDeque<usize>,
     cache: Option<StoryboardCache>,
+    /// Slots stored since the last cache checkpoint (resume safety).
+    pending_slots: Vec<usize>,
 }
 
 impl StoryboardService {
@@ -137,6 +142,7 @@ impl StoryboardService {
             textures: HashMap::new(),
             texture_order: VecDeque::new(),
             cache: None,
+            pending_slots: Vec::new(),
         }
     }
 
@@ -147,8 +153,9 @@ impl StoryboardService {
     }
 
     /// (Re)start generation for a media. The previous generator is cancelled
-    /// (killed and reaped) and every old frame/texture is dropped. A complete
-    /// cached storyboard is restored instead of spawning ffmpeg.
+    /// (killed and reaped) and every old frame/texture is dropped. A cached
+    /// storyboard is restored: complete means no ffmpeg at all, partial means
+    /// generation resumes after the restored slots.
     pub fn set_media(
         &mut self,
         path: &str,
@@ -158,8 +165,10 @@ impl StoryboardService {
     ) {
         // Take what the outgoing generator already produced before dropping it.
         self.drain_results(usize::MAX);
+        self.checkpoint();
         self.save_if_complete();
         self.generator = None;
+        self.pending_slots.clear();
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = Generation(self.next_generation);
         let layout = Layout::for_media(duration_ms, source_fps);
@@ -172,6 +181,8 @@ impl StoryboardService {
             .as_mut()
             .and_then(|cache| cache.load(media_key, layout))
         {
+            let complete = cached.complete;
+            let resume: Vec<bool> = cached.frames.iter().map(Option::is_some).collect();
             let (thumb_w, thumb_h) = cached.thumb;
             for (slot, frame) in cached.frames.into_iter().enumerate() {
                 if let Some(frame) = frame {
@@ -179,6 +190,20 @@ impl StoryboardService {
                         .store(generation, slot, thumb_w, thumb_h, frame);
                 }
             }
+            if complete {
+                return;
+            }
+            // Resume: the scheduler skips the restored slots and continues
+            // at the first gap after them.
+            self.generator = Some(Generator::spawn_with_resume(
+                GenerateRequest {
+                    generation,
+                    path: path.to_string(),
+                    layout,
+                },
+                self.result_tx.clone(),
+                resume,
+            ));
             return;
         }
         self.generator = Some(Generator::spawn(
@@ -194,8 +219,10 @@ impl StoryboardService {
     /// Media closed: cancel the generator and free every frame and texture.
     pub fn reset(&mut self) {
         self.drain_results(usize::MAX);
+        self.checkpoint();
         self.save_if_complete();
         self.generator = None;
+        self.pending_slots.clear();
         self.buffer = StoryboardBuffer::new();
         self.textures.clear();
         self.texture_order.clear();
@@ -206,6 +233,9 @@ impl StoryboardService {
     /// stalls on a burst). Persists the storyboard once generation finishes.
     pub fn poll(&mut self) {
         self.drain_results(RESULT_BUDGET);
+        if self.pending_slots.len() >= CHECKPOINT_FRAMES {
+            self.checkpoint();
+        }
         let finished = self
             .generator
             .as_ref()
@@ -216,6 +246,7 @@ impl StoryboardService {
             match self.results.try_recv() {
                 Ok(generated) => self.store_generated(generated),
                 Err(_) => {
+                    self.checkpoint();
                     self.save_if_complete();
                     // Drop joins the already finished thread.
                     self.generator = None;
@@ -228,13 +259,16 @@ impl StoryboardService {
         if generated.generation != self.buffer.generation() {
             return;
         }
-        self.buffer.store(
+        let slot = generated.slot;
+        if self.buffer.store(
             generated.generation,
-            generated.slot,
+            slot,
             generated.width,
             generated.height,
             generated.frame,
-        );
+        ) {
+            self.pending_slots.push(slot);
+        }
     }
 
     fn drain_results(&mut self, budget: usize) {
@@ -246,9 +280,41 @@ impl StoryboardService {
         }
     }
 
+    /// Persist the slots stored since the last checkpoint, so a killed app
+    /// resumes instead of decoding from zero.
+    fn checkpoint(&mut self) {
+        if self.pending_slots.is_empty() {
+            return;
+        }
+        let Some(cache) = self.cache.as_mut() else {
+            self.pending_slots.clear();
+            return;
+        };
+        let (Some(layout), Some(key), Some(thumb)) = (
+            self.buffer.layout(),
+            self.buffer.media_key(),
+            self.buffer.frame_size(),
+        ) else {
+            return;
+        };
+        let slots = self.buffer.slots();
+        let frames: Vec<(usize, &Frame)> = self
+            .pending_slots
+            .iter()
+            .filter_map(|slot| slots.get(*slot)?.as_ref().map(|frame| (*slot, frame)))
+            .collect();
+        match cache.checkpoint(key, layout, thumb, &frames) {
+            Ok(()) => self.pending_slots.clear(),
+            Err(error) => {
+                eprintln!("vidcraft: storyboard cache checkpoint failed: {error}");
+                self.pending_slots.clear();
+            }
+        }
+    }
+
     /// Write the active storyboard to the cache when every slot is present.
     /// Called when the generator finishes, before the media changes and at
-    /// shutdown; partial storyboards are not cached (they cannot resume).
+    /// shutdown; it atomically replaces the incremental checkpoints.
     fn save_if_complete(&mut self) {
         let Some(cache) = self.cache.as_mut() else {
             return;
@@ -344,9 +410,10 @@ impl StoryboardService {
 
 impl Drop for StoryboardService {
     fn drop(&mut self) {
-        // Queued frames still belong to the storyboard: take them so a
-        // complete one is persisted on shutdown.
+        // Queued frames still belong to the storyboard: take them so the
+        // latest progress is persisted on shutdown.
         self.drain_results(usize::MAX);
+        self.checkpoint();
         self.save_if_complete();
     }
 }
