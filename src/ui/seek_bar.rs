@@ -860,6 +860,19 @@ struct SeekTooltip<'a> {
     accent: Color32,
 }
 
+/// Shadow of the thumbnail tooltip, matching Muffin's focused window shadow:
+/// `MetaShadowParams { radius: 10, top_fade: -1, x_offset: 0, y_offset: 3,
+/// opacity: 128 }` (Muffin 6.8.7, `meta-shadow-factory.c`). egui's `blur` is
+/// the penumbra width, the closest equivalent to Muffin's Gaussian radius.
+pub fn thumbnail_shadow() -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: [0, 3],
+        blur: 10,
+        spread: 0,
+        color: Color32::from_black_alpha(128),
+    }
+}
+
 /// Golden-ratio corner radius: a small fraction of the short side
 /// (`phi^-6` ≈ 5.6 %) so the rounding stays subtle and balanced at any size,
 /// clamped to half the short side.
@@ -947,6 +960,10 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
     // The image itself is rounded; the radius is a small golden-ratio
     // fraction of its size.
     let radius = golden_radius(rect.size()).round();
+    // Drop shadow behind the image, from Muffin's focused window shadow
+    // (MetaShadowParams: radius 10, y offset 3, opacity 128), which is the
+    // Cinnamon look the user asked for.
+    painter.add(thumbnail_shadow().as_shape(rect, egui::CornerRadius::same(radius as u8)));
     painter.add(
         egui::epaint::RectShape::filled(
             rect,
@@ -958,11 +975,11 @@ fn show_seek_tooltip(ctx: &egui::Context, tooltip: SeekTooltip<'_>) {
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         ),
     );
-    // 2 px border in the active theme accent (same as the seek fill).
+    // 1 px border in the active theme accent (same as the seek fill).
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(2.0, accent),
+        Stroke::new(1.0, accent),
         egui::StrokeKind::Inside,
     );
     // Time (and chapter) over the image, bottom-left.
@@ -2056,6 +2073,69 @@ mod tests {
         // Near the right edge it stays inside the screen.
         let edge = tooltip_image_rect(video, 1199.0, 700.0, screen, image);
         assert!(screen.contains_rect(edge));
+    }
+
+    #[test]
+    fn tooltip_shadow_matches_muffin_and_border_is_one_pixel() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "thumb",
+            egui::ColorImage::filled([16, 9], Color32::RED),
+            egui::TextureOptions::LINEAR,
+        );
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            },
+            |_ui| {
+                show_seek_tooltip(
+                    &ctx,
+                    SeekTooltip {
+                        anchor: Pos2::new(400.0, 100.0),
+                        time: 5.0,
+                        chapters: &[],
+                        thumbnail: Some(&texture),
+                        video_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(800.0, 450.0),
+                        )),
+                        bottom: 200.0,
+                        accent: Color32::WHITE,
+                    },
+                );
+            },
+        );
+        let rects: Vec<egui::epaint::RectShape> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.clone()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        // Muffin focused window shadow: 10 px blur, 3 px down, half opacity.
+        let shadow_index = rects
+            .iter()
+            .position(|rect| rect.blur_width > 0.0)
+            .expect("shadow");
+        let shadow = &rects[shadow_index];
+        assert_eq!(shadow.blur_width, 10.0);
+        assert_eq!(shadow.fill.a(), 128);
+        assert!(shadow.brush.is_none());
+        // The opaque image is painted after the shadow, hugging it.
+        let image_index = rects
+            .iter()
+            .position(|rect| rect.brush.is_some())
+            .expect("image");
+        assert!(shadow_index < image_index);
+        // The border around the image is 1 px.
+        let border = rects
+            .iter()
+            .find(|rect| rect.stroke.width > 0.0)
+            .expect("border");
+        assert_eq!(border.stroke.width, 1.0);
     }
 
     #[test]
