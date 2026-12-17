@@ -1850,11 +1850,7 @@ impl eframe::App for VidCraftApp {
             .frame(egui::Frame::NONE.fill(self.tokens.canvas))
             .show(ui, |ui| {
                 match &overlay_texture {
-                    Some(texture) => crate::ui::video_surface::paint_thumbnail(
-                        ui,
-                        texture,
-                        self.tokens.radius_lg,
-                    ),
+                    Some(texture) => crate::ui::video_surface::paint_thumbnail(ui, texture),
                     None => crate::ui::video_surface::paint_video(
                         ui,
                         self.renderer.as_ref().map(|r| r.handle()),

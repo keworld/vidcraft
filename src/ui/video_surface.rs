@@ -207,18 +207,23 @@ pub fn fit_contain(area: egui::Rect, size: Vec2) -> egui::Rect {
     egui::Rect::from_center_size(area.center(), size * scale)
 }
 
-/// Paint a thumbnail over the video surface while scrubbing. The image is
-/// the frame: no black backdrop, rounded corners, fitted to the surface so it
-/// scales with the video area and keeps its aspect (the video's own).
-pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, corner_radius: f32) {
+/// Paint a thumbnail over the video surface while scrubbing. It must be
+/// indistinguishable from the video frame: the same black letterbox around
+/// the same picture rect, square corners - only the resolution is lower.
+pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
     let rect = ui.max_rect();
+    // Same black as mpv's letterbox bars: the overlay replaces the video, so
+    // the surrounding area must not show the panel color instead.
+    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+    // Exactly the video picture rect (same surface, same aspect), no padding
+    // and no rounding: switching overlay -> video moves nothing.
     let fitted = fit_contain(rect, texture.size_vec2());
-    let radius = egui::CornerRadius::same(corner_radius.round().clamp(0.0, 255.0) as u8);
     ui.painter().add(
-        egui::epaint::RectShape::filled(fitted, radius, egui::Color32::WHITE).with_texture(
-            texture.id(),
-            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        ),
+        egui::epaint::RectShape::filled(fitted, egui::CornerRadius::ZERO, egui::Color32::WHITE)
+            .with_texture(
+                texture.id(),
+                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            ),
     );
 }
 
@@ -287,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_paints_only_the_fitted_rounded_image() {
+    fn thumbnail_replaces_the_video_frame_without_moving_it() {
         let ctx = egui::Context::default();
         let texture = ctx.load_texture(
             "thumb",
@@ -305,29 +310,33 @@ mod tests {
             },
             |ui| {
                 surface = ui.max_rect();
-                paint_thumbnail(ui, &texture, 8.0);
+                paint_thumbnail(ui, &texture);
             },
         );
-        let painted: Vec<egui::epaint::RectShape> = output
+        let rects: Vec<egui::epaint::RectShape> = output
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect.clone()),
+                egui::Shape::Rect(rect) => Some(rect.clone()),
                 _ => None,
             })
             .collect();
-        let has_black_rect = output.shapes.iter().any(|clipped| {
-            matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == egui::Color32::BLACK)
-        });
         output.drop_without_applying_deltas();
-        assert_eq!(painted.len(), 1, "one textured rect, no black backdrop");
-        let rect = &painted[0];
-        // The frame is the fitted image (surface aspect kept, no bars)...
-        assert_eq!(rect.rect, fit_contain(surface, texture.size_vec2()));
-        // ...rounded and textured with the thumbnail.
-        assert_eq!(rect.corner_radius, egui::CornerRadius::same(8));
-        assert_eq!(rect.brush.as_ref().unwrap().fill_texture_id, texture.id());
-        assert!(!has_black_rect);
+        // The whole surface is black, exactly like mpv's letterbox bars.
+        let backdrop = rects
+            .iter()
+            .find(|rect| rect.brush.is_none())
+            .expect("black backdrop");
+        assert_eq!(backdrop.rect, surface);
+        assert_eq!(backdrop.fill, egui::Color32::BLACK);
+        // The image sits exactly on the video picture rect, square corners.
+        let image = rects
+            .iter()
+            .find(|rect| rect.brush.is_some())
+            .expect("thumbnail");
+        assert_eq!(image.rect, fit_contain(surface, texture.size_vec2()));
+        assert_eq!(image.corner_radius, egui::CornerRadius::ZERO);
+        assert_eq!(image.brush.as_ref().unwrap().fill_texture_id, texture.id());
     }
 
     #[test]
