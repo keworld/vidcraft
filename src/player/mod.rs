@@ -68,6 +68,19 @@ pub struct Chapter {
     pub title: String,
 }
 
+/// Video picture geometry inside the render surface, in physical pixels,
+/// exactly as mpv computed it. Margins are integers and can differ by one
+/// pixel per side; an independent float fit cannot reproduce that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPicture {
+    pub surface_width: i64,
+    pub surface_height: i64,
+    pub margin_top: i64,
+    pub margin_bottom: i64,
+    pub margin_left: i64,
+    pub margin_right: i64,
+}
+
 /// Player: facade over the libmpv handle.
 pub struct Player {
     handle: *mut c_void,
@@ -558,6 +571,26 @@ impl Player {
     /// new frame is not necessarily on screen.
     pub fn is_seeking(&self) -> bool {
         self.seeking
+    }
+
+    /// Exact picture rect mpv uses inside the render surface (`osd-dimensions`),
+    /// in physical pixels. Read on demand: cheap, and it follows window resizes.
+    pub fn video_picture(&self) -> Option<VideoPicture> {
+        if self.handle.is_null() || !self.initialized {
+            return None;
+        }
+        let read = |name: &str| -> Option<i64> {
+            let mut value = 0i64;
+            (mpv::get_property_int64(self.handle, name, &mut value) >= 0).then_some(value)
+        };
+        Some(VideoPicture {
+            surface_width: read("osd-dimensions/w")?,
+            surface_height: read("osd-dimensions/h")?,
+            margin_top: read("osd-dimensions/mt")?,
+            margin_bottom: read("osd-dimensions/mb")?,
+            margin_left: read("osd-dimensions/ml")?,
+            margin_right: read("osd-dimensions/mr")?,
+        })
     }
 
     fn track_count(&self) -> i64 {

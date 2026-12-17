@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Pos2, Vec2};
+use egui::{Pos2, Rect, Vec2};
 
 use crate::player::renderer::RenderHandle;
 
@@ -207,19 +207,49 @@ pub fn fit_contain(area: egui::Rect, size: Vec2) -> egui::Rect {
     egui::Rect::from_center_size(area.center(), size * scale)
 }
 
+/// Exact picture rect (in points) inside the video surface from mpv's integer
+/// margins. `None` when mpv's numbers describe a different surface size (they
+/// lag behind a resize): the caller then falls back to a float fit.
+pub fn picture_rect(
+    surface: Rect,
+    picture: crate::player::VideoPicture,
+    pixels_per_point: f32,
+) -> Option<Rect> {
+    let scale = pixels_per_point.max(1e-6);
+    let expected = surface.size() * scale;
+    let matches = |actual: i64, expected: f32| (actual as f32 - expected).abs() <= 1.0;
+    if !matches(picture.surface_width, expected.x)
+        || !matches(picture.surface_height, expected.y)
+    {
+        return None;
+    }
+    let points = |px: i64| px as f32 / scale;
+    Some(Rect::from_min_max(
+        Pos2::new(
+            surface.left() + points(picture.margin_left),
+            surface.top() + points(picture.margin_top),
+        ),
+        Pos2::new(
+            surface.right() - points(picture.margin_right),
+            surface.bottom() - points(picture.margin_bottom),
+        ),
+    ))
+}
+
 /// Paint a thumbnail over the video surface while scrubbing. It must be
 /// indistinguishable from the video frame: the same black letterbox around
 /// the same picture rect, square corners - only the resolution is lower.
-pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+/// `picture` is mpv's exact rect when known; otherwise it is fitted.
+pub fn paint_thumbnail(ui: &mut egui::Ui, texture: &egui::TextureHandle, picture: Option<Rect>) {
     let rect = ui.max_rect();
     // Same black as mpv's letterbox bars: the overlay replaces the video, so
     // the surrounding area must not show the panel color instead.
     ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
-    // Exactly the video picture rect (same surface, same aspect), no padding
-    // and no rounding: switching overlay -> video moves nothing.
-    let fitted = fit_contain(rect, texture.size_vec2());
+    // Exactly the video picture rect, no padding and no rounding: switching
+    // overlay -> video moves nothing.
+    let picture = picture.unwrap_or_else(|| fit_contain(rect, texture.size_vec2()));
     ui.painter().add(
-        egui::epaint::RectShape::filled(fitted, egui::CornerRadius::ZERO, egui::Color32::WHITE)
+        egui::epaint::RectShape::filled(picture, egui::CornerRadius::ZERO, egui::Color32::WHITE)
             .with_texture(
                 texture.id(),
                 egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -310,7 +340,7 @@ mod tests {
             },
             |ui| {
                 surface = ui.max_rect();
-                paint_thumbnail(ui, &texture);
+                paint_thumbnail(ui, &texture, None);
             },
         );
         let rects: Vec<egui::epaint::RectShape> = output
@@ -337,6 +367,67 @@ mod tests {
         assert_eq!(image.rect, fit_contain(surface, texture.size_vec2()));
         assert_eq!(image.corner_radius, egui::CornerRadius::ZERO);
         assert_eq!(image.brush.as_ref().unwrap().fill_texture_id, texture.id());
+    }
+
+    fn mpv_picture() -> crate::player::VideoPicture {
+        // Measured from mpv with a 901x555 surface and 16:9 video: the odd
+        // remainder goes to the bottom margin.
+        crate::player::VideoPicture {
+            surface_width: 901,
+            surface_height: 555,
+            margin_top: 24,
+            margin_bottom: 25,
+            margin_left: 0,
+            margin_right: 0,
+        }
+    }
+
+    #[test]
+    fn picture_rect_uses_mpv_integer_margins() {
+        let surface = Rect::from_min_size(Pos2::ZERO, Vec2::new(901.0, 555.0));
+        let rect = picture_rect(surface, mpv_picture(), 1.0).unwrap();
+        // Exactly mpv's 901x506, not a rounded 507.
+        assert_eq!(
+            rect,
+            Rect::from_min_max(Pos2::new(0.0, 24.0), Pos2::new(901.0, 530.0))
+        );
+        // HiDPI: physical margins map to half the points at 2x.
+        let hidpi = Rect::from_min_size(Pos2::ZERO, Vec2::new(450.5, 277.5));
+        let rect = picture_rect(hidpi, mpv_picture(), 2.0).unwrap();
+        assert_eq!(
+            rect,
+            Rect::from_min_max(Pos2::new(0.0, 12.0), Pos2::new(450.5, 265.0))
+        );
+        // Numbers from before a resize are rejected, not painted wrong.
+        let resized = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 555.0));
+        assert_eq!(picture_rect(resized, mpv_picture(), 1.0), None);
+    }
+
+    #[test]
+    fn thumbnail_uses_the_given_picture_rect() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "thumb",
+            egui::ColorImage::filled([16, 9], egui::Color32::RED),
+            egui::TextureOptions::LINEAR,
+        );
+        let picture = Rect::from_min_max(Pos2::new(10.0, 20.0), Pos2::new(190.0, 80.0));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0))),
+                ..Default::default()
+            },
+            |ui| paint_thumbnail(ui, &texture, Some(picture)),
+        );
+        let image = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect.rect),
+                _ => None,
+            });
+        output.drop_without_applying_deltas();
+        assert_eq!(image, Some(picture));
     }
 
     #[test]

@@ -1850,7 +1850,20 @@ impl eframe::App for VidCraftApp {
             .frame(egui::Frame::NONE.fill(self.tokens.canvas))
             .show(ui, |ui| {
                 match &overlay_texture {
-                    Some(texture) => crate::ui::video_surface::paint_thumbnail(ui, texture),
+                    Some(texture) => {
+                        // mpv's own integer picture rect, so the overlay sits
+                        // exactly on the video frame; a float fit can be 1 px
+                        // off and the switch flashes. Falls back while mpv's
+                        // numbers lag a resize.
+                        let picture = self.player.video_picture().and_then(|picture| {
+                            crate::ui::video_surface::picture_rect(
+                                ui.max_rect(),
+                                picture,
+                                ui.pixels_per_point(),
+                            )
+                        });
+                        crate::ui::video_surface::paint_thumbnail(ui, texture, picture)
+                    }
                     None => crate::ui::video_surface::paint_video(
                         ui,
                         self.renderer.as_ref().map(|r| r.handle()),
