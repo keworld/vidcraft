@@ -455,6 +455,19 @@ fn runtime_config(layout: Layout) -> scheduler::Config {
     cfg
 }
 
+/// A live child that produced no frame for this long is hung and is killed.
+/// 30 s is well over the worst measured seek-to-first-frame (1123 ms), so a
+/// slow seek is never mistaken for a hang.
+const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a killed child gets to be reaped before it is detached.
+const REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The stall watchdog fires only after a full silent period.
+fn stall_expired(silent_for: std::time::Duration) -> bool {
+    silent_for >= STALL_TIMEOUT
+}
+
 struct ChildSession {
     child: Child,
     frames: std::sync::mpsc::Receiver<(f64, Vec<u8>)>,
@@ -538,20 +551,15 @@ impl ChildSession {
     /// Kill and reap the child. `forced` marks scheduler-originated stops
     /// (Restart/Cancel/Done), which must never count as decode failures (I5).
     fn finish(mut self, forced: bool) -> (scheduler::ExitKind, usize) {
-        let status = if forced {
-            let _ = self.child.kill();
-            self.child.wait().ok()
-        } else {
-            match self.child.try_wait() {
-                Ok(Some(status)) => Some(status),
-                _ => {
-                    let _ = self.child.kill();
-                    self.child.wait().ok()
-                }
-            }
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            _ => self.kill_and_reap(),
         };
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        // Join the reader only once the process is gone (its pipes closed).
+        if status.is_some() {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
         }
         #[cfg(test)]
         {
@@ -566,6 +574,23 @@ impl ChildSession {
             }
         };
         (kind, self.filled_at_start)
+    }
+
+    /// Kill the child and reap it for at most [`REAP_GRACE`]. A process stuck
+    /// in an uninterruptible state is detached (never waited on), so the UI
+    /// cannot freeze; the reader thread is detached with it.
+    fn kill_and_reap(&mut self) -> Option<std::process::ExitStatus> {
+        let _ = self.child.kill();
+        let deadline = std::time::Instant::now() + REAP_GRACE;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => return None,
+            }
+        }
     }
 }
 
@@ -631,6 +656,8 @@ fn run_scheduler(
     let mut wait_until: Option<scheduler::Ms> = None;
     let mut last_pts: Option<f64> = None;
     let mut last_jpeg: Option<Vec<u8>> = None;
+    // Stall watchdog: a live child that stays silent for STALL_TIMEOUT is hung.
+    let mut last_frame_at = std::time::Instant::now();
     let mut restart_at: Option<std::time::Instant> = None;
     let mut restart_slot: Option<usize> = None;
     let mut restarts = 0usize;
@@ -693,6 +720,7 @@ fn run_scheduler(
                 session = ChildSession::start(&context, &cfg, &state);
                 last_pts = None;
                 last_jpeg = None;
+                last_frame_at = std::time::Instant::now();
                 restart_at = None;
                 restart_slot = None;
                 #[cfg(test)]
@@ -737,6 +765,7 @@ fn run_scheduler(
             let received = child.frames.recv_timeout(std::time::Duration::from_millis(10));
             match received {
                 Ok((pts, data)) => {
+                    last_frame_at = std::time::Instant::now();
                     last_pts = Some(pts);
                     last_jpeg = Some(data);
                     // Map the exact PTS: rounding to whole milliseconds first
@@ -837,7 +866,35 @@ fn run_scheduler(
                         apply(action, &mut pending, &mut wait_until);
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if stall_expired(last_frame_at.elapsed()) {
+                        // A hung child never exits, so the failure counter
+                        // would never see it. Kill it and account it like a
+                        // crash, but as Stalled (more strikes before a slot
+                        // is given up).
+                        let silent_ms = last_frame_at.elapsed().as_millis();
+                        let run = state.child;
+                        let child = session.take().expect("active child");
+                        let (_, filled_at_start) = child.finish(true);
+                        let made_progress = state.filled_count() > filled_at_start;
+                        if probe {
+                            eprintln!(
+                                "SCHED watchdog silent_ms={silent_ms} made_progress={made_progress} run={run:?} filled={}/{}",
+                                state.filled_count(), cfg.slot_count
+                            );
+                        }
+                        let action = next_action(
+                            &mut state,
+                            &cfg,
+                            Event::ChildExited {
+                                made_progress,
+                                kind: scheduler::ExitKind::Stalled,
+                            },
+                            now_ms(),
+                        );
+                        apply(action, &mut pending, &mut wait_until);
+                    }
+                }
             }
             // Cursor can arrive while a child is decoding; the scheduler
             // decides Continue/WaitUntil/Restart.
@@ -909,7 +966,14 @@ pub mod scheduler {
         Killed,
         /// Non-zero exit or spawn failure. Counts as no-progress when applicable.
         Crashed,
+        /// Stall watchdog killed it after a long silence. Counts as no
+        /// progress, but needs more strikes than a crash before a slot is
+        /// given up (a very slow seek must not lose a thumbnail forever).
+        Stalled,
     }
+
+    /// A stalled child is retried this many times longer than a crashing one.
+    const STALL_FAILURE_FACTOR: u32 = 2;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum Event {
@@ -1178,7 +1242,12 @@ pub mod scheduler {
                             if let Some(frontier) = first_missing_in_range(state, child.start_slot, child.end_slot) {
                                 let count = state.frontier_failures.entry(frontier).or_insert(0);
                                 *count += 1;
-                                if *count >= cfg.max_failures {
+                                let limit = if kind == ExitKind::Stalled {
+                                    cfg.max_failures.saturating_mul(STALL_FAILURE_FACTOR)
+                                } else {
+                                    cfg.max_failures
+                                };
+                                if *count >= limit {
                                     state.unfillable[frontier] = true;
                                     state.frontier_failures.remove(&frontier);
                                 }
@@ -1434,6 +1503,36 @@ mod tests {
     }
 
     #[test]
+    fn stall_watchdog_needs_a_full_silent_period() {
+        // The worst measured seek-to-first-frame is far below the timeout.
+        assert!(!stall_expired(std::time::Duration::from_millis(1123)));
+        assert!(!stall_expired(STALL_TIMEOUT - std::time::Duration::from_millis(1)));
+        assert!(stall_expired(STALL_TIMEOUT));
+        assert!(stall_expired(STALL_TIMEOUT + std::time::Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_killed_child_is_reaped_within_the_grace() {
+        LIVE_CHILDREN.fetch_add(1, Ordering::Relaxed);
+        let child = Command::new("sleep").arg("60").spawn().expect("sleep");
+        let (_tx, frames) = std::sync::mpsc::channel();
+        let session = ChildSession {
+            child,
+            frames,
+            reader: None,
+            min_slot: 0,
+            filled_at_start: 0,
+        };
+        let started = std::time::Instant::now();
+        let (kind, _) = session.finish(true);
+        assert_eq!(kind, scheduler::ExitKind::Killed);
+        assert!(
+            started.elapsed() < REAP_GRACE,
+            "reap must be bounded, not wait() forever"
+        );
+    }
+
+    #[test]
     fn pts_maps_to_its_exact_slot() {
         let step = 1.0 / 3.0;
         assert_eq!(slot_for_pts(0.0, 100, 3), Some(0));
@@ -1625,6 +1724,25 @@ mod tests {
         // Everything cached: done, no child.
         st.filled.fill(true);
         assert_eq!(resume_action(&st), Action::Done);
+    }
+
+    #[test]
+    fn scheduler_stall_needs_more_strikes_than_a_crash() {
+        use super::scheduler::{next_action, ChildRun, Event, ExitKind, State};
+        let mut cfg = test_cfg();
+        cfg.slot_count = 1;
+        cfg.max_failures = 3;
+        let mut st = State::new(1);
+        for i in 0..3 {
+            st.child = Some(ChildRun { start_slot: 0, end_slot: 1 });
+            let _ = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Stalled }, i);
+        }
+        assert!(!st.unfillable[0], "N stalls must not lose the slot");
+        for i in 0..3 {
+            st.child = Some(ChildRun { start_slot: 0, end_slot: 1 });
+            let _ = next_action(&mut st, &cfg, Event::ChildExited { made_progress: false, kind: ExitKind::Stalled }, 10 + i);
+        }
+        assert!(st.unfillable[0], "2N stalls give up the slot");
     }
 
     #[test]
