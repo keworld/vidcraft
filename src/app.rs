@@ -112,6 +112,9 @@ pub struct VidCraftApp {
     /// Deadline of the held first frame after a media switch: playback is
     /// released when a frame is ready (or the deadline passes).
     pending_autoplay: Option<Instant>,
+    /// Playlist dock width, persisted after the user stops dragging it.
+    playlist_width: f32,
+    playlist_width_changed_at: Option<Instant>,
     /// Play state before a cursor drag paused the file (`Some` while dragging).
     scrub_resume: Option<bool>,
     chapters: Vec<Chapter>,
@@ -253,6 +256,8 @@ impl VidCraftApp {
                 .get_f64("playlist/previewWidth")
                 .map(|width| width as f32),
         );
+        // Dock width: restored at startup, saved after the drag.
+        let playlist_width = settings.get_f64("playlist/width").unwrap_or(260.0) as f32;
         // Persistent storyboard cache (2 GiB SQLite, LRU): reopening a video
         // restores its thumbnails instead of decoding them again. Failures
         // only disable the cache, never playback.
@@ -292,6 +297,8 @@ impl VidCraftApp {
             last_video_width: None,
             pause_indicator: Default::default(),
             pending_autoplay: None,
+            playlist_width,
+            playlist_width_changed_at: None,
             scrub_resume: None,
             chapters: Vec::new(),
             resume_offer: None,
@@ -1043,6 +1050,13 @@ impl VidCraftApp {
         // A Ctrl+wheel zoom of the playlist previews settles into the config.
         if let Some(width) = self.playlist_panel.settled_preview_width(now) {
             self.settings.set("playlist/previewWidth", width);
+            dirty = true;
+        }
+        // Same for the playlist dock width once the drag stops.
+        if let Some(width) = settled_width(now, self.playlist_width_changed_at, self.playlist_width)
+        {
+            self.playlist_width_changed_at = None;
+            self.settings.set("playlist/width", width);
             dirty = true;
         }
         if dirty {
@@ -1964,14 +1978,16 @@ impl eframe::App for VidCraftApp {
                 // margins outside it (egui's side panel frame).
                 let frame_margin =
                     egui::Frame::side_top_panel(ui.style()).total_margin().sum().x;
+                let min_width = self.playlist_panel.min_width + frame_margin;
                 egui::Panel::right("playlist")
-                    .default_size(260.0)
+                    // Restored from the config, never below the action row.
+                    .default_size(self.playlist_width.max(min_width))
                     // Never narrower than the action button row: it must stay
                     // on one line (measured by the panel itself).
-                    .min_size(self.playlist_panel.min_width + frame_margin)
+                    .min_size(min_width)
                     .resizable(true)
             };
-            panel.show(ui, |ui| {
+            let shown = panel.show(ui, |ui| {
                     let requests = playlist_panel::playlist_panel(
                         ui,
                         &mut self.playlist,
@@ -1999,6 +2015,15 @@ impl eframe::App for VidCraftApp {
                         }
                     }
                 });
+            if !collapsed {
+                // Remember the dragged width; it is saved once idle and
+                // restored as the default size on the next start.
+                let width = shown.response.rect.width();
+                if (width - self.playlist_width).abs() > 0.5 {
+                    self.playlist_width = width;
+                    self.playlist_width_changed_at = Some(now);
+                }
+            }
         }
 
         // The panel background for this frame: opaque when stacked, the
@@ -2399,6 +2424,12 @@ fn is_resizing(pointer_down: bool, last_width: Option<f32>, width: f32) -> bool 
     pointer_down && last_width.is_some_and(|last| (last - width).abs() > 0.5)
 }
 
+/// Width to persist once a resize has been idle long enough (taken once).
+fn settled_width(now: Instant, changed_at: Option<Instant>, width: f32) -> Option<f32> {
+    let changed_at = changed_at?;
+    (now.saturating_duration_since(changed_at) >= Duration::from_millis(500)).then_some(width)
+}
+
 /// Playlist entry to reload when an action needs a loaded file again
 /// (`current`, else the first entry), or None when idle with nothing to play.
 fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Option<usize> {
@@ -2549,6 +2580,17 @@ mod tests {
         // Playing or ended: not shown.
         assert!(!shows_pause_indicator(false, false, false));
         assert!(!shows_pause_indicator(false, true, true));
+    }
+
+    #[test]
+    fn the_playlist_width_is_persisted_after_the_drag() {
+        let start = Instant::now();
+        assert_eq!(settled_width(start, Some(start), 300.0), None);
+        assert_eq!(
+            settled_width(start + Duration::from_millis(600), Some(start), 300.0),
+            Some(300.0)
+        );
+        assert_eq!(settled_width(start, None, 300.0), None);
     }
 
     #[test]
