@@ -215,9 +215,7 @@ impl VidCraftApp {
             .add_file_filter_extensions("Playlist", vec!["m3u", "m3u8"])
             .add_file_filter_extensions("Subtitle", crate::subtitle::EXTENSIONS.to_vec())
             .add_save_extension("Playlist", "m3u8")
-            .default_save_extension("Playlist")
-            // Every dialog opens centered in the VidCraft window.
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+            .default_save_extension("Playlist");
 
         // Persistent storyboard cache (2 GiB SQLite, LRU): reopening a video
         // restores its thumbnails instead of decoding them again. Failures
@@ -479,6 +477,13 @@ impl VidCraftApp {
     fn pump_file_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog_purpose.is_none() {
             return;
+        }
+        // First open: center it like the other dialogs. A later open keeps
+        // the position the user dragged it to (egui remembers it).
+        let config = self.file_dialog.config_mut();
+        if config.default_pos.is_none() {
+            let size = config.default_size;
+            config.default_pos = Some(ctx.content_rect().center() - size / 2.0);
         }
         self.file_dialog.update(ctx);
         let single = self.file_dialog.take_picked();

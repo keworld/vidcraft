@@ -128,15 +128,22 @@ pub fn show(
     outcome
 }
 
+/// A dialog window that opens centered in the VidCraft window but stays
+/// movable: `default_pos` only applies until the user drags it somewhere.
+fn centered<'a>(window: egui::Window<'a>, ctx: &egui::Context) -> egui::Window<'a> {
+    window
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+}
+
 fn show_open_url(ctx: &egui::Context, state: &mut DialogsState, outcome: &mut DialogOutcome) {
     if !state.open_url_open {
         return;
     }
     let mut open = true;
     let mut submit = false;
-    egui::Window::new("Open URL")
+    centered(egui::Window::new("Open URL"), ctx)
         .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
@@ -183,9 +190,8 @@ fn show_toolbar_customization(
         return;
     }
     let mut open = true;
-    egui::Window::new("Customize Toolbar")
+    centered(egui::Window::new("Customize Toolbar"), ctx)
         .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
@@ -208,9 +214,8 @@ fn show_about(ctx: &egui::Context, state: &mut DialogsState) {
         return;
     }
     let mut open = true;
-    egui::Window::new("About VidCraft")
+    centered(egui::Window::new("About VidCraft"), ctx)
         .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
@@ -258,9 +263,8 @@ fn show_preferences(
         .take()
         .unwrap_or_else(|| PreferencesDraft::from_settings(settings));
     let (mut apply, mut cancel) = (false, false);
-    egui::Window::new("Preferences")
+    centered(egui::Window::new("Preferences"), ctx)
         .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(true)
         .default_width(480.0)
@@ -457,9 +461,8 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
     }
     let mut open = true;
     let mut reset: Option<String> = None;
-    egui::Window::new("Keyboard Shortcuts")
+    centered(egui::Window::new("Keyboard Shortcuts"), ctx)
         .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(true)
         .default_width(480.0)
@@ -685,5 +688,37 @@ mod tests {
         assert_eq!(draft.storyboard_threads, 4);
         assert!(draft.auto_scan);
         assert!(!draft.scan_recursive);
+    }
+
+    #[test]
+    fn dialogs_open_centered_and_stay_movable() {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                if let Some(response) = centered(egui::Window::new("Preferences"), ui.ctx())
+                    .movable(true)
+                    .show(ui.ctx(), |ui| {
+                        ui.label("content");
+                    })
+                {
+                    rect = response.response.rect;
+                }
+            },
+        );
+        output.drop_without_applying_deltas();
+        let center = ctx.content_rect().center();
+        assert!(
+            (rect.center() - center).length() < 1.0,
+            "dialog at {:?}, expected centered on {center:?}",
+            rect.center()
+        );
     }
 }
