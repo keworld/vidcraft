@@ -440,6 +440,11 @@ pub fn playlist_panel(
         }
     }
 
+    if state.textures.is_pending() {
+        // Background previews are being generated: keep frames coming.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
     if let Some(index) = remove {
         let _ = playlist.remove_rows(index, 1);
         state.selected = None;
