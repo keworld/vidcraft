@@ -528,6 +528,8 @@ pub const MPV_RENDER_PARAM_API_TYPE: mpv_render_param_type = 1;
 pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: mpv_render_param_type = 2;
 pub const MPV_RENDER_PARAM_OPENGL_FBO: mpv_render_param_type = 3;
 pub const MPV_RENDER_PARAM_FLIP_Y: mpv_render_param_type = 4;
+/// int*: 0 disables the blocking wait for the frame's target time.
+pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: mpv_render_param_type = 12;
 /// `mpv_render_context_update` flag: a new video frame is ready (render.h).
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 

@@ -66,7 +66,16 @@ pub fn create_params(
 }
 
 /// Build the parameter array for rendering into a framebuffer.
-pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 3] {
+///
+/// `block_for_target_time` is 0: `mpv_render_context_render` otherwise waits
+/// (up to `video-timing-offset`, 26 ms measured here) for the frame's display
+/// time, which stalls the whole UI on every repaint. The A/V sync is kept by
+/// setting `video-timing-offset=0` instead (render.h's own recommendation).
+pub fn render_params(
+    fbo: &mpv_opengl_fbo,
+    flip_y: &i32,
+    block_for_target_time: &i32,
+) -> [mpv_render_param; 4] {
     [
         mpv_render_param {
             param_type: mpv::MPV_RENDER_PARAM_OPENGL_FBO,
@@ -75,6 +84,10 @@ pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 3
         mpv_render_param {
             param_type: mpv::MPV_RENDER_PARAM_FLIP_Y,
             data: flip_y as *const i32 as *mut c_void,
+        },
+        mpv_render_param {
+            param_type: mpv::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+            data: block_for_target_time as *const i32 as *mut c_void,
         },
         mpv_render_param {
             param_type: 0,
@@ -268,7 +281,8 @@ fn render_context(
         h: height,
     };
     let flip_y: i32 = 0;
-    let mut params = render_params(&fbo, &flip_y);
+    let block_for_target_time: i32 = 0;
+    let mut params = render_params(&fbo, &flip_y, &block_for_target_time);
     let result = unsafe { mpv::mpv_render_context_render(ctx, params.as_mut_ptr() as *mut c_void) };
     if result < 0 {
         return Err(Status::error(
@@ -410,16 +424,26 @@ mod tests {
             h: 720,
         };
         let flip: i32 = 1;
-        let params = render_params(&fbo, &flip);
+        let block: i32 = 0;
+        let params = render_params(&fbo, &flip, &block);
         assert_eq!(params[0].param_type, mpv::MPV_RENDER_PARAM_OPENGL_FBO);
         assert_eq!(params[1].param_type, mpv::MPV_RENDER_PARAM_FLIP_Y);
-        assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
+        assert_eq!(
+            params[2].param_type,
+            mpv::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME
+        );
+        assert_eq!(params[3].param_type, 0, "array must be NULL-terminated");
         unsafe {
             assert_eq!((*(params[0].data as *const mpv_opengl_fbo)).fbo, 7);
             assert_eq!(
                 *(params[1].data as *const i32),
                 1,
                 "FLIP_Y must be 1 for an OpenGL framebuffer"
+            );
+            assert_eq!(
+                *(params[2].data as *const i32),
+                0,
+                "never block the UI thread on the frame's target time"
             );
         }
     }

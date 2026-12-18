@@ -14,6 +14,10 @@ pub fn default_options() -> Vec<(&'static str, &'static str)> {
         ("ytdl", "no"),
         // Default sync mode (rule 6).
         ("video-sync", "audio"),
+        // The renderer never blocks for the frame target time
+        // (MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 0); render.h recommends
+        // this pairing so A/V sync stays correct without the blocking wait.
+        ("video-timing-offset", "0"),
     ]
 }
 
@@ -47,6 +51,7 @@ mod tests {
                 ("osd-level", "0"),
                 ("ytdl", "no"),
                 ("video-sync", "audio"),
+                ("video-timing-offset", "0"),
             ]
         );
     }
