@@ -107,6 +107,8 @@ pub struct VidCraftApp {
     /// Width of the video area last frame: a change while the pointer is down
     /// means the user is dragging a panel edge.
     last_video_width: Option<f32>,
+    /// Animated play indicator shown while paused.
+    pause_indicator: crate::ui::video_surface::PauseIndicator,
     /// Play state before a cursor drag paused the file (`Some` while dragging).
     scrub_resume: Option<bool>,
     chapters: Vec<Chapter>,
@@ -271,6 +273,7 @@ impl VidCraftApp {
             seek_queue: seek_bar::SeekQueue::default(),
             last_video_rect: None,
             last_video_width: None,
+            pause_indicator: Default::default(),
             scrub_resume: None,
             chapters: Vec::new(),
             resume_offer: None,
@@ -1771,6 +1774,12 @@ impl eframe::App for VidCraftApp {
                 events_time.as_micros(),
             );
         }
+        // Center play indicator: zooms in while paused, out when resuming.
+        self.pause_indicator
+            .update(now, self.player.state() == PlaybackState::Playing);
+        if self.pause_indicator.is_animating() {
+            ui.ctx().request_repaint();
+        }
         // A new file was loaded: apply its saved subtitle choice, delay and
         // encoding, then resolve the default track.
         let generation = self.player.file_generation();
@@ -2021,6 +2030,23 @@ impl eframe::App for VidCraftApp {
                         )
                     }
                 }
+                // Center play indicator (animated) over the video picture.
+                let picture = self
+                    .player
+                    .video_picture()
+                    .and_then(|picture| {
+                        crate::ui::video_surface::picture_rect(
+                            ui.max_rect(),
+                            picture,
+                            ui.pixels_per_point(),
+                        )
+                    })
+                    .unwrap_or_else(|| ui.max_rect());
+                crate::ui::video_surface::paint_pause_indicator(
+                    ui,
+                    picture,
+                    &self.pause_indicator,
+                );
                 // Capture input now; the gesture filter needs the final
                 // control-panel rect, known only after every panel is drawn.
                 let response = ui.interact(

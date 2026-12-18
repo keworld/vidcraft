@@ -124,6 +124,90 @@ impl Default for ClickGestureRecognizer {
     }
 }
 
+/// Zoom/fade animation of the center play indicator: 0 = hidden (playing),
+/// 1 = fully shown (paused). Exponential approach: smooth, no overshoot, and
+/// a reversal mid-way continues from the current value instead of jumping.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PauseIndicator {
+    value: f32,
+    last: Option<Instant>,
+}
+
+impl PauseIndicator {
+    /// Scale at value 0: it grows in from a smaller circle.
+    const SCALE_MIN: f32 = 0.55;
+    /// Time constants: zooming in is a bit softer than dismissing.
+    const TAU_IN: f32 = 0.07;
+    const TAU_OUT: f32 = 0.05;
+    const SNAP: f32 = 0.001;
+
+    /// Follow the playback state; call once per frame.
+    pub fn update(&mut self, now: Instant, playing: bool) {
+        let dt = self
+            .last
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(0.0);
+        self.last = Some(now);
+        let target = if playing { 0.0 } else { 1.0 };
+        let tau = if target > self.value {
+            Self::TAU_IN
+        } else {
+            Self::TAU_OUT
+        };
+        self.value = advance(self.value, target, dt, tau);
+    }
+
+    /// Still moving: the caller keeps repainting.
+    pub fn is_animating(&self) -> bool {
+        self.value > Self::SNAP && self.value < 1.0 - Self::SNAP
+    }
+
+    fn scale(&self) -> f32 {
+        Self::SCALE_MIN + (1.0 - Self::SCALE_MIN) * self.value
+    }
+
+    fn alpha(&self) -> f32 {
+        self.value.clamp(0.0, 1.0)
+    }
+}
+
+/// One exponential-approach step, snapped when close enough.
+fn advance(value: f32, target: f32, dt: f32, tau: f32) -> f32 {
+    if dt <= 0.0 || tau <= 0.0 {
+        return value;
+    }
+    let next = target + (value - target) * (-dt / tau).exp();
+    if (next - target).abs() < 0.001 {
+        target
+    } else {
+        next
+    }
+}
+
+/// Center play indicator over the video picture: a transparent-backed circle
+/// with a play triangle, shown while paused.
+pub fn paint_pause_indicator(ui: &egui::Ui, picture: Rect, indicator: &PauseIndicator) {
+    let alpha = indicator.alpha();
+    if alpha <= 0.01 {
+        return;
+    }
+    let radius = (picture.height() * 0.09).clamp(20.0, 64.0) * indicator.scale();
+    let center = picture.center();
+    let color = egui::Color32::WHITE.gamma_multiply(alpha);
+    let painter = ui.painter();
+    painter.circle_stroke(center, radius, egui::Stroke::new(3.0, color));
+    let size = radius * 0.42;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            center + egui::vec2(-size * 0.5, -size),
+            center + egui::vec2(-size * 0.5, size),
+            center + egui::vec2(size * 0.9, 0.0),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
 /// Whether a raw egui event should feed the video gesture recognizer. The
 /// source recognizer lives on the video widget, not the whole window, so
 /// presses and wheel events only count inside the video rect *and* when the
@@ -453,6 +537,42 @@ mod tests {
             Some(Gesture::TogglePlayPause)
         );
         assert_eq!(gesture.double_click(), Some(Gesture::ToggleFullscreen));
+    }
+
+    #[test]
+    fn the_pause_indicator_eases_in_and_out() {
+        let start = Instant::now();
+        let mut indicator = PauseIndicator::default();
+        // Playing: hidden.
+        indicator.update(start, true);
+        assert_eq!(indicator.alpha(), 0.0);
+        assert!(!indicator.is_animating());
+        // Pause: zooms in smoothly (monotonic, never past 1), then settles.
+        let mut previous = indicator.alpha();
+        for step in 1..=40 {
+            indicator.update(start + Duration::from_millis(16 * step), false);
+            let alpha = indicator.alpha();
+            assert!(alpha >= previous, "step {step}: {alpha} < {previous}");
+            assert!(alpha <= 1.0);
+            previous = alpha;
+        }
+        assert_eq!(indicator.alpha(), 1.0);
+        assert!(!indicator.is_animating());
+        // Play: zooms out and disappears.
+        for step in 41..=80 {
+            indicator.update(start + Duration::from_millis(16 * step), true);
+        }
+        assert_eq!(indicator.alpha(), 0.0);
+        // A reversal mid-way continues from the current value (no jump).
+        let mut indicator = PauseIndicator::default();
+        for step in 0..5 {
+            indicator.update(start + Duration::from_millis(16 * step), false);
+        }
+        let mid = indicator.alpha();
+        assert!(mid > 0.0 && mid < 1.0, "mid = {mid}");
+        indicator.update(start + Duration::from_millis(80), true);
+        let after = indicator.alpha();
+        assert!(after < mid && after > 0.0, "after = {after}, mid = {mid}");
     }
 
     #[test]
