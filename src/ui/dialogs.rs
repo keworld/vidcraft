@@ -28,6 +28,7 @@ struct PreferencesDraft {
     default_speed: String,
     seek_step: i32,
     storyboard_threads: i32,
+    show_previews: bool,
     resume_enabled: bool,
     clear_resume: bool,
     auto_scan: bool,
@@ -48,6 +49,9 @@ impl PreferencesDraft {
                 .unwrap_or(1)
                 .clamp(1, crate::storyboard::generator::MAX_DECODE_THREADS as i64)
                 as i32,
+            show_previews: settings
+                .get_bool("fileDialog/showPreviews")
+                .unwrap_or(true),
             resume_enabled: settings
                 .get_bool(crate::resume::ENABLED_KEY)
                 .unwrap_or(true),
@@ -333,6 +337,12 @@ fn show_preferences(
                 ui.label("(applies immediately)");
             });
             ui.separator();
+            ui.heading("File Dialog");
+            ui.checkbox(
+                &mut draft.show_previews,
+                "Show video previews in the open dialog",
+            );
+            ui.separator();
             ui.heading("Folder Scan");
             ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
             ui.checkbox(&mut draft.scan_recursive, "Recursive folder scan");
@@ -449,6 +459,7 @@ fn show_preferences(
                         crate::resume::clear_all(settings);
                         outcome.resume_history_cleared = true;
                     }
+                    settings.set("fileDialog/showPreviews", draft.show_previews);
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
                     draft.subtitle.save(settings);
@@ -700,10 +711,12 @@ mod tests {
         settings.set("playback/defaultSpeed", 1.5);
         settings.set("playback/seekStep", 5);
         settings.set("storyboard/threads", 4);
+        settings.set("fileDialog/showPreviews", false);
         let draft = PreferencesDraft::from_settings(&settings);
         assert_eq!(draft.default_speed, "1.50");
         assert_eq!(draft.seek_step, 5);
         assert_eq!(draft.storyboard_threads, 4);
+        assert!(!draft.show_previews);
         assert!(draft.auto_scan);
         assert!(!draft.scan_recursive);
     }

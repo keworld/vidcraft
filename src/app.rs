@@ -139,6 +139,8 @@ pub struct VidCraftApp {
     /// Bumped on every file-dialog opening: a fresh egui window id makes it
     /// reopen centered instead of at the last dragged position.
     file_dialog_generation: u64,
+    /// Poster preview of the file selected in the file dialog.
+    file_preview: crate::ui::file_preview::FilePreview,
     dialog_purpose: Option<DialogPurpose>,
     applied_fullscreen: bool,
     applied_panscan: bool,
@@ -283,6 +285,7 @@ impl VidCraftApp {
             jobs: Jobs::new(),
             file_dialog,
             file_dialog_generation: 0,
+            file_preview: Default::default(),
             dialog_purpose: None,
             applied_fullscreen,
             applied_panscan,
@@ -497,7 +500,19 @@ impl VidCraftApp {
         let config = self.file_dialog.config_mut();
         let size = config.default_size;
         config.default_pos = Some(ctx.content_rect().center() - size / 2.0);
-        self.file_dialog.update(ctx);
+        // Optional poster preview of the selected file (Dolphin's cached
+        // video thumbnails, decoded locally).
+        if self.settings.get_bool("fileDialog/showPreviews").unwrap_or(true) {
+            self.file_dialog.set_right_panel_width(260.0);
+        } else {
+            self.file_dialog.clear_right_panel_width();
+        }
+        let preview = &mut self.file_preview;
+        let mut right_panel = |ui: &mut egui::Ui, dialog: &mut egui_file_dialog::FileDialog| {
+            preview.show(ui, dialog.selected_entry());
+        };
+        self.file_dialog
+            .update_with_right_panel_ui(ctx, &mut right_panel);
         let single = self.file_dialog.take_picked();
         let multiple = self.file_dialog.take_picked_multiple();
         let Some(purpose) = self.dialog_purpose else {

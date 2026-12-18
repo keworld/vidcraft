@@ -14,4 +14,6 @@ zune-jpeg = "0.5"
 usvg = { version = "0.50", default-features = false }
 tiny-skia-path = "0.12"
 rusqlite = "0.44.0"
+md5 = "0.8.1"
+png = "0.18.1"
 

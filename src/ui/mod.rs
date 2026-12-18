@@ -6,6 +6,7 @@ pub mod chrome;
 pub mod context_menu;
 pub mod dialogs;
 pub mod file_devices;
+pub mod file_preview;
 pub mod title_bar;
 pub mod icon_data;
 pub mod icons;
