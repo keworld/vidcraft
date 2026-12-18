@@ -187,8 +187,6 @@ pub fn playlist_panel(
     state: &mut PlaylistPanelState,
 ) -> Vec<PlaylistRequest> {
     let probe_started = std::time::Instant::now();
-    // Frame margins: the difference between the panel rect and its content.
-    let outer_margin = (ui.max_rect().width() - ui.available_width()).max(0.0);
     let mut requests = Vec::new();
 
     // Collapsed to a strip: only the expand button remains.
@@ -278,9 +276,9 @@ pub fn playlist_panel(
             requests.push(PlaylistRequest::Load);
         }
     });
-    // The app's panel uses this as its minimum: the row always fits on one
-    // line, so the dock can only get as narrow as the row itself.
-    state.min_width = actions_row.response.rect.width() + outer_margin;
+    // Content width of the row; the app adds the panel frame's margins so
+    // the dock can never get narrower than the row needs.
+    state.min_width = actions_row.response.rect.width();
 
     ui.add(
         egui::TextEdit::singleline(&mut state.filter)
@@ -648,6 +646,34 @@ mod tests {
         // stable instead of shrinking (a wrap would make it smaller).
         run(&mut state, min);
         assert_eq!(state.min_width, min);
+    }
+
+    /// Manual probe: does the measured minimum stay put when squeezed?
+    /// Run: cargo test probe_min_width_sweep -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual probe"]
+    fn probe_min_width_sweep() {
+        let ctx = egui::Context::default();
+        let mut playlist = Playlist::new();
+        playlist.append_item("/media/a.mp4", "", None);
+        let mut order = PlaybackOrder::new(1);
+        let mut state = PlaylistPanelState::default();
+        for width in [300.0, 260.0, 240.0, 230.0, 222.0, 216.0, 212.0, 210.0, 206.0, 200.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(width);
+                ui.set_height(600.0);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+            });
+            output.textures_delta.clear();
+            eprintln!("width {width:5.1} -> min_width {:5.1}", state.min_width);
+        }
     }
 
     #[test]

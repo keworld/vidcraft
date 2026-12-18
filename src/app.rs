@@ -1878,11 +1878,15 @@ impl eframe::App for VidCraftApp {
             let panel = if collapsed {
                 egui::Panel::right("playlist-collapsed").exact_size(30.0)
             } else {
+                // The row width is content width; the panel's frame adds its
+                // margins outside it (egui's side panel frame).
+                let frame_margin =
+                    egui::Frame::side_top_panel(ui.style()).total_margin().sum().x;
                 egui::Panel::right("playlist")
                     .default_size(260.0)
                     // Never narrower than the action button row: it must stay
                     // on one line (measured by the panel itself).
-                    .min_size(self.playlist_panel.min_width)
+                    .min_size(self.playlist_panel.min_width + frame_margin)
                     .resizable(true)
             };
             panel.show(ui, |ui| {
