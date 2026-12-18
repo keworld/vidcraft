@@ -113,7 +113,10 @@ fn tab_pressed(input: &egui::InputState) -> bool {
 /// its action id. Called once per frame before widgets, so a widget never sees
 /// a key already used by a global action.
 pub fn take_shortcut(ctx: &egui::Context, settings: &Settings, blocked: bool) -> Option<String> {
-    if blocked || ctx.egui_wants_keyboard_input() {
+    // Only typing owns the keys. Any other focused widget (a button, the
+    // menu bar after a click, ...) must not silence every shortcut - that
+    // made them all dead once something had been clicked.
+    if blocked || ctx.text_edit_focused() {
         return None;
     }
     let mut candidates: Vec<(String, KeySpec)> = Vec::new();
@@ -481,5 +484,63 @@ mod tests {
         let ctx = egui::Context::default();
         let settings = Settings::with_defaults();
         assert_eq!(take_shortcut(&ctx, &settings, true), None);
+    }
+
+    #[test]
+    fn only_text_input_owns_the_keys() {
+        let ctx = egui::Context::default();
+        let settings = Settings::with_defaults();
+        let space = egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // A focused button (any widget) must NOT silence shortcuts.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.button("button").request_focus();
+            });
+            output.textures_delta.clear();
+        }
+        assert!(ctx.memory(|memory| memory.focused()).is_some());
+        let mut taken = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![space.clone()],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                ui.button("button").request_focus();
+                taken = take_shortcut(ui.ctx(), &settings, false);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(taken.as_deref(), Some("playback.playPause"));
+
+        // A focused text edit does own them (typing).
+        for _ in 0..2 {
+            let mut text = String::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+            });
+            output.textures_delta.clear();
+        }
+        assert!(ctx.text_edit_focused());
+        let mut taken = None;
+        let mut text = String::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![space],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+                taken = take_shortcut(ui.ctx(), &settings, false);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(taken, None, "typing must not trigger shortcuts");
     }
 }

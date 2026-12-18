@@ -1752,7 +1752,11 @@ impl VidCraftApp {
     /// Dispatch the media actions bound in the shortcut table. Resolution and
     /// key consumption are owned by input_flow; only the effect stays here.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let blocked = self.dialogs.any_open() || self.dialog_purpose.is_some();
+        // A dialog or an open menu owns the keys (menu navigation).
+        let blocked = self.dialogs.any_open()
+            || self.dialog_purpose.is_some()
+            || self.context_menu.is_some()
+            || egui::Popup::is_any_open(ctx);
         if let Some(id) = input_flow::take_shortcut(ctx, &self.settings, blocked) {
             crate::actions::dispatch(&id, &mut self.checkables, true);
         }
