@@ -109,6 +109,9 @@ pub struct VidCraftApp {
     last_video_width: Option<f32>,
     /// Animated play indicator shown while paused.
     pause_indicator: crate::ui::video_surface::PauseIndicator,
+    /// Deadline of the held first frame after a media switch: playback is
+    /// released when a frame is ready (or the deadline passes).
+    pending_autoplay: Option<Instant>,
     /// Play state before a cursor drag paused the file (`Some` while dragging).
     scrub_resume: Option<bool>,
     chapters: Vec<Chapter>,
@@ -173,6 +176,20 @@ pub struct VidCraftApp {
 }
 
 /// Zoom factor per step (source `DisplayController::kZoomStep`).
+/// How long a media switch may hold its first frame before starting anyway.
+const AUTOPLAY_WAIT: Duration = Duration::from_millis(1000);
+
+/// The held first frame is released when a frame is ready or time is up.
+fn autoplay_ready(frame_ready: bool, now: Instant, deadline: Instant) -> bool {
+    frame_ready || now >= deadline
+}
+
+/// The P indicator belongs to a deliberate pause: not while a media switch
+/// holds its first frame, and not at the end of a file.
+fn shows_pause_indicator(pending_autoplay: bool, idle: bool, paused: bool) -> bool {
+    !pending_autoplay && !idle && paused
+}
+
 const ZOOM_STEP: f64 = 1.25;
 /// Bounds of the zoom factor (1.0 = fit).
 const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
@@ -274,6 +291,7 @@ impl VidCraftApp {
             last_video_rect: None,
             last_video_width: None,
             pause_indicator: Default::default(),
+            pending_autoplay: None,
             scrub_resume: None,
             chapters: Vec::new(),
             resume_offer: None,
@@ -383,9 +401,12 @@ impl VidCraftApp {
                 self.playlist.set_current_index(Some(index));
                 self.playlist_order
                     .on_current_changed(index as i32, self.playlist.len() as i32);
-                if let Err(status) = self.player.play() {
-                    self.notify_error(status.message());
-                }
+                // Hold the first frame before starting: unpausing right after
+                // loadfile played audio before the picture and skipped the
+                // first frames. Released in update() once a frame is ready
+                // (or after AUTOPLAY_WAIT); an explicit play/pause wins.
+                let _ = self.player.pause();
+                self.pending_autoplay = Some(Instant::now() + AUTOPLAY_WAIT);
                 if self.recent_files.add(&path) {
                     self.persist_recent();
                 }
@@ -1060,6 +1081,7 @@ impl VidCraftApp {
             // PV_PAUSE applies once the startup file is loaded.
             if self.pause_at_startup {
                 self.pause_at_startup = false;
+                self.pending_autoplay = None;
                 let _ = self.player.pause();
             }
         }
@@ -1263,6 +1285,11 @@ impl VidCraftApp {
         if !self.storyboard_pending {
             return;
         }
+        // Start the storyboard once the new video actually plays: an ffprobe
+        // spawn and a cache load must not compete with the switch.
+        if self.pending_autoplay.is_some() {
+            return;
+        }
         let duration = self.player.duration();
         if duration <= 0.0 {
             return;
@@ -1360,6 +1387,8 @@ impl VidCraftApp {
             return;
         }
         let _ = self.player.toggle_play_pause();
+        // An explicit toggle wins over the held first frame.
+        self.pending_autoplay = None;
     }
 
     /// Relative seek accumulated from the newest pending target, so quick
@@ -1714,6 +1743,8 @@ impl VidCraftApp {
         match gesture {
             Gesture::TogglePlayPause => {
                 let _ = self.player.toggle_play_pause();
+                // An explicit toggle wins over the held first frame.
+                self.pending_autoplay = None;
             }
             Gesture::ToggleFullscreen => {
                 let current = self.checkables.get("video.fullscreen").unwrap_or(false);
@@ -1774,9 +1805,32 @@ impl eframe::App for VidCraftApp {
                 events_time.as_micros(),
             );
         }
-        // Center play indicator: zooms in while paused, out when resuming.
-        self.pause_indicator
-            .update(now, self.player.state() == PlaybackState::Playing);
+        // Release the held first frame of a media switch: start as soon as a
+        // frame is ready, or after the deadline so a broken file cannot
+        // leave playback paused forever.
+        if let Some(deadline) = self.pending_autoplay {
+            let frame_ready = self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.take_update());
+            if frame_ready {
+                ui.ctx().request_repaint();
+            }
+            if autoplay_ready(frame_ready, now, deadline) {
+                self.pending_autoplay = None;
+                let _ = self.player.play();
+            }
+        }
+        // Center play indicator: only a deliberate pause, never a media
+        // transition or the end of a file.
+        self.pause_indicator.update(
+            now,
+            !shows_pause_indicator(
+                self.pending_autoplay.is_some(),
+                self.player.idle_active(),
+                self.player.state() == PlaybackState::Paused,
+            ),
+        );
         if self.pause_indicator.is_animating() {
             ui.ctx().request_repaint();
         }
@@ -2475,6 +2529,26 @@ mod tests {
         assert!(!storyboard_reusable(Some(&key), Some("/media/other.mkv")));
         assert!(!storyboard_reusable(None, Some("/media/some-video.mkv")));
         assert!(!storyboard_reusable(Some(&key), None));
+    }
+
+    #[test]
+    fn the_first_frame_is_released_by_a_frame_or_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + AUTOPLAY_WAIT;
+        assert!(!autoplay_ready(false, start, deadline));
+        assert!(autoplay_ready(true, start, deadline));
+        assert!(autoplay_ready(false, deadline, deadline));
+    }
+
+    #[test]
+    fn the_pause_indicator_ignores_transitions_and_the_end() {
+        // A deliberate pause is shown.
+        assert!(shows_pause_indicator(false, false, true));
+        // The held first frame of a media switch is not.
+        assert!(!shows_pause_indicator(true, false, true));
+        // Playing or ended: not shown.
+        assert!(!shows_pause_indicator(false, false, false));
+        assert!(!shows_pause_indicator(false, true, true));
     }
 
     #[test]
