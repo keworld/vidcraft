@@ -104,6 +104,9 @@ pub struct VidCraftApp {
     seek_queue: seek_bar::SeekQueue,
     /// Video surface rect of the last frame (tooltip miniature sizing).
     last_video_rect: Option<egui::Rect>,
+    /// Width of the video area last frame: a change while the pointer is down
+    /// means the user is dragging a panel edge.
+    last_video_width: Option<f32>,
     /// Play state before a cursor drag paused the file (`Some` while dragging).
     scrub_resume: Option<bool>,
     chapters: Vec<Chapter>,
@@ -261,6 +264,7 @@ impl VidCraftApp {
             seek_bar: seek_bar::SeekBarState::default(),
             seek_queue: seek_bar::SeekQueue::default(),
             last_video_rect: None,
+            last_video_width: None,
             scrub_resume: None,
             chapters: Vec::new(),
             resume_offer: None,
@@ -1716,13 +1720,26 @@ impl eframe::App for VidCraftApp {
         // mpv events update position/duration/pause/end state; drain them
         // before anything reads the player.
         let events_start = Instant::now();
+        let player_started = Instant::now();
         if self.player.process_events() {
             ui.ctx().request_repaint();
         }
+        let player_us = player_started.elapsed().as_micros();
         // Thumbnail decoder results arrive asynchronously.
         // Storyboard frames arrive from ffmpeg; upload a bounded number.
+        let poll_started = Instant::now();
         self.storyboard.poll();
+        let poll_us = poll_started.elapsed().as_micros();
         let mut events_time = events_start.elapsed();
+        if std::env::var_os("PV_PLAYLIST_PROBE").is_some() {
+            eprintln!(
+                "APP pass={} player_us={} poll_us={} events_us={}",
+                ui.ctx().cumulative_pass_nr(),
+                player_us,
+                poll_us,
+                events_time.as_micros(),
+            );
+        }
         // A new file was loaded: apply its saved subtitle choice, delay and
         // encoding, then resolve the default track.
         let generation = self.player.file_generation();
@@ -1863,7 +1880,9 @@ impl eframe::App for VidCraftApp {
             } else {
                 egui::Panel::right("playlist")
                     .default_size(260.0)
-                    .min_size(200.0)
+                    // Never narrower than the action button row: it must stay
+                    // on one line (measured by the panel itself).
+                    .min_size(self.playlist_panel.min_width)
                     .resizable(true)
             };
             panel.show(ui, |ui| {
@@ -1928,11 +1947,33 @@ impl eframe::App for VidCraftApp {
                         });
                         crate::ui::video_surface::paint_thumbnail(ui, texture, picture)
                     }
-                    None => crate::ui::video_surface::paint_video(
-                        ui,
-                        self.renderer.as_ref().map(|r| r.handle()),
-                        self.perf.as_ref().map(|perf| perf.video_timer()),
-                    ),
+                    None => {
+                        // While the user drags a panel edge, mpv keeps its
+                        // render size and the frame is scaled instead: mpv
+                        // reconfigures its output on every size change, which
+                        // was the remaining 64-140 ms stall.
+                        let video_width = ui.max_rect().width();
+                        let pointer_down = ui.input(|input| input.pointer.any_down());
+                        let resizing =
+                            is_resizing(pointer_down, self.last_video_width, video_width);
+                        self.last_video_width = Some(video_width);
+                        let resize = resizing.then(|| crate::player::renderer::Resize {
+                            margins: self.player.video_picture().map(|picture| {
+                                (
+                                    picture.margin_top as i32,
+                                    picture.margin_bottom as i32,
+                                    picture.margin_left as i32,
+                                    picture.margin_right as i32,
+                                )
+                            }),
+                        });
+                        crate::ui::video_surface::paint_video(
+                            ui,
+                            self.renderer.as_ref().map(|r| r.handle()),
+                            self.perf.as_ref().map(|perf| perf.video_timer()),
+                            resize,
+                        )
+                    }
                 }
                 // Capture input now; the gesture filter needs the final
                 // control-panel rect, known only after every panel is drawn.
@@ -2215,6 +2256,11 @@ fn storyboard_reusable(storyboard_key: Option<&str>, media_path: Option<&str>) -
     }
 }
 
+/// A panel-edge drag: the video area changed while the pointer is down.
+fn is_resizing(pointer_down: bool, last_width: Option<f32>, width: f32) -> bool {
+    pointer_down && last_width.is_some_and(|last| (last - width).abs() > 0.5)
+}
+
 /// Playlist entry to reload when an action needs a loaded file again
 /// (`current`, else the first entry), or None when idle with nothing to play.
 fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Option<usize> {
@@ -2345,6 +2391,15 @@ mod tests {
         assert!(!storyboard_reusable(Some(&key), Some("/media/other.mkv")));
         assert!(!storyboard_reusable(None, Some("/media/some-video.mkv")));
         assert!(!storyboard_reusable(Some(&key), None));
+    }
+
+    #[test]
+    fn resizing_needs_a_width_change_while_pressed() {
+        assert!(is_resizing(true, Some(900.0), 850.0));
+        assert!(!is_resizing(false, Some(900.0), 850.0));
+        // Sub-pixel jitter is not a resize.
+        assert!(!is_resizing(true, Some(900.0), 900.2));
+        assert!(!is_resizing(true, None, 900.0));
     }
 
     #[test]

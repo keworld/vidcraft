@@ -150,10 +150,14 @@ pub fn event_hits_video(
 /// Paint the mpv video as an underlay inside the given Ui. egui paints its
 /// chrome afterwards, on top. `video_timer`, when present, records the paint
 /// callback duration for the performance harness.
+/// `resize` is set while a panel edge is dragged: mpv keeps its render size
+/// (reconfiguration stalls) and the frame is scaled into the changing area,
+/// with the picture mapped to where it would be at the new size.
 pub fn paint_video(
     ui: &mut egui::Ui,
     renderer: Option<RenderHandle>,
     video_timer: Option<Arc<crate::perf::VideoTimer>>,
+    resize: Option<crate::player::renderer::Resize>,
 ) {
     let Some(handle) = renderer else {
         // Do NOT use centered_and_justified here: it consumes the whole Ui
@@ -162,6 +166,9 @@ pub fn paint_video(
         return;
     };
     let rect = ui.max_rect();
+    // The letterbox must be black, not the panel color: while resizing the
+    // blit only covers the picture, never the whole area.
+    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
     let callback = egui_glow::CallbackFn::new(move |info, painter| {
         let started = video_timer.as_ref().map(|_| Instant::now());
         let scale = info.pixels_per_point;
@@ -171,7 +178,16 @@ pub fn paint_video(
         let h = (info.viewport.height() * scale).round().max(1.0) as i32;
         // GL's origin is bottom-left.
         let y = info.screen_size_px[1] as i32 - (top + h);
-        let _ = handle.render(painter.gl(), x, y, w, h);
+        let _ = handle.render(
+            painter.gl(),
+            crate::player::renderer::VideoRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            resize,
+        );
         if let (Some(timer), Some(started)) = (&video_timer, started) {
             timer.store(started.elapsed());
         }

@@ -114,6 +114,72 @@ fn needs_render(has_frame: bool, rendered: (i32, i32), requested: (i32, i32)) ->
     has_frame || rendered != requested
 }
 
+/// One blit: source rect in the offscreen FBO, destination in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Blit {
+    source: (i32, i32, i32, i32),
+    destination: (i32, i32, i32, i32),
+}
+
+/// Blit that shows a `rendered` frame inside `viewport` without distortion.
+/// At equal sizes it is the exact flip blit. While resizing, `margins`
+/// (top, bottom, left, right: mpv's picture rect inside the FBO) maps the
+/// picture to where it would be at the new size - so it keeps scaling
+/// continuously in both directions instead of being locked to the old
+/// frame's letterbox. Without margins the whole frame is fitted uniformly.
+fn resize_blit(
+    rendered: (i32, i32),
+    viewport: (i32, i32, i32, i32),
+    margins: Option<(i32, i32, i32, i32)>,
+) -> Blit {
+    let (rendered_width, rendered_height) = rendered;
+    let (x, y, width, height) = viewport;
+    let Some((margin_top, margin_bottom, margin_left, margin_right)) = margins
+        .filter(|_| (rendered_width, rendered_height) != (width, height))
+    else {
+        // Exact size, or no picture info: uniformly fit the whole frame.
+        let scale = (width as f32 / rendered_width as f32)
+            .min(height as f32 / rendered_height as f32);
+        let destination_width = (rendered_width as f32 * scale).round() as i32;
+        let destination_height = (rendered_height as f32 * scale).round() as i32;
+        let left = x + (width - destination_width) / 2;
+        let top = y + (height - destination_height) / 2;
+        return Blit {
+            // FBO is bottom-up: flip while copying.
+            source: (0, rendered_height, rendered_width, 0),
+            destination: (
+                left,
+                top,
+                left + destination_width,
+                top + destination_height,
+            ),
+        };
+    };
+    let picture_width = (rendered_width - margin_left - margin_right).max(1);
+    let picture_height = (rendered_height - margin_top - margin_bottom).max(1);
+    let scale = (width as f32 / picture_width as f32)
+        .min(height as f32 / picture_height as f32);
+    let destination_width = (picture_width as f32 * scale).round() as i32;
+    let destination_height = (picture_height as f32 * scale).round() as i32;
+    let left = x + (width - destination_width) / 2;
+    let top = y + (height - destination_height) / 2;
+    Blit {
+        // Picture rect, flipped: GL y of the top edge is rh - margin_top.
+        source: (
+            margin_left,
+            rendered_height - margin_top,
+            rendered_width - margin_right,
+            margin_bottom,
+        ),
+        destination: (
+            left,
+            top,
+            left + destination_width,
+            top + destination_height,
+        ),
+    }
+}
+
 /// Allocation granularity: a resize drag changes the video area every frame,
 /// and recreating the texture/framebuffer each time was a visible hitch.
 const OFFSCREEN_STEP: i32 = 256;
@@ -133,6 +199,24 @@ pub struct Renderer {
     offscreen: Arc<Mutex<Option<Offscreen>>>,
 }
 
+/// Destination of the video inside the window framebuffer, in physical
+/// pixels with a bottom-left origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Set while a panel edge is dragged: mpv keeps its render size and the
+/// frame is scaled into the new area. `margins` is mpv's picture rect
+/// (top, bottom, left, right) inside the FBO, when known.
+#[derive(Debug, Clone, Copy)]
+pub struct Resize {
+    pub margins: Option<(i32, i32, i32, i32)>,
+}
+
 /// Cloneable, Send+Sync handle for use inside an egui PaintCallback.
 #[derive(Clone)]
 pub struct RenderHandle {
@@ -143,49 +227,71 @@ pub struct RenderHandle {
 impl RenderHandle {
     /// Render the current mpv frame into the window framebuffer viewport
     /// (x, y, w, h), with a bottom-left origin.
+    ///
+    /// `resizing` is set while the user drags a panel edge. mpv reconfigures
+    /// its video output on every size change (measured 64-140 ms stalls), so
+    /// during a drag it keeps rendering at its current size and the result is
+    /// blitted with a uniform scale into the new viewport (aspect preserved,
+    /// slightly soft). The exact size is restored once the drag ends.
     pub fn render(
         &self,
         gl: &glow::Context,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
+        target: VideoRect,
+        resize: Option<Resize>,
     ) -> Result<(), Status> {
+        let VideoRect { x, y, width: w, height: h } = target;
         if w <= 0 || h <= 0 {
             return Ok(());
         }
+        let resizing = resize.is_some();
+        let margins = resize.and_then(|resize| resize.margins);
         let mut slot = self
             .offscreen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let offscreen = ensure_offscreen(gl, &mut slot, w, h)?;
+        // Keep mpv's render size stable during a drag (its last valid one).
+        let render_size = if resizing {
+            match slot.as_ref().map(|offscreen| offscreen.rendered) {
+                Some(rendered) if rendered.0 > 0 && rendered.1 > 0 => rendered,
+                _ => (w, h),
+            }
+        } else {
+            (w, h)
+        };
+        let offscreen = ensure_offscreen(gl, &mut slot, render_size.0, render_size.1)?;
         let pending_frame = unsafe {
             mpv::mpv_render_context_update(self.ctx_addr as *mut c_void)
                 & mpv::MPV_RENDER_UPDATE_FRAME
                 != 0
         };
-        if needs_render(pending_frame, offscreen.rendered, (w, h)) {
-            render_context(self.ctx_addr as *mut c_void, offscreen.fbo, w, h)?;
+        if needs_render(pending_frame, offscreen.rendered, render_size) {
+            render_context(
+                self.ctx_addr as *mut c_void,
+                offscreen.fbo,
+                render_size.0,
+                render_size.1,
+            )?;
             if let Some(stored) = slot.as_mut() {
-                stored.rendered = (w, h);
+                stored.rendered = render_size;
             }
         }
+        let blit = resize_blit(render_size, (x, y, w, h), margins);
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(offscreen.fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
             // The mpv FBO is stored bottom-up relative to the window, so the
             // blit flips it while copying (video and OSD together).
             gl.blit_framebuffer(
-                0,
-                h,
-                w,
-                0,
-                x,
-                y,
-                x + w,
-                y + h,
+                blit.source.0,
+                blit.source.1,
+                blit.source.2,
+                blit.source.3,
+                blit.destination.0,
+                blit.destination.1,
+                blit.destination.2,
+                blit.destination.3,
                 glow::COLOR_BUFFER_BIT,
-                glow::NEAREST,
+                glow::LINEAR,
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
@@ -393,6 +499,31 @@ mod tests {
             mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
         );
         assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
+    }
+
+    #[test]
+    fn resize_blits_map_the_picture_into_the_new_area() {
+        // Exact size: the plain flip blit (margins are irrelevant).
+        assert_eq!(
+            resize_blit((900, 555), (10, 20, 900, 555), Some((24, 25, 0, 0))),
+            Blit {
+                source: (0, 555, 900, 0),
+                destination: (10, 20, 910, 575),
+            }
+        );
+        // 16:9 picture (640x360) inside a 640x480 FBO, wider viewport.
+        let margins = Some((60, 60, 0, 0));
+        let blit = resize_blit((640, 480), (0, 0, 800, 480), margins);
+        assert_eq!(blit.source, (0, 420, 640, 60));
+        assert_eq!(blit.destination, (0, 15, 800, 465));
+        // Growing further keeps scaling the picture instead of locking it to
+        // the old frame's height.
+        let wider = resize_blit((640, 480), (0, 0, 900, 480), margins);
+        assert!(wider.destination.2 - wider.destination.0 > 800);
+        // Without picture info, the whole frame is fitted uniformly.
+        let fallback = resize_blit((320, 180), (0, 0, 160, 500), None);
+        assert_eq!(fallback.destination.2 - fallback.destination.0, 160);
+        assert_eq!(fallback.destination.3 - fallback.destination.1, 90);
     }
 
     #[test]

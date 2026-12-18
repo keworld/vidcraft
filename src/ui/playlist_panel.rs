@@ -18,6 +18,11 @@ const CAPTION_HEIGHT: f32 = 18.0;
 const IMAGE_ASPECT: f32 = 16.0 / 9.0;
 /// Preview textures kept on the GPU (VRAM is the limit, not data).
 const PREVIEW_TEXTURES: usize = 64;
+/// Time budget for new caption layouts per frame. A column change exposes a
+/// batch of new cells at once; laying all of them out in one frame was a
+/// 20-30 ms spike. A time budget adapts to debug/release, and at least one
+/// caption is always laid out so progress never stops.
+const CAPTION_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Requests the app handles after the panel ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,13 +50,16 @@ pub struct PlaylistPanelState {
     pub sort_ascending: bool,
     /// Collapsed to a narrow strip on the right edge (toggle button).
     pub collapsed: bool,
+    /// Narrowest width that still fits the action button row on one line
+    /// (measured from the drawn row, applied by the app's panel).
+    pub min_width: f32,
     /// Preview textures of the grid (bounded LRU).
     textures: crate::ui::file_preview::ThumbnailCache,
     /// Filtered indices, valid for the stored (filter, playlist revision).
     visible_cache: Option<(String, u64, std::rc::Rc<Vec<usize>>)>,
-    /// Elided captions by (item id, width bucket): resizing re-measures only
-    /// when the bucket changes.
-    captions: std::collections::HashMap<(u64, u32), String>,
+    /// Laid-out captions by (item id, width bucket, current): resizing
+    /// re-measures only when one of them changes.
+    captions: std::collections::HashMap<(u64, u32, bool), std::sync::Arc<egui::Galley>>,
 }
 
 impl Default for PlaylistPanelState {
@@ -62,6 +70,7 @@ impl Default for PlaylistPanelState {
             sort_mode: SortMode::Name,
             sort_ascending: true,
             collapsed: false,
+            min_width: 200.0,
             textures: crate::ui::file_preview::ThumbnailCache::new(PREVIEW_TEXTURES),
             visible_cache: None,
             captions: std::collections::HashMap::new(),
@@ -146,28 +155,28 @@ fn grid_drop_target(cells: &[(usize, egui::Rect)], pointer: egui::Pos2) -> usize
     cells.last().map_or(0, |(index, _)| index + 1)
 }
 
-/// Shorten `text` with an ellipsis so it fits `max_width` in `font`.
-fn elide(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
-    let width = |candidate: &str| {
-        ui.ctx().fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(candidate.to_owned(), font.clone(), egui::Color32::WHITE)
-                .size()
-                .x
-        })
-    };
-    if width(text) <= max_width {
-        return text.to_string();
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let candidate = format!("{}…", chars.iter().collect::<String>());
-        if width(&candidate) <= max_width {
-            return candidate;
-        }
-    }
-    "…".to_string()
+/// One-row caption, truncated with an ellipsis by egui itself: a single
+/// layout per caption (cached by the caller) instead of re-measuring every
+/// prefix.
+fn caption_galley(
+    ctx: &egui::Context,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    ctx.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
 /// Draw the playlist dock inside the given UI.
@@ -177,6 +186,9 @@ pub fn playlist_panel(
     order: &mut PlaybackOrder,
     state: &mut PlaylistPanelState,
 ) -> Vec<PlaylistRequest> {
+    let probe_started = std::time::Instant::now();
+    // Frame margins: the difference between the panel rect and its content.
+    let outer_margin = (ui.max_rect().width() - ui.available_width()).max(0.0);
     let mut requests = Vec::new();
 
     // Collapsed to a strip: only the expand button remains.
@@ -204,7 +216,9 @@ pub fn playlist_panel(
         });
     });
 
-    ui.horizontal_wrapped(|ui| {
+    // Plain horizontal: the app's panel never goes below `min_width`, so the
+    // row never needs to wrap - and its natural width is what sets that min.
+    let actions_row = ui.horizontal(|ui| {
         if crate::ui::icons::icon_button(
             ui,
             repeat_icon(order.repeat_mode()),
@@ -264,6 +278,9 @@ pub fn playlist_panel(
             requests.push(PlaylistRequest::Load);
         }
     });
+    // The app's panel uses this as its minimum: the row always fits on one
+    // line, so the dock can only get as narrow as the row itself.
+    state.min_width = actions_row.response.rect.width() + outer_margin;
 
     ui.add(
         egui::TextEdit::singleline(&mut state.filter)
@@ -293,6 +310,9 @@ pub fn playlist_panel(
     if state.captions.len() > 2048 {
         state.captions.clear();
     }
+    // Spread the cost of newly exposed captions over frames instead of
+    // paying for all of them in one.
+    let caption_deadline = std::time::Instant::now() + CAPTION_BUDGET;
     let mut cells: Vec<(usize, egui::Rect)> = Vec::new();
     let mut play: Option<usize> = None;
     let mut remove: Option<usize> = None;
@@ -313,6 +333,10 @@ pub fn playlist_panel(
         .textures
         .reserve(preview_capacity(columns, list_height, height));
     let rows = visible.len().div_ceil(columns);
+    // Probe sub-timers: where a resize frame spends its time.
+    let mut texture_us = 0u128;
+    let mut elide_us = 0u128;
+    let grid_started = std::time::Instant::now();
     let (_, dropped) = ui
         .allocate_ui(egui::Vec2::new(ui.available_width(), list_height), |ui| {
             ui.dnd_drop_zone::<usize, _>(egui::Frame::NONE, |ui| {
@@ -372,10 +396,13 @@ pub fn playlist_panel(
                                         rect.min,
                                         egui::vec2(rect.width(), image_height()),
                                     );
-                                    match state.textures.texture(
+                                    let texture_started = std::time::Instant::now();
+                                    let texture = state.textures.texture(
                                         ui.ctx(),
                                         std::path::Path::new(&item.path),
-                                    ) {
+                                    );
+                                    texture_us += texture_started.elapsed().as_micros();
+                                    match texture {
                                         Some(texture) => {
                                             let fitted = crate::ui::video_surface::fit_contain(
                                                 image_rect.shrink(2.0),
@@ -427,20 +454,44 @@ pub fn playlist_panel(
                                     // 16 px buckets: a resize drag re-measures
                                     // four times less often than at 4 px.
                                     let bucket = (rect.width() / 16.0) as u32;
-                                    let caption = state
-                                        .captions
-                                        .entry((item.id, bucket))
-                                        .or_insert_with(|| {
-                                            elide(ui, &item.title, &font, rect.width() - 4.0)
-                                        })
-                                        .clone();
-                                    ui.painter().text(
-                                        egui::pos2(rect.center().x, image_rect.bottom() + 2.0),
-                                        egui::Align2::CENTER_TOP,
-                                        caption,
-                                        font,
-                                        color,
-                                    );
+                                    let caption_started = std::time::Instant::now();
+                                    let key = (item.id, bucket, current == Some(index));
+                                    let caption = match state.captions.get(&key) {
+                                        Some(cached) => Some(cached.clone()),
+                                        None if std::time::Instant::now() < caption_deadline => {
+                                            Some(
+                                                state
+                                                    .captions
+                                                    .entry(key)
+                                                    .or_insert_with(|| {
+                                                        caption_galley(
+                                                            ui.ctx(),
+                                                            &item.title,
+                                                            font.clone(),
+                                                            color,
+                                                            rect.width() - 4.0,
+                                                        )
+                                                    })
+                                                    .clone(),
+                                            )
+                                        }
+                                        None => {
+                                            // Over budget: draw it next frame.
+                                            ui.ctx().request_repaint();
+                                            None
+                                        }
+                                    };
+                                    elide_us += caption_started.elapsed().as_micros();
+                                    if let Some(caption) = caption {
+                                        ui.painter().galley(
+                                            egui::pos2(
+                                                rect.center().x - caption.size().x / 2.0,
+                                                image_rect.bottom() + 2.0,
+                                            ),
+                                            caption,
+                                            color,
+                                        );
+                                    }
                                     if response.clicked() {
                                         state.selected = Some(index);
                                     }
@@ -470,6 +521,7 @@ pub fn playlist_panel(
             })
         })
         .inner;
+    let grid_us = grid_started.elapsed().as_micros();
 
     if let Some(from) = dropped.map(|index| *index) {
         if let Some(pointer) = ui.ctx().pointer_interact_pos() {
@@ -503,6 +555,24 @@ pub fn playlist_panel(
         .small()
         .color(ui.visuals().weak_text_color()),
     );
+
+    if std::env::var_os("PV_PLAYLIST_PROBE").is_some() {
+        // One line per frame: join by `pass` with the PV_PERF_LOG CSV.
+        eprintln!(
+            "PLAYLIST pass={} us={} width={:.1} cols={} rows={} visible={} down={} grid_us={} texture_us={} elide_us={} {}",
+            ui.ctx().cumulative_pass_nr(),
+            probe_started.elapsed().as_micros(),
+            grid_width,
+            columns,
+            rows,
+            visible.len(),
+            ui.input(|input| input.pointer.any_down()),
+            grid_us,
+            texture_us,
+            elide_us,
+            state.textures.probe_stats(),
+        );
+    }
 
     requests
 }
@@ -547,6 +617,37 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn the_minimum_width_fits_the_action_row_on_one_line() {
+        let ctx = egui::Context::default();
+        let mut playlist = Playlist::new();
+        playlist.append_item("/media/a.mp4", "", None);
+        let mut order = PlaybackOrder::new(1);
+        let mut state = PlaylistPanelState::default();
+        let mut run = |state: &mut PlaylistPanelState, width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(width);
+                ui.set_height(600.0);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, state);
+            });
+            output.textures_delta.clear();
+        };
+        run(&mut state, 900.0);
+        let min = state.min_width;
+        assert!(min > 100.0, "min = {min}");
+        // At exactly the minimum the row still fits: the measurement is
+        // stable instead of shrinking (a wrap would make it smaller).
+        run(&mut state, min);
+        assert_eq!(state.min_width, min);
     }
 
     #[test]
