@@ -63,6 +63,64 @@ impl FilePreview {
     }
 }
 
+/// Bounded LRU of preview textures. VRAM is the limit, not RAM: the playlist
+/// grid only needs the visible cells and recent history.
+pub struct ThumbnailCache {
+    entries: std::collections::HashMap<PathBuf, TextureHandle>,
+    order: std::collections::VecDeque<PathBuf>,
+    capacity: usize,
+}
+
+impl ThumbnailCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: Default::default(),
+            order: Default::default(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// The file's poster texture, decoded from Dolphin's cache on first use.
+    pub fn texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
+        if let Some(texture) = self.entries.get(path) {
+            let texture = texture.clone();
+            self.touch(path);
+            return Some(texture);
+        }
+        let texture = load_preview(ctx, path)?;
+        self.entries.insert(path.to_path_buf(), texture.clone());
+        self.order.push_back(path.to_path_buf());
+        while self.order.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        Some(texture)
+    }
+
+    fn touch(&mut self, path: &Path) {
+        if let Some(index) = self.order.iter().position(|entry| entry == path) {
+            self.order.remove(index);
+        }
+        self.order.push_back(path.to_path_buf());
+    }
+}
+
+impl Default for ThumbnailCache {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl std::fmt::Debug for ThumbnailCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThumbnailCache")
+            .field("entries", &self.entries.len())
+            .field("capacity", &self.capacity)
+            .finish()
+    }
+}
+
 fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())

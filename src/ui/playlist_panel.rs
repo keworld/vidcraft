@@ -1,5 +1,5 @@
-//! Playlist dock (port of `PlaylistView`): list with filter, sort menu,
-//! repeat cycle, add/remove/clear/save/load and drag reorder.
+//! Playlist dock (port of `PlaylistView`): preview grid with filter, sort
+//! menu, repeat cycle, add/remove/clear/save/load and drag reorder.
 //!
 //! The panel owns view state and mutates the model directly; requests that
 //! need the app (playback, file dialogs, persistence) are returned.
@@ -9,8 +9,15 @@ use egui;
 use crate::playlist::order::{PlaybackOrder, RepeatMode};
 use crate::playlist::{Playlist, SortMode};
 
-/// Height of one playlist row.
-const ROW_HEIGHT: f32 = 20.0;
+/// Grid metrics: cells are at least this wide, previews keep 16:9 and the
+/// caption sits below. Resizing the dock only changes how many cells fit and
+/// how large they are.
+const MIN_CELL_WIDTH: f32 = 96.0;
+const CELL_SPACING: f32 = 6.0;
+const CAPTION_HEIGHT: f32 = 18.0;
+const IMAGE_ASPECT: f32 = 16.0 / 9.0;
+/// Preview textures kept on the GPU (VRAM is the limit, not data).
+const PREVIEW_TEXTURES: usize = 64;
 
 /// Requests the app handles after the panel ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +45,8 @@ pub struct PlaylistPanelState {
     pub sort_ascending: bool,
     /// Collapsed to a narrow strip on the right edge (toggle button).
     pub collapsed: bool,
+    /// Preview textures of the grid (bounded LRU).
+    textures: crate::ui::file_preview::ThumbnailCache,
 }
 
 impl Default for PlaylistPanelState {
@@ -48,6 +57,7 @@ impl Default for PlaylistPanelState {
             sort_mode: SortMode::Name,
             sort_ascending: true,
             collapsed: false,
+            textures: crate::ui::file_preview::ThumbnailCache::new(PREVIEW_TEXTURES),
         }
     }
 }
@@ -89,15 +99,66 @@ fn matches_filter(playlist: &Playlist, index: usize, filter: &str) -> bool {
     item.title.to_lowercase().contains(&needle) || item.path.to_lowercase().contains(&needle)
 }
 
-/// Insertion index for a drag at `pointer_y`, given only the laid-out rows.
-/// With virtualization these are the visible rows, so below them the target
-/// is the row after the last visible one, not the playlist length.
-fn drop_target(row_rects: &[(usize, egui::Rect)], pointer_y: f32) -> usize {
-    row_rects
-        .iter()
-        .find(|(_, rect)| pointer_y < rect.center().y)
-        .map(|(index, _)| *index)
-        .unwrap_or_else(|| row_rects.last().map_or(0, |(index, _)| index + 1))
+/// Columns that fit in `width` (at least one).
+fn grid_columns(width: f32) -> usize {
+    (((width + CELL_SPACING) / (MIN_CELL_WIDTH + CELL_SPACING)).floor() as usize).max(1)
+}
+
+/// One cell's width: the available width split evenly between columns.
+fn cell_width(width: f32, columns: usize) -> f32 {
+    let columns = columns.max(1);
+    ((width - CELL_SPACING * (columns - 1) as f32) / columns as f32).max(1.0)
+}
+
+/// Preview height of a cell (the caption is added below it).
+fn image_height(cell_width: f32) -> f32 {
+    (cell_width / IMAGE_ASPECT).max(24.0)
+}
+
+/// Full cell height: preview + caption.
+fn cell_height(cell_width: f32) -> f32 {
+    image_height(cell_width) + CAPTION_HEIGHT
+}
+
+/// Insertion index for a drag over the visible grid: before/after the cell
+/// under the pointer depending on its half, else after the last visible one.
+/// Virtualization means below the grid the target is after the last cell, not
+/// the playlist length.
+fn grid_drop_target(cells: &[(usize, egui::Rect)], pointer: egui::Pos2) -> usize {
+    for (index, rect) in cells {
+        if rect.contains(pointer) {
+            return if pointer.x < rect.center().x {
+                *index
+            } else {
+                index + 1
+            };
+        }
+    }
+    cells.last().map_or(0, |(index, _)| index + 1)
+}
+
+/// Shorten `text` with an ellipsis so it fits `max_width` in `font`.
+fn elide(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
+    let width = |candidate: &str| {
+        ui.ctx().fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(candidate.to_owned(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if width(text) <= max_width {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate = format!("{}…", chars.iter().collect::<String>());
+        if width(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_string()
 }
 
 /// Draw the playlist dock inside the given UI.
@@ -205,7 +266,7 @@ pub fn playlist_panel(
     let visible: Vec<usize> = (0..playlist.len())
         .filter(|index| matches_filter(playlist, *index, &state.filter))
         .collect();
-    let mut row_rects: Vec<(usize, egui::Rect)> = Vec::new();
+    let mut cells: Vec<(usize, egui::Rect)> = Vec::new();
     let mut play: Option<usize> = None;
     let mut remove: Option<usize> = None;
 
@@ -213,12 +274,19 @@ pub fn playlist_panel(
     // overflowing panel would push its separator into the control panel).
     let footer_height = 32.0;
     let list_height = (ui.available_height() - footer_height).max(40.0);
+    // Columns and cell size follow the width: resizing re-arranges the grid
+    // and scales the previews. The small reserve is for the scrollbar.
+    let grid_width = (ui.available_width() - 10.0).max(1.0);
+    let columns = grid_columns(grid_width);
+    let width = cell_width(grid_width, columns);
+    let height = cell_height(width);
+    let rows = visible.len().div_ceil(columns);
     let (_, dropped) = ui
         .allocate_ui(egui::Vec2::new(ui.available_width(), list_height), |ui| {
             ui.dnd_drop_zone::<usize, _>(egui::Frame::NONE, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, row_range| {
+                    .show_rows(ui, height, rows, |ui, row_range| {
                         if visible.is_empty() {
                             ui.label(
                                 egui::RichText::new(if playlist.is_empty() {
@@ -233,72 +301,130 @@ pub fn playlist_panel(
                         // Only the rows inside the scroll viewport are laid
                         // out: a 10k-item playlist costs O(visible), not O(n).
                         for row in row_range {
-                            let index = visible[row];
-                            let Some(item) = playlist.item_at(index) else {
-                                continue;
-                            };
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), ROW_HEIGHT),
-                                egui::Sense::hover(),
-                            );
-                            let id = egui::Id::new(("playlist-item", item.id));
-                            // Click-and-drag: a click selects, a double click plays
-                            // and a drag reorders, with the normal cursor.
-                            let response = ui.interact(rect, id, egui::Sense::click_and_drag());
-                            response.dnd_set_drag_payload(index);
-                            if response.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2.0,
-                                    ui.visuals().widgets.hovered.weak_bg_fill,
-                                );
-                            }
-                            if state.selected == Some(index) {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2.0,
-                                    ui.visuals().selection.bg_fill.gamma_multiply(0.35),
-                                );
-                            }
-                            let color = if current == Some(index) {
-                                ui.visuals().selection.bg_fill
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            let font = if current == Some(index) {
-                                crate::fonts::semibold(12.5)
-                            } else {
-                                egui::FontId::proportional(12.5)
-                            };
-                            ui.painter().text(
-                                rect.left_center() + egui::vec2(6.0, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                &item.title,
-                                font,
-                                color,
-                            );
-                            if response.clicked() {
-                                state.selected = Some(index);
-                            }
-                            if response.double_clicked() {
-                                play = Some(index);
-                            }
-                            let path = item.path.clone();
-                            response.context_menu(|ui| {
-                                if ui.button("Play").clicked() {
-                                    play = Some(index);
-                                    ui.close();
-                                }
-                                if ui.button("Remove").clicked() {
-                                    remove = Some(index);
-                                    ui.close();
-                                }
-                                if ui.button("Copy path").clicked() {
-                                    ui.ctx().copy_text(path.clone());
-                                    ui.close();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = CELL_SPACING;
+                                for column in 0..columns {
+                                    let position = row * columns + column;
+                                    if position >= visible.len() {
+                                        break;
+                                    }
+                                    let index = visible[position];
+                                    let Some(item) = playlist.item_at(index) else {
+                                        continue;
+                                    };
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(width, height),
+                                        egui::Sense::hover(),
+                                    );
+                                    let id = egui::Id::new(("playlist-item", item.id));
+                                    // Click-and-drag: a click selects, a double
+                                    // click plays and a drag reorders.
+                                    let response =
+                                        ui.interact(rect, id, egui::Sense::click_and_drag());
+                                    response.dnd_set_drag_payload(index);
+                                    if response.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            3.0,
+                                            ui.visuals().widgets.hovered.weak_bg_fill,
+                                        );
+                                    }
+                                    if state.selected == Some(index) {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            3.0,
+                                            ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+                                        );
+                                    }
+                                    let image_rect = egui::Rect::from_min_size(
+                                        rect.min,
+                                        egui::vec2(rect.width(), image_height(width)),
+                                    );
+                                    match state.textures.texture(
+                                        ui.ctx(),
+                                        std::path::Path::new(&item.path),
+                                    ) {
+                                        Some(texture) => {
+                                            let fitted = crate::ui::video_surface::fit_contain(
+                                                image_rect.shrink(2.0),
+                                                texture.size_vec2(),
+                                            );
+                                            ui.painter().image(
+                                                texture.id(),
+                                                fitted,
+                                                egui::Rect::from_min_max(
+                                                    egui::Pos2::ZERO,
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                egui::Color32::WHITE,
+                                            );
+                                        }
+                                        None => {
+                                            let placeholder = image_rect.shrink(2.0);
+                                            ui.painter().rect_filled(
+                                                placeholder,
+                                                3.0,
+                                                ui.visuals().extreme_bg_color,
+                                            );
+                                            let center = placeholder.center();
+                                            let size =
+                                                (placeholder.height() * 0.12).clamp(3.0, 8.0);
+                                            ui.painter().add(
+                                                egui::Shape::convex_polygon(
+                                                    vec![
+                                                        center + egui::vec2(-size, -size),
+                                                        center + egui::vec2(-size, size),
+                                                        center + egui::vec2(size, 0.0),
+                                                    ],
+                                                    ui.visuals().weak_text_color(),
+                                                    egui::Stroke::NONE,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    let color = if current == Some(index) {
+                                        ui.visuals().selection.bg_fill
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    let font = if current == Some(index) {
+                                        crate::fonts::semibold(11.0)
+                                    } else {
+                                        egui::FontId::proportional(11.0)
+                                    };
+                                    let caption =
+                                        elide(ui, &item.title, &font, rect.width() - 4.0);
+                                    ui.painter().text(
+                                        egui::pos2(rect.center().x, image_rect.bottom() + 2.0),
+                                        egui::Align2::CENTER_TOP,
+                                        caption,
+                                        font,
+                                        color,
+                                    );
+                                    if response.clicked() {
+                                        state.selected = Some(index);
+                                    }
+                                    if response.double_clicked() {
+                                        play = Some(index);
+                                    }
+                                    let path = item.path.clone();
+                                    response.context_menu(|ui| {
+                                        if ui.button("Play").clicked() {
+                                            play = Some(index);
+                                            ui.close();
+                                        }
+                                        if ui.button("Remove").clicked() {
+                                            remove = Some(index);
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy path").clicked() {
+                                            ui.ctx().copy_text(path.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                    cells.push((index, rect));
                                 }
                             });
-                            row_rects.push((index, rect));
                         }
                     });
             })
@@ -307,7 +433,7 @@ pub fn playlist_panel(
 
     if let Some(from) = dropped.map(|index| *index) {
         if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-            let target = drop_target(&row_rects, pointer.y);
+            let target = grid_drop_target(&cells, pointer);
             if target != from && target != from + 1 {
                 let _ = playlist.move_rows(from, 1, target);
             }
@@ -390,18 +516,41 @@ mod tests {
     }
 
     #[test]
-    fn drop_target_uses_the_visible_rows() {
-        let row = |index: usize, y: f32| {
+    fn grid_columns_and_cell_size_follow_the_width() {
+        // Narrow: one column; wide: as many as fit.
+        assert_eq!(grid_columns(50.0), 1);
+        assert_eq!(grid_columns(200.0), 2);
+        let wide = 1000.0;
+        let columns = grid_columns(wide);
+        let cell = cell_width(wide, columns);
+        assert!(columns >= 9, "columns = {columns}");
+        // The row fills the width exactly.
+        assert!(
+            (columns as f32 * (cell + CELL_SPACING) - CELL_SPACING - wide).abs() < 0.01
+        );
+        // Wider cells mean taller previews (scaled), a fixed caption.
+        let narrow = cell_height(cell_width(200.0, grid_columns(200.0)));
+        let broad = cell_height(cell);
+        assert!(broad > narrow);
+        assert!((broad - image_height(cell) - CAPTION_HEIGHT).abs() < 1e-4);
+    }
+
+    #[test]
+    fn grid_drop_target_uses_cell_halves() {
+        let cell = |index: usize, x: f32, y: f32| {
             (
                 index,
-                egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(10.0, 20.0)),
+                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(100.0, 60.0)),
             )
         };
-        let rows = vec![row(100, 0.0), row(101, 20.0), row(102, 40.0)];
-        assert_eq!(drop_target(&rows, 5.0), 100);
-        assert_eq!(drop_target(&rows, 25.0), 101);
-        assert_eq!(drop_target(&rows, 100.0), 103);
-        assert_eq!(drop_target(&[], 10.0), 0);
+        let cells = vec![cell(10, 0.0, 0.0), cell(11, 106.0, 0.0), cell(12, 0.0, 66.0)];
+        // Left half inserts before the cell, right half after it.
+        assert_eq!(grid_drop_target(&cells, egui::pos2(10.0, 30.0)), 10);
+        assert_eq!(grid_drop_target(&cells, egui::pos2(90.0, 30.0)), 11);
+        assert_eq!(grid_drop_target(&cells, egui::pos2(180.0, 30.0)), 12);
+        // Outside the visible grid: after the last visible cell.
+        assert_eq!(grid_drop_target(&cells, egui::pos2(500.0, 500.0)), 13);
+        assert_eq!(grid_drop_target(&[], egui::pos2(1.0, 1.0)), 0);
     }
 
     /// Performance probe (Phase 10): lays out a 10 000-item playlist.
