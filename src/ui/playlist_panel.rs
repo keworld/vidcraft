@@ -9,10 +9,10 @@ use egui;
 use crate::playlist::order::{PlaybackOrder, RepeatMode};
 use crate::playlist::{Playlist, SortMode};
 
-/// Grid metrics: cells are at least this wide, previews keep 16:9 and the
-/// caption sits below. Resizing the dock only changes how many cells fit and
-/// how large they are.
-const MIN_CELL_WIDTH: f32 = 96.0;
+/// Grid metrics: every cell has this fixed width, previews keep 16:9 and the
+/// caption sits below. Resizing the dock only changes how many columns fit -
+/// images are never rescaled.
+const CELL_WIDTH: f32 = 112.0;
 const CELL_SPACING: f32 = 6.0;
 const CAPTION_HEIGHT: f32 = 18.0;
 const IMAGE_ASPECT: f32 = 16.0 / 9.0;
@@ -106,25 +106,20 @@ fn matches_filter(playlist: &Playlist, index: usize, filter: &str) -> bool {
     item.title.to_lowercase().contains(&needle) || item.path.to_lowercase().contains(&needle)
 }
 
-/// Columns that fit in `width` (at least one).
+/// Columns of fixed-width cells that fit in `width` (at least one). The only
+/// thing a resize changes.
 fn grid_columns(width: f32) -> usize {
-    (((width + CELL_SPACING) / (MIN_CELL_WIDTH + CELL_SPACING)).floor() as usize).max(1)
-}
-
-/// One cell's width: the available width split evenly between columns.
-fn cell_width(width: f32, columns: usize) -> f32 {
-    let columns = columns.max(1);
-    ((width - CELL_SPACING * (columns - 1) as f32) / columns as f32).max(1.0)
+    (((width + CELL_SPACING) / (CELL_WIDTH + CELL_SPACING)).floor() as usize).max(1)
 }
 
 /// Preview height of a cell (the caption is added below it).
-fn image_height(cell_width: f32) -> f32 {
-    (cell_width / IMAGE_ASPECT).max(24.0)
+fn image_height() -> f32 {
+    (CELL_WIDTH / IMAGE_ASPECT).max(24.0)
 }
 
-/// Full cell height: preview + caption.
-fn cell_height(cell_width: f32) -> f32 {
-    image_height(cell_width) + CAPTION_HEIGHT
+/// Full cell height: preview + caption. Constant.
+fn cell_height() -> f32 {
+    image_height() + CAPTION_HEIGHT
 }
 
 /// Preview textures to keep for a grid of `columns` x viewport rows, plus a
@@ -310,8 +305,8 @@ pub fn playlist_panel(
     // and scales the previews. The small reserve is for the scrollbar.
     let grid_width = (ui.available_width() - 10.0).max(1.0);
     let columns = grid_columns(grid_width);
-    let width = cell_width(grid_width, columns);
-    let height = cell_height(width);
+    // Fixed cell size: a resize only changes the column count.
+    let height = cell_height();
     // Keep every visible cell's texture: with a fixed 64, enlarging the dock
     // evicted cells still on screen and they blinked while being re-decoded.
     state
@@ -350,7 +345,7 @@ pub fn playlist_panel(
                                         continue;
                                     };
                                     let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(width, height),
+                                        egui::vec2(CELL_WIDTH, height),
                                         egui::Sense::hover(),
                                     );
                                     let id = egui::Id::new(("playlist-item", item.id));
@@ -375,7 +370,7 @@ pub fn playlist_panel(
                                     }
                                     let image_rect = egui::Rect::from_min_size(
                                         rect.min,
-                                        egui::vec2(rect.width(), image_height(width)),
+                                        egui::vec2(rect.width(), image_height()),
                                     );
                                     match state.textures.texture(
                                         ui.ctx(),
@@ -566,23 +561,17 @@ mod tests {
     }
 
     #[test]
-    fn grid_columns_and_cell_size_follow_the_width() {
-        // Narrow: one column; wide: as many as fit.
+    fn resizing_only_changes_the_column_count() {
+        // The cell geometry is constant whatever the width.
+        assert_eq!(cell_height(), image_height() + CAPTION_HEIGHT);
+        assert!((CELL_WIDTH / image_height() - IMAGE_ASPECT).abs() < 1e-4);
+        // Only how many fixed cells fit changes.
         assert_eq!(grid_columns(50.0), 1);
-        assert_eq!(grid_columns(200.0), 2);
-        let wide = 1000.0;
-        let columns = grid_columns(wide);
-        let cell = cell_width(wide, columns);
-        assert!(columns >= 9, "columns = {columns}");
-        // The row fills the width exactly.
-        assert!(
-            (columns as f32 * (cell + CELL_SPACING) - CELL_SPACING - wide).abs() < 0.01
-        );
-        // Wider cells mean taller previews (scaled), a fixed caption.
-        let narrow = cell_height(cell_width(200.0, grid_columns(200.0)));
-        let broad = cell_height(cell);
-        assert!(broad > narrow);
-        assert!((broad - image_height(cell) - CAPTION_HEIGHT).abs() < 1e-4);
+        // Two 112 px cells plus the spacing need 230 px.
+        assert_eq!(grid_columns(229.0), 1);
+        assert_eq!(grid_columns(230.0), 2);
+        assert_eq!(grid_columns(1000.0), 8);
+        assert!(grid_columns(2000.0) > grid_columns(1000.0));
     }
 
     #[test]
