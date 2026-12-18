@@ -622,16 +622,26 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
                             .id_salt(("shortcut-category", category))
                             .default_open(true)
                             .show(ui, |ui| {
+                                // Three equal, roomy columns across the
+                                // dialog (the grid otherwise shrinks each
+                                // column to its content).
+                                let spacing = 24.0;
+                                let column =
+                                    ((ui.available_width() - 2.0 * spacing) / 3.0).max(80.0);
                                 egui::Grid::new(("shortcuts-grid", category))
                                     .num_columns(3)
                                     .striped(true)
-                                    .spacing([10.0, 4.0])
+                                    .spacing([spacing, 4.0])
+                                    .min_col_width(column)
+                                    .max_col_width(column)
                                     .show(ui, |ui| {
                                         for action in rows {
                                             let key = format!("shortcuts/{}", action.id);
                                             let overridden = settings.get(&key).is_some();
                                             let spec = effective_spec(settings, action);
-                                            ui.label(action.label);
+                                            ui.add(
+                                                egui::Label::new(action.label).truncate(),
+                                            );
                                             ui.vertical(|ui| {
                                                 ui.monospace(if spec.is_empty() {
                                                     "–".to_string()
@@ -645,16 +655,25 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
                                                     ));
                                                 }
                                             });
-                                            ui.horizontal(|ui| {
-                                                if ui.small_button("Record").clicked() {
-                                                    state.recording = Some(action.id.to_string());
-                                                    state.shortcuts_error = None;
-                                                }
-                                                if overridden && ui.small_button("Reset").clicked()
-                                                {
-                                                    reset = Some(key.clone());
-                                                }
-                                            });
+                                            // Buttons hug the right edge of
+                                            // the last column.
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(
+                                                    egui::Align::Center,
+                                                ),
+                                                |ui| {
+                                                    if overridden
+                                                        && ui.small_button("Reset").clicked()
+                                                    {
+                                                        reset = Some(key.clone());
+                                                    }
+                                                    if ui.small_button("Record").clicked() {
+                                                        state.recording =
+                                                            Some(action.id.to_string());
+                                                        state.shortcuts_error = None;
+                                                    }
+                                                },
+                                            );
                                             ui.end_row();
                                         }
                                     });
