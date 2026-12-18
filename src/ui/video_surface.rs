@@ -202,15 +202,8 @@ pub fn paint_pause_indicator(
     let center = picture.center();
     let visuals = ui.visuals();
     let painter = ui.painter();
+    // A plain filled disc, no outline.
     painter.circle_filled(center, radius, background.gamma_multiply(alpha));
-    painter.circle_stroke(
-        center,
-        radius,
-        egui::Stroke::new(
-            1.5,
-            visuals.widgets.noninteractive.bg_stroke.color.gamma_multiply(alpha),
-        ),
-    );
     crate::ui::icons::draw_icon(
         ui,
         "play",
