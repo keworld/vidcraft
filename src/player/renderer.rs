@@ -91,6 +91,14 @@ struct Offscreen {
     /// Allocation size of the texture; the rendered area (w x h) may be
     /// smaller during a resize.
     allocated: (i32, i32),
+    /// Size mpv last rendered at: the blit source while it lags a resize.
+    rendered: (i32, i32),
+}
+
+/// Rendering is only needed for a new mpv frame or a new target size;
+/// repainting the same frame costs ~26 ms on this GPU for nothing.
+fn needs_render(has_frame: bool, rendered: (i32, i32), requested: (i32, i32)) -> bool {
+    has_frame || rendered != requested
 }
 
 /// Allocation granularity: a resize drag changes the video area every frame,
@@ -138,7 +146,17 @@ impl RenderHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let offscreen = ensure_offscreen(gl, &mut slot, w, h)?;
-        render_context(self.ctx_addr as *mut c_void, offscreen.fbo, w, h)?;
+        let pending_frame = unsafe {
+            mpv::mpv_render_context_update(self.ctx_addr as *mut c_void)
+                & mpv::MPV_RENDER_UPDATE_FRAME
+                != 0
+        };
+        if needs_render(pending_frame, offscreen.rendered, (w, h)) {
+            render_context(self.ctx_addr as *mut c_void, offscreen.fbo, w, h)?;
+            if let Some(stored) = slot.as_mut() {
+                stored.rendered = (w, h);
+            }
+        }
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(offscreen.fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
@@ -227,6 +245,8 @@ fn ensure_offscreen(
             fbo,
             texture,
             allocated: (allocated_width, allocated_height),
+            // Nothing rendered into it yet.
+            rendered: (0, 0),
         };
         *slot = Some(offscreen);
         Ok(offscreen)
@@ -359,6 +379,18 @@ mod tests {
             mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
         );
         assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
+    }
+
+    #[test]
+    fn redundant_video_renders_are_skipped() {
+        // A new frame always renders.
+        assert!(needs_render(true, (900, 555), (900, 555)));
+        // A resize renders once at the new size (keeps the aspect correct).
+        assert!(needs_render(false, (900, 555), (910, 555)));
+        // Repainting the same frame at the same size does not.
+        assert!(!needs_render(false, (900, 555), (900, 555)));
+        // Nothing rendered yet.
+        assert!(needs_render(false, (0, 0), (900, 555)));
     }
 
     #[test]

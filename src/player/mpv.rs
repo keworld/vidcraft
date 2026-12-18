@@ -150,6 +150,7 @@ extern "C" {
     // Render API (render.h); used by player/renderer.rs in Phase 3.
     pub fn mpv_render_context_create(res: *mut *mut c_void, mpv: *mut c_void, params: *mut c_void) -> c_int;
     pub fn mpv_render_context_render(ctx: *mut c_void, params: *mut c_void) -> c_int;
+    pub fn mpv_render_context_update(ctx: *mut c_void) -> u64;
     pub fn mpv_render_context_free(ctx: *mut c_void);
     pub fn mpv_render_context_set_update_callback(ctx: *mut c_void, callback: Option<extern "C" fn(*mut c_void)>, data: *mut c_void);
 }
@@ -527,6 +528,8 @@ pub const MPV_RENDER_PARAM_API_TYPE: mpv_render_param_type = 1;
 pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: mpv_render_param_type = 2;
 pub const MPV_RENDER_PARAM_OPENGL_FBO: mpv_render_param_type = 3;
 pub const MPV_RENDER_PARAM_FLIP_Y: mpv_render_param_type = 4;
+/// `mpv_render_context_update` flag: a new video frame is ready (render.h).
+pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
