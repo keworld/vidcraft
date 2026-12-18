@@ -184,28 +184,39 @@ fn advance(value: f32, target: f32, dt: f32, tau: f32) -> f32 {
     }
 }
 
-/// Center play indicator over the video picture: a transparent-backed circle
-/// with a play triangle, shown while paused.
-pub fn paint_pause_indicator(ui: &egui::Ui, picture: Rect, indicator: &PauseIndicator) {
+/// Center play indicator over the video picture: the theme's play icon on
+/// the control panel's background, shown while paused. `background` is the
+/// same colour the control panel paints this frame, so it follows the theme
+/// (and the overlay opacity) too.
+pub fn paint_pause_indicator(
+    ui: &egui::Ui,
+    picture: Rect,
+    indicator: &PauseIndicator,
+    background: egui::Color32,
+) {
     let alpha = indicator.alpha();
     if alpha <= 0.01 {
         return;
     }
     let radius = (picture.height() * 0.09).clamp(20.0, 64.0) * indicator.scale();
     let center = picture.center();
-    let color = egui::Color32::WHITE.gamma_multiply(alpha);
+    let visuals = ui.visuals();
     let painter = ui.painter();
-    painter.circle_stroke(center, radius, egui::Stroke::new(3.0, color));
-    let size = radius * 0.42;
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            center + egui::vec2(-size * 0.5, -size),
-            center + egui::vec2(-size * 0.5, size),
-            center + egui::vec2(size * 0.9, 0.0),
-        ],
-        color,
-        egui::Stroke::NONE,
-    ));
+    painter.circle_filled(center, radius, background.gamma_multiply(alpha));
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(
+            1.5,
+            visuals.widgets.noninteractive.bg_stroke.color.gamma_multiply(alpha),
+        ),
+    );
+    crate::ui::icons::draw_icon(
+        ui,
+        "play",
+        Rect::from_center_size(center, Vec2::splat(radius * 1.2)),
+        visuals.widgets.inactive.fg_stroke.color.gamma_multiply(alpha),
+    );
 }
 
 /// Whether a raw egui event should feed the video gesture recognizer. The

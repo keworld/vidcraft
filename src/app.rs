@@ -1947,13 +1947,28 @@ impl eframe::App for VidCraftApp {
                 });
         }
 
+        // The panel background for this frame: opaque when stacked, the
+        // configured alpha when overlaying. Shared with the center indicator.
+        let panel_opacity = self
+            .settings
+            .get_f64("controls/overlayOpacity")
+            .unwrap_or(0.85) as f32;
+        let panel_background = control_panel::panel_background(
+            self.tokens.chrome,
+            mode,
+            if mode == PlacementMode::Overlay {
+                panel_opacity
+            } else {
+                1.0
+            },
+        );
         let mut control_rect = egui::Rect::NOTHING;
         if !minimal && mode == PlacementMode::Stacked && !decision.hidden {
             let advanced_visible = self
                 .settings
                 .get_bool("controls/advancedVisible")
                 .unwrap_or(false);
-            let background = control_panel::panel_background(self.tokens.chrome, mode, 1.0);
+            let background = panel_background;
             // No panel frame or separator: the panel must be exactly the
             // content frame the overlay also draws, so switching placements
             // moves nothing inside.
@@ -2046,6 +2061,7 @@ impl eframe::App for VidCraftApp {
                     ui,
                     picture,
                     &self.pause_indicator,
+                    panel_background,
                 );
                 // Capture input now; the gesture filter needs the final
                 // control-panel rect, known only after every panel is drawn.
@@ -2073,15 +2089,11 @@ impl eframe::App for VidCraftApp {
             let video_rect = central.response.rect;
             let window_rect = ui.ctx().content_rect();
             let offset = egui::vec2(video_rect.min.x, -(window_rect.max.y - video_rect.max.y));
-            let opacity = self
-                .settings
-                .get_f64("controls/overlayOpacity")
-                .unwrap_or(0.85) as f32;
             let advanced_visible = self
                 .settings
                 .get_bool("controls/advancedVisible")
                 .unwrap_or(false);
-            let background = control_panel::panel_background(self.tokens.chrome, mode, opacity);
+            let background = panel_background;
             let area = egui::Area::new(egui::Id::new("control-panel-overlay"))
                 .order(egui::Order::Middle)
                 .anchor(egui::Align2::LEFT_BOTTOM, offset)
