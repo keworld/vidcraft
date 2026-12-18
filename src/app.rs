@@ -208,7 +208,10 @@ impl VidCraftApp {
 
         let recent_files =
             RecentFiles::from_setting(settings.get(recent_files::SETTINGS_KEY).unwrap_or(""));
-        let file_dialog = egui_file_dialog::FileDialog::new()
+        let file_dialog = egui_file_dialog::FileDialog::with_file_system(
+            // Only labelled data/video mounts - never the system drive.
+            crate::ui::file_devices::VidCraftFileSystem::shared(),
+        )
             .title("VidCraft")
             .add_file_filter_extensions(
                 "Media",
