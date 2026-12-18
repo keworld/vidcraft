@@ -136,6 +136,9 @@ pub struct VidCraftApp {
     playlist_panel: PlaylistPanelState,
     jobs: Jobs,
     file_dialog: egui_file_dialog::FileDialog,
+    /// Bumped on every file-dialog opening: a fresh egui window id makes it
+    /// reopen centered instead of at the last dragged position.
+    file_dialog_generation: u64,
     dialog_purpose: Option<DialogPurpose>,
     applied_fullscreen: bool,
     applied_panscan: bool,
@@ -276,6 +279,7 @@ impl VidCraftApp {
             playlist_panel: PlaylistPanelState::default(),
             jobs: Jobs::new(),
             file_dialog,
+            file_dialog_generation: 0,
             dialog_purpose: None,
             applied_fullscreen,
             applied_panscan,
@@ -464,6 +468,13 @@ impl VidCraftApp {
     fn open_dialog(&mut self, purpose: DialogPurpose, ctx: &egui::Context) {
         self.leave_fullscreen_for_dialog(ctx);
         self.dialog_purpose = Some(purpose);
+        // Fresh window id per opening: it always reopens centered, never at
+        // the position it was dragged to last time.
+        self.file_dialog_generation = self.file_dialog_generation.wrapping_add(1);
+        self.file_dialog.config_mut().id = Some(egui::Id::new((
+            "file-dialog",
+            self.file_dialog_generation,
+        )));
         match purpose {
             DialogPurpose::OpenMedia | DialogPurpose::LoadPlaylist | DialogPurpose::OpenSubtitle => {
                 self.file_dialog.pick_file()
@@ -478,13 +489,11 @@ impl VidCraftApp {
         if self.dialog_purpose.is_none() {
             return;
         }
-        // First open: center it like the other dialogs. A later open keeps
-        // the position the user dragged it to (egui remembers it).
+        // Each opening has a fresh window id, so this default centers it; the
+        // user can still drag it while it is open.
         let config = self.file_dialog.config_mut();
-        if config.default_pos.is_none() {
-            let size = config.default_size;
-            config.default_pos = Some(ctx.content_rect().center() - size / 2.0);
-        }
+        let size = config.default_size;
+        config.default_pos = Some(ctx.content_rect().center() - size / 2.0);
         self.file_dialog.update(ctx);
         let single = self.file_dialog.take_picked();
         let multiple = self.file_dialog.take_picked_multiple();

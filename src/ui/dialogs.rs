@@ -74,6 +74,14 @@ pub struct DialogsState {
     open_url_error: Option<String>,
     customize_toolbar_open: bool,
     about_open: bool,
+    /// Window id generations, bumped on every opening. egui remembers a
+    /// dragged position per window id, so a fresh id makes a dialog reopen
+    /// centered instead of where it was dragged to last time.
+    preferences_window: u64,
+    shortcuts_window: u64,
+    open_url_window: u64,
+    customize_window: u64,
+    about_window: u64,
 }
 
 impl DialogsState {
@@ -92,25 +100,30 @@ pub fn open_preferences(state: &mut DialogsState, settings: &Settings) {
     state.preferences = Some(PreferencesDraft::from_settings(settings));
     state.preferences_error = None;
     state.preferences_open = true;
+    state.preferences_window = state.preferences_window.wrapping_add(1);
 }
 
 pub fn open_shortcuts(state: &mut DialogsState) {
     state.shortcuts_open = true;
     state.recording = None;
     state.shortcuts_error = None;
+    state.shortcuts_window = state.shortcuts_window.wrapping_add(1);
 }
 
 pub fn open_url(state: &mut DialogsState) {
     state.open_url_open = true;
     state.open_url_error = None;
+    state.open_url_window = state.open_url_window.wrapping_add(1);
 }
 
 pub fn open_toolbar_customization(state: &mut DialogsState) {
     state.customize_toolbar_open = true;
+    state.customize_window = state.customize_window.wrapping_add(1);
 }
 
 pub fn open_about(state: &mut DialogsState) {
     state.about_open = true;
+    state.about_window = state.about_window.wrapping_add(1);
 }
 
 /// Draw the open dialogs and apply their buttons.
@@ -142,7 +155,8 @@ fn show_open_url(ctx: &egui::Context, state: &mut DialogsState, outcome: &mut Di
     }
     let mut open = true;
     let mut submit = false;
-    centered(egui::Window::new("Open URL"), ctx)
+    let window_id = egui::Id::new(("open-url-dialog", state.open_url_window));
+    centered(egui::Window::new("Open URL").id(window_id), ctx)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -190,7 +204,8 @@ fn show_toolbar_customization(
         return;
     }
     let mut open = true;
-    centered(egui::Window::new("Customize Toolbar"), ctx)
+    let window_id = egui::Id::new(("customize-dialog", state.customize_window));
+    centered(egui::Window::new("Customize Toolbar").id(window_id), ctx)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -214,7 +229,8 @@ fn show_about(ctx: &egui::Context, state: &mut DialogsState) {
         return;
     }
     let mut open = true;
-    centered(egui::Window::new("About VidCraft"), ctx)
+    let window_id = egui::Id::new(("about-dialog", state.about_window));
+    centered(egui::Window::new("About VidCraft").id(window_id), ctx)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -263,7 +279,8 @@ fn show_preferences(
         .take()
         .unwrap_or_else(|| PreferencesDraft::from_settings(settings));
     let (mut apply, mut cancel) = (false, false);
-    centered(egui::Window::new("Preferences"), ctx)
+    let window_id = egui::Id::new(("preferences-dialog", state.preferences_window));
+    centered(egui::Window::new("Preferences").id(window_id), ctx)
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -461,7 +478,8 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
     }
     let mut open = true;
     let mut reset: Option<String> = None;
-    centered(egui::Window::new("Keyboard Shortcuts"), ctx)
+    let window_id = egui::Id::new(("shortcuts-dialog", state.shortcuts_window));
+    centered(egui::Window::new("Keyboard Shortcuts").id(window_id), ctx)
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -688,6 +706,23 @@ mod tests {
         assert_eq!(draft.storyboard_threads, 4);
         assert!(draft.auto_scan);
         assert!(!draft.scan_recursive);
+    }
+
+    #[test]
+    fn reopening_a_dialog_renews_its_window_id() {
+        // egui keeps a dragged position per window id: a reopen must use a
+        // fresh id so the dialog starts centered again.
+        let mut state = DialogsState::default();
+        open_url(&mut state);
+        let first = state.open_url_window;
+        state.open_url_open = false;
+        open_url(&mut state);
+        assert_ne!(first, state.open_url_window);
+        // Every dialog has its own generation (opening one never moves another).
+        let shortcuts_before = state.shortcuts_window;
+        open_shortcuts(&mut state);
+        open_url(&mut state);
+        assert_eq!(state.shortcuts_window, shortcuts_before + 1);
     }
 
     #[test]
