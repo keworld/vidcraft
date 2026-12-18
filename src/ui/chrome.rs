@@ -6,7 +6,7 @@
 //! open menus and keyboard navigation (all provided by egui's menu stack).
 
 use egui::containers::menu::{MenuBar, MenuButton, SubMenu};
-use egui::{Align2, FontId, Rect, Sense, Vec2};
+use egui::{FontId, Rect, Sense, Vec2};
 
 use crate::actions::{self, Action, CheckableState};
 use crate::ui::icons;
@@ -236,7 +236,10 @@ fn open_recent_submenu(
             );
         }
         for path in recent.paths() {
-            if row(ui, &RecentFiles::display_name(path), None, None, false).clicked() {
+            // The row truncates long names; the tooltip has the full path.
+            let response = row(ui, &RecentFiles::display_name(path), None, None, false)
+                .on_hover_text(path);
+            if response.clicked() {
                 state.push_command(format!("open:{path}"));
                 ui.close();
             }
@@ -331,21 +334,43 @@ fn row(
     } else if checked == Some(true) {
         icons::draw_icon(ui, "check", indicator, color);
     }
-    ui.painter().text(
-        rect.left_center() + Vec2::new(PAD + INDICATOR + 6.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
+    // Shortcut first: it is right-aligned and the label must not run under
+    // it. Long labels (recent file names) are truncated with an ellipsis
+    // instead of painting outside the menu background.
+    let shortcut_color = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let shortcut_galley = shortcut.map(|text| {
+        ui.ctx().fonts_mut(|fonts| {
+            fonts.layout_no_wrap(text.to_owned(), FontId::monospace(11.0), shortcut_color)
+        })
+    });
+    let left = rect.left_center() + Vec2::new(PAD + INDICATOR + 6.0, 0.0);
+    let right_reserve = PAD
+        + shortcut_galley
+            .as_ref()
+            .map_or(0.0, |galley| galley.size().x + 8.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        label.to_owned(),
+        egui::TextFormat {
+            font_id: FontId::proportional(12.5),
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = (rect.right() - right_reserve - left.x).max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let label_galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+    ui.painter().galley(
+        left - Vec2::new(0.0, label_galley.size().y / 2.0),
+        label_galley,
         color,
     );
-    if let Some(shortcut) = shortcut {
-        ui.painter().text(
-            rect.right_center() - Vec2::new(PAD, 0.0),
-            Align2::RIGHT_CENTER,
-            shortcut,
-            FontId::monospace(11.0),
-            ui.visuals().widgets.noninteractive.fg_stroke.color,
-        );
+    if let Some(galley) = shortcut_galley {
+        // Right-aligned: the galley's top-left anchor is its width left of
+        // the row's right padding.
+        let pos = rect.right_center()
+            - Vec2::new(PAD + galley.size().x, galley.size().y / 2.0);
+        ui.painter().galley(pos, galley, shortcut_color);
     }
     response
 }
@@ -394,6 +419,64 @@ mod tests {
         assert_eq!(&menus[..TOP_MENUS.len()], TOP_MENUS);
         assert!(menus.contains(&"File"));
         assert!(menus.contains(&"Help"));
+    }
+
+    #[test]
+    fn a_long_menu_label_is_truncated_inside_its_row() {
+        let ctx = egui::Context::default();
+        let long = "a-very-long-video-file-name-that-would-overflow-the-menu-background.mkv";
+        let mut row_rect = egui::Rect::NOTHING;
+        let mut output = None;
+        // The first pass of a new area is egui's sizing pass.
+        for _ in 0..2 {
+            let mut frame_output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::new("row-test"))
+                        .fixed_pos(egui::pos2(100.0, 100.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                                row_rect = row(ui, long, Some("Ctrl+O"), None, false).rect;
+                            });
+                        });
+                },
+            );
+            frame_output.textures_delta.clear();
+            output = Some(frame_output);
+        }
+        let mut output = output.unwrap();
+        let texts: Vec<egui::epaint::TextShape> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+        assert!(texts.len() >= 2, "text shapes = {}", texts.len());
+        for text in &texts {
+            let right = text.pos.x + text.galley.size().x;
+            assert!(
+                right <= row_rect.right() + 0.5,
+                "text {:?} ends at {right}, row ends at {}",
+                text.galley.text(),
+                row_rect.right()
+            );
+        }
+        // The galley keeps the source text; `elided` says it was trimmed with
+        // the overflow character.
+        let label = texts
+            .iter()
+            .find(|text| text.galley.text() == long)
+            .expect("label shape");
+        assert!(label.galley.elided, "long label must be elided");
     }
 
     #[test]
