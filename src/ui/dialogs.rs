@@ -76,6 +76,8 @@ pub struct DialogsState {
     open_url_open: bool,
     open_url_text: String,
     open_url_error: Option<String>,
+    /// Search text of the Keyboard Shortcuts editor.
+    shortcut_filter: String,
     customize_toolbar_open: bool,
     about_open: bool,
     /// Window id generations, bumped on every opening. egui remembers a
@@ -483,53 +485,85 @@ fn show_preferences(
     }
 }
 
+/// Top-level menu of each action, in table order: the editor's categories.
+fn shortcut_categories() -> Vec<&'static str> {
+    let mut categories: Vec<&'static str> = Vec::new();
+    for action in actions::ACTIONS {
+        let category = action.menu_path.split('/').next().unwrap_or(action.menu_path);
+        if !categories.contains(&category) {
+            categories.push(category);
+        }
+    }
+    categories
+}
+
+/// Whether an action row matches the search text (label, id or key).
+fn action_matches(action: &actions::Action, spec: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.to_lowercase();
+    action.label.to_lowercase().contains(&needle)
+        || action.id.to_lowercase().contains(&needle)
+        || spec.to_lowercase().contains(&needle)
+}
+
+/// Effective shortcut text of an action (override, else default).
+fn effective_spec(settings: &Settings, action: &actions::Action) -> String {
+    settings
+        .get(&format!("shortcuts/{}", action.id))
+        .or(action.shortcut)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Remove every shortcut override; returns how many were removed.
+fn reset_all_shortcuts(settings: &mut Settings) -> usize {
+    let keys = settings.keys_with_prefix("shortcuts/");
+    for key in &keys {
+        settings.remove(key);
+    }
+    if !keys.is_empty() {
+        let _ = settings.save();
+    }
+    keys.len()
+}
+
 fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut Settings) {
     if !state.shortcuts_open {
         return;
     }
     let mut open = true;
     let mut reset: Option<String> = None;
+    let mut reset_all = false;
     let window_id = egui::Id::new(("shortcuts-dialog", state.shortcuts_window));
     centered(egui::Window::new("Keyboard Shortcuts").id(window_id), ctx)
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(480.0)
+        .default_width(560.0)
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(380.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("shortcuts-grid")
-                        .num_columns(3)
-                        .striped(true)
-                        .spacing([10.0, 4.0])
-                        .show(ui, |ui| {
-                            for action in actions::ACTIONS {
-                                let key = format!("shortcuts/{}", action.id);
-                                let overridden = settings.get(&key).is_some();
-                                let spec = settings
-                                    .get(&key)
-                                    .or(action.shortcut)
-                                    .unwrap_or("");
-                                ui.label(action.label);
-                                ui.monospace(if spec.is_empty() { "–" } else { spec });
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Record").clicked() {
-                                        state.recording = Some(action.id.to_string());
-                                        state.shortcuts_error = None;
-                                    }
-                                    if overridden && ui.small_button("Reset").clicked() {
-                                        reset = Some(key.clone());
-                                    }
-                                });
-                                ui.end_row();
+            // Recording banner: the keys are captured here and never reach
+            // the widgets (they would click the focused button too).
+            if let Some(id) = state.recording.clone() {
+                let label = actions::metadata(&id).map_or(id.as_str(), |action| action.label);
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.25))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("Press a key combination for {label}"));
+                            if ui.small_button("Cancel").clicked() {
+                                state.recording = None;
                             }
                         });
-                });
-            if let Some(id) = state.recording.clone() {
-                ui.separator();
-                ui.label(format!("Press a key combination for {id} (Esc cancels)"));
+                        ui.small("Escape cancels. Modifiers plus one key, e.g. Ctrl+Shift+O.");
+                    });
                 if let Some(spec) = keymap::capture(ctx) {
+                    ctx.input_mut(|input| {
+                        input
+                            .events
+                            .retain(|event| !matches!(event, egui::Event::Key { .. }));
+                    });
                     if spec.is_empty() {
                         state.recording = None;
                     } else {
@@ -542,10 +576,89 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
                         }
                     }
                 }
+                ui.separator();
             }
+
+            ui.horizontal(|ui| {
+                ui.label("Search:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.shortcut_filter)
+                        .desired_width(220.0)
+                        .hint_text("action or key"),
+                );
+                if ui.button("Reset all").clicked() {
+                    reset_all = true;
+                }
+            });
             if let Some(error) = &state.shortcuts_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
+
+            let max_height = (ctx.content_rect().height() - 260.0).max(200.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    for category in shortcut_categories() {
+                        let rows: Vec<&actions::Action> = actions::ACTIONS
+                            .iter()
+                            .filter(|action| {
+                                action.menu_path.split('/').next() == Some(category)
+                            })
+                            .filter(|action| {
+                                action_matches(
+                                    action,
+                                    &effective_spec(settings, action),
+                                    &state.shortcut_filter,
+                                )
+                            })
+                            .collect();
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        egui::CollapsingHeader::new(format!("{category} ({})", rows.len()))
+                            .id_salt(("shortcut-category", category))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                egui::Grid::new(("shortcuts-grid", category))
+                                    .num_columns(3)
+                                    .striped(true)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for action in rows {
+                                            let key = format!("shortcuts/{}", action.id);
+                                            let overridden = settings.get(&key).is_some();
+                                            let spec = effective_spec(settings, action);
+                                            ui.label(action.label);
+                                            ui.vertical(|ui| {
+                                                ui.monospace(if spec.is_empty() {
+                                                    "–".to_string()
+                                                } else {
+                                                    spec.clone()
+                                                });
+                                                if overridden {
+                                                    ui.small(format!(
+                                                        "default: {}",
+                                                        action.shortcut.unwrap_or("none")
+                                                    ));
+                                                }
+                                            });
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Record").clicked() {
+                                                    state.recording = Some(action.id.to_string());
+                                                    state.shortcuts_error = None;
+                                                }
+                                                if overridden && ui.small_button("Reset").clicked()
+                                                {
+                                                    reset = Some(key.clone());
+                                                }
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                });
+
             let conflicts = keymap::conflicts(&keymap::bindings(settings));
             if !conflicts.is_empty() {
                 ui.separator();
@@ -558,6 +671,9 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
     if let Some(key) = reset {
         settings.remove(&key);
         let _ = settings.save();
+    }
+    if reset_all {
+        reset_all_shortcuts(settings);
     }
     if !open {
         state.shortcuts_open = false;
@@ -595,6 +711,38 @@ pub fn set_shortcut(settings: &mut Settings, action_id: &str, spec: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_categories_and_search_follow_the_action_table() {
+        let categories = shortcut_categories();
+        assert_eq!(categories.first().copied(), Some("File"));
+        for expected in ["Play", "Video", "Subtitle", "Playlist", "Tools", "Help"] {
+            assert!(categories.contains(&expected), "missing {expected}");
+        }
+        // Unique and in table order.
+        let mut unique = categories.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), categories.len());
+
+        let action = actions::metadata("playback.playPause").unwrap();
+        assert!(action_matches(action, "Space", ""));
+        assert!(action_matches(action, "Space", "play"));
+        assert!(action_matches(action, "Space", "space"));
+        assert!(!action_matches(action, "Space", "volume"));
+    }
+
+    #[test]
+    fn reset_all_removes_only_shortcut_overrides() {
+        let mut settings = Settings::with_defaults();
+        let before = settings.keys_with_prefix("shortcuts/").len();
+        settings.set("shortcuts/playback.playPause", "P");
+        settings.set("shortcuts/file.savePlaylist", "Ctrl+S");
+        settings.set("playback/seekStep", 5);
+        assert_eq!(reset_all_shortcuts(&mut settings), before + 2);
+        assert!(settings.get("shortcuts/playback.playPause").is_none());
+        assert_eq!(settings.get("playback/seekStep"), Some("5"));
+    }
 
     #[test]
     fn shortcut_overrides_validate_and_check_conflicts() {
