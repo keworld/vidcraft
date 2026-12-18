@@ -332,6 +332,51 @@ mod tests {
         );
     }
 
+    /// Stacked and overlay must be the same control panel: same outer size,
+    /// same inner positions - only the alpha and the layer differ.
+    #[test]
+    fn stacked_and_overlay_contents_are_identical() {
+        let size = Vec2::new(1000.0, 600.0);
+        // Second frame: the first is egui's sizing pass.
+        let run = |overlay: bool| -> Rect {
+            let ctx = egui::Context::default();
+            let mut label = Rect::NOTHING;
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut contents = |ui: &mut egui::Ui| {
+                            control_panel_ui(ui, Color32::BLACK, false, |ui| {
+                                label = ui.label("controls").rect;
+                            });
+                        };
+                        if overlay {
+                            egui::Area::new(egui::Id::new("control-panel-overlay"))
+                                .anchor(egui::Align2::LEFT_BOTTOM, Vec2::ZERO)
+                                .show(ui.ctx(), |ui| {
+                                    ui.set_width(size.x);
+                                    contents(ui);
+                                });
+                        } else {
+                            egui::Panel::bottom("control-panel")
+                                .frame(egui::Frame::NONE)
+                                .show_separator_line(false)
+                                .show(ui, contents);
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            label
+        };
+        let stacked = run(false);
+        let overlay = run(true);
+        assert_eq!(stacked, overlay, "stacked {stacked:?} vs overlay {overlay:?}");
+    }
+
     #[test]
     fn panel_background_is_opaque_when_stacked_and_uses_alpha_when_overlaid() {
         let base = Color32::from_rgb(50, 60, 70);

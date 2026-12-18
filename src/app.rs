@@ -1945,11 +1945,17 @@ impl eframe::App for VidCraftApp {
                 .get_bool("controls/advancedVisible")
                 .unwrap_or(false);
             let background = control_panel::panel_background(self.tokens.chrome, mode, 1.0);
-            let panel = egui::Panel::bottom("control-panel").show(ui, |ui| {
-                control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                    self.control_panel_contents(ui, now, facts);
+            // No panel frame or separator: the panel must be exactly the
+            // content frame the overlay also draws, so switching placements
+            // moves nothing inside.
+            let panel = egui::Panel::bottom("control-panel")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
+                        self.control_panel_contents(ui, now, facts);
+                    });
                 });
-            });
             control_rect = panel.response.rect;
             self.control_panel_state.set_panel_rect(control_rect);
         }
