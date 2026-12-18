@@ -125,6 +125,17 @@ impl ThumbnailCache {
         self.capacity = self.capacity.max(capacity);
     }
 
+    /// One line of counters for the resize probe.
+    pub fn probe_stats(&self) -> String {
+        format!(
+            "tex={} pending={} failed={} cap={}",
+            self.entries.len(),
+            self.pending.len(),
+            self.failed.len(),
+            self.capacity
+        )
+    }
+
     /// Whether background previews are still being generated (the caller
     /// should keep repainting).
     pub fn is_pending(&self) -> bool {
