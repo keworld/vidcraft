@@ -105,14 +105,23 @@ pub fn default_bindings() -> Vec<(String, Vec<KeySpec>)> {
         .collect()
 }
 
-/// Resolve bindings: defaults with user overrides from
-/// `settings.get("shortcuts/<action id>")`.
+/// Resolve bindings from the action table (the single source of truth) plus
+/// the user overrides in `settings.get("shortcuts/<action id>")`.
+///
+/// Every action participates, not just the ones with a default: an override
+/// gives a shortcut to an action that had none. An empty override disables a
+/// default binding.
 pub fn bindings_with_overrides(settings: &Settings) -> Vec<(String, Vec<KeySpec>)> {
-    default_bindings()
-        .into_iter()
-        .map(|(id, keys)| match settings.get(&format!("shortcuts/{id}")) {
-            Some(spec) => parse(spec).map(|keys| (id.clone(), keys)).unwrap_or((id, keys)),
-            None => (id, keys),
+    actions::ACTIONS
+        .iter()
+        .filter_map(|action| {
+            let override_spec = settings.get(&format!("shortcuts/{}", action.id));
+            let keys = match override_spec {
+                Some(spec) if spec.trim().is_empty() => return None,
+                Some(spec) => parse(spec).or_else(|| action.shortcut.and_then(parse)),
+                None => action.shortcut.and_then(parse),
+            }?;
+            Some((action.id.to_string(), keys))
         })
         .collect()
 }
@@ -203,6 +212,25 @@ mod tests {
             .find(|(id, _)| id == "playback.playPause")
             .unwrap();
         assert_eq!(pause.1, parse("P").unwrap());
+    }
+
+    #[test]
+    fn overrides_also_bind_actions_without_a_default() {
+        let mut settings = Settings::with_defaults();
+        // Save Playlist has no default shortcut in the table.
+        assert!(actions::metadata("file.savePlaylist")
+            .unwrap()
+            .shortcut
+            .is_none());
+        settings.set("shortcuts/file.savePlaylist", "Ctrl+S");
+        let bindings = bindings_with_overrides(&settings);
+        assert!(bindings
+            .iter()
+            .any(|(id, keys)| id == "file.savePlaylist" && keys == &parse("Ctrl+S").unwrap()));
+        // An empty override removes a default binding.
+        settings.set("shortcuts/playback.playPause", "");
+        let bindings = bindings_with_overrides(&settings);
+        assert!(!bindings.iter().any(|(id, _)| id == "playback.playPause"));
     }
 
     #[test]

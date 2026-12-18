@@ -742,6 +742,13 @@ impl VidCraftApp {
                 "file.openFile" => self.open_dialog(DialogPurpose::OpenMedia, ctx),
                 "file.openFolder" => self.open_dialog(DialogPurpose::OpenFolder, ctx),
                 "file.savePlaylist" => self.open_dialog(DialogPurpose::SavePlaylist, ctx),
+                "file.openRecent" => {
+                    // The menu is a submenu; as a shortcut it opens the most
+                    // recent file.
+                    if let Some(path) = self.recent_files.paths().first().cloned() {
+                        self.open_paths(vec![PathBuf::from(path)], true);
+                    }
+                }
                 "file.exit" | "file.close" => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }

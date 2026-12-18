@@ -27,27 +27,6 @@ pub struct InputFacts {
     pub keyboard_navigation: bool,
 }
 
-/// Actions routed by the global shortcut layer (subtitle actions plus every
-/// seek action bound in the action table). Everything here is rebindable via
-/// `shortcuts/<id>` settings.
-pub const MEDIA_ACTION_IDS: &[&str] = &[
-    "playback.seekBack5",
-    "playback.seekForward5",
-    "playback.seekBack1",
-    "playback.seekForward1",
-    "playback.seekStart",
-    "playback.seekEnd",
-    "playback.frameBack",
-    "playback.frameForward",
-    "playback.chapterPrev",
-    "playback.chapterNext",
-    "playback.abLoop",
-];
-
-fn is_media_action(id: &str) -> bool {
-    id.starts_with("subtitle.") || MEDIA_ACTION_IDS.contains(&id)
-}
-
 /// Cross-frame input state: the single owner of window-move detection and of
 /// the panel focus policy.
 #[derive(Debug, Default)]
@@ -138,10 +117,9 @@ pub fn take_shortcut(ctx: &egui::Context, settings: &Settings, blocked: bool) ->
         return None;
     }
     let mut candidates: Vec<(String, KeySpec)> = Vec::new();
+    // Every action bound in the table (plus user overrides): no separate
+    // whitelist that could drift from the single source of truth.
     for (id, specs) in shortcuts::bindings_with_overrides(settings) {
-        if !is_media_action(&id) {
-            continue;
-        }
         for spec in specs {
             candidates.push((id.clone(), spec));
         }
@@ -467,6 +445,35 @@ mod tests {
         );
         output.textures_delta.clear();
         assert_eq!(taken.as_deref(), Some("subtitle.previous"));
+    }
+
+    #[test]
+    fn an_override_binds_an_action_that_had_no_default() {
+        // Save Playlist has no default shortcut: a recorded one must be
+        // consumed by the global layer, like every other action.
+        let ctx = egui::Context::default();
+        let mut settings = Settings::with_defaults();
+        settings.set("shortcuts/file.savePlaylist", "Ctrl+S");
+        let spec = shortcuts::parse("Ctrl+S").unwrap().remove(0);
+        let modifiers = modifiers_from_spec(&spec);
+        let mut taken = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                taken = take_shortcut(ui.ctx(), &settings, false);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(taken.as_deref(), Some("file.savePlaylist"));
     }
 
     #[test]
