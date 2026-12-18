@@ -432,9 +432,28 @@ impl VidCraftApp {
 
     fn handle_end_of_file(&mut self) {
         match self.player.take_end_reason() {
-            Some(EndReason::Eof) => self.play_next(PlaybackEndReason::EndOfFile),
+            Some(EndReason::Eof) => {
+                // A finished video has nothing to resume. The last saved
+                // position can be below the 95 % cutoff (the save tick may
+                // have stopped before the end), so without this an already
+                // watched video would reopen near its end.
+                self.forget_resume_for_current();
+                self.play_next(PlaybackEndReason::EndOfFile);
+            }
             Some(EndReason::Error) => self.notify_error("Playback failed"),
             _ => {}
+        }
+    }
+
+    /// Drop the stored resume position of the current media (it was
+    /// finished, not interrupted).
+    fn forget_resume_for_current(&mut self) {
+        self.resume_offer = None;
+        let Some(path) = self.current_media_path() else {
+            return;
+        };
+        if resume::clear(&mut self.settings, Path::new(&path)) {
+            let _ = self.settings.save();
         }
     }
 

@@ -106,6 +106,12 @@ mod tests {
         // Past 95 % the entry is dropped.
         assert!(save(&mut settings, &file, 599.0, 600.0));
         assert_eq!(load(&settings, &file, 600.0), None);
+        // Watching to the end must leave nothing behind: the app saves the
+        // end position at EOF, so even the last pre-95 % entry is removed.
+        assert!(save(&mut settings, &file, 560.0, 600.0));
+        assert_eq!(load(&settings, &file, 600.0), Some(560.0));
+        assert!(save(&mut settings, &file, 600.0, 600.0));
+        assert_eq!(load(&settings, &file, 600.0), None);
         assert!(save(&mut settings, &file, 100.0, 600.0));
         assert!(clear(&mut settings, &file));
         assert_eq!(load(&settings, &file, 600.0), None);
