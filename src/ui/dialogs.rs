@@ -597,6 +597,9 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
             let max_height = (ctx.content_rect().height() - 260.0).max(200.0);
             egui::ScrollArea::vertical()
                 .max_height(max_height)
+                // Fill the window width: otherwise the scrollbar sits at the
+                // content's right edge, in the middle of the dialog.
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for category in shortcut_categories() {
                         let rows: Vec<&actions::Action> = actions::ACTIONS
