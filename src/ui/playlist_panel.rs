@@ -9,10 +9,16 @@ use egui;
 use crate::playlist::order::{PlaybackOrder, RepeatMode};
 use crate::playlist::{Playlist, SortMode};
 
-/// Grid metrics: every cell has this fixed width, previews keep 16:9 and the
-/// caption sits below. Resizing the dock only changes how many columns fit -
-/// images are never rescaled.
-const CELL_WIDTH: f32 = 112.0;
+/// Grid metrics: cells have a fixed width (Ctrl+wheel zooms it), previews keep
+/// 16:9 and the caption sits below. Resizing the dock only changes how many
+/// columns fit - images are never rescaled.
+const DEFAULT_CELL_WIDTH: f32 = 112.0;
+const MIN_CELL_WIDTH: f32 = 64.0;
+const MAX_CELL_WIDTH: f32 = 320.0;
+/// One Ctrl+wheel notch.
+const CELL_ZOOM_STEP: f32 = 16.0;
+/// Save the zoomed width once the wheel has been idle this long.
+const PREVIEW_PERSIST_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 const CELL_SPACING: f32 = 6.0;
 const CAPTION_HEIGHT: f32 = 18.0;
 const IMAGE_ASPECT: f32 = 16.0 / 9.0;
@@ -53,6 +59,10 @@ pub struct PlaylistPanelState {
     /// Narrowest width that still fits the action button row on one line
     /// (measured from the drawn row, applied by the app's panel).
     pub min_width: f32,
+    /// Width of one preview cell; Ctrl+wheel over the grid changes it.
+    pub preview_width: f32,
+    /// Last zoom change, so the width is persisted only after the wheel stops.
+    preview_changed_at: Option<std::time::Instant>,
     /// Preview textures of the grid (bounded LRU).
     textures: crate::ui::file_preview::ThumbnailCache,
     /// Filtered indices, valid for the stored (filter, playlist revision).
@@ -71,10 +81,42 @@ impl Default for PlaylistPanelState {
             sort_ascending: true,
             collapsed: false,
             min_width: 200.0,
+            preview_width: DEFAULT_CELL_WIDTH,
+            preview_changed_at: None,
             textures: crate::ui::file_preview::ThumbnailCache::new(PREVIEW_TEXTURES),
             visible_cache: None,
             captions: std::collections::HashMap::new(),
         }
+    }
+}
+
+impl PlaylistPanelState {
+    /// Restore the persisted preview width at startup.
+    pub fn with_preview_width(width: Option<f32>) -> Self {
+        Self {
+            preview_width: clamp_cell_width(width.unwrap_or(DEFAULT_CELL_WIDTH)),
+            ..Self::default()
+        }
+    }
+
+    /// Ctrl+wheel over the grid: one step per notch, clamped.
+    fn zoom_previews(&mut self, notches: i32, now: std::time::Instant) {
+        let width = clamp_cell_width(self.preview_width + notches as f32 * CELL_ZOOM_STEP);
+        if width != self.preview_width {
+            self.preview_width = width;
+            self.preview_changed_at = Some(now);
+        }
+    }
+
+    /// The width to persist once the wheel has been idle long enough (taken
+    /// once, so the app saves it exactly one time).
+    pub fn settled_preview_width(&mut self, now: std::time::Instant) -> Option<f32> {
+        let changed_at = self.preview_changed_at?;
+        if now.duration_since(changed_at) < PREVIEW_PERSIST_DELAY {
+            return None;
+        }
+        self.preview_changed_at = None;
+        Some(self.preview_width)
     }
 }
 
@@ -115,20 +157,29 @@ fn matches_filter(playlist: &Playlist, index: usize, filter: &str) -> bool {
     item.title.to_lowercase().contains(&needle) || item.path.to_lowercase().contains(&needle)
 }
 
+/// Cell width bounds (Ctrl+wheel zoom and the persisted setting).
+fn clamp_cell_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(MIN_CELL_WIDTH, MAX_CELL_WIDTH)
+    } else {
+        DEFAULT_CELL_WIDTH
+    }
+}
+
 /// Columns of fixed-width cells that fit in `width` (at least one). The only
-/// thing a resize changes.
-fn grid_columns(width: f32) -> usize {
-    (((width + CELL_SPACING) / (CELL_WIDTH + CELL_SPACING)).floor() as usize).max(1)
+/// thing a dock resize changes.
+fn grid_columns(width: f32, cell_width: f32) -> usize {
+    (((width + CELL_SPACING) / (cell_width + CELL_SPACING)).floor() as usize).max(1)
 }
 
 /// Preview height of a cell (the caption is added below it).
-fn image_height() -> f32 {
-    (CELL_WIDTH / IMAGE_ASPECT).max(24.0)
+fn image_height(cell_width: f32) -> f32 {
+    (cell_width / IMAGE_ASPECT).max(24.0)
 }
 
-/// Full cell height: preview + caption. Constant.
-fn cell_height() -> f32 {
-    image_height() + CAPTION_HEIGHT
+/// Full cell height: preview + caption.
+fn cell_height(cell_width: f32) -> f32 {
+    image_height(cell_width) + CAPTION_HEIGHT
 }
 
 /// Preview textures to keep for a grid of `columns` x viewport rows, plus a
@@ -319,12 +370,36 @@ pub fn playlist_panel(
     // overflowing panel would push its separator into the control panel).
     let footer_height = 32.0;
     let list_height = (ui.available_height() - footer_height).max(40.0);
+    // Ctrl+wheel over the grid zooms the previews (the app persists the width
+    // once the wheel stops). Own the wheel while zooming, so the list does not
+    // scroll in the same frame.
+    let list_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width(), list_height),
+    );
+    if ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pos| list_rect.contains(pos))
+        && ui.input(|input| input.modifiers.ctrl)
+    {
+        let notches = crate::ui::wheel::notches(ui, egui::Id::new("playlist-preview-zoom"));
+        if notches != 0 {
+            ui.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::MouseWheel { .. }));
+            });
+            state.zoom_previews(notches, std::time::Instant::now());
+        }
+    }
     // Columns and cell size follow the width: resizing re-arranges the grid
     // and scales the previews. The small reserve is for the scrollbar.
     let grid_width = (ui.available_width() - 10.0).max(1.0);
-    let columns = grid_columns(grid_width);
+    let cell_width = state.preview_width;
+    let columns = grid_columns(grid_width, cell_width);
     // Fixed cell size: a resize only changes the column count.
-    let height = cell_height();
+    let height = cell_height(cell_width);
     // Keep every visible cell's texture: with a fixed 64, enlarging the dock
     // evicted cells still on screen and they blinked while being re-decoded.
     state
@@ -367,7 +442,7 @@ pub fn playlist_panel(
                                         continue;
                                     };
                                     let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(CELL_WIDTH, height),
+                                        egui::vec2(cell_width, height),
                                         egui::Sense::hover(),
                                     );
                                     let id = egui::Id::new(("playlist-item", item.id));
@@ -392,7 +467,7 @@ pub fn playlist_panel(
                                     }
                                     let image_rect = egui::Rect::from_min_size(
                                         rect.min,
-                                        egui::vec2(rect.width(), image_height()),
+                                        egui::vec2(rect.width(), image_height(cell_width)),
                                     );
                                     let texture_started = std::time::Instant::now();
                                     let texture = state.textures.texture(
@@ -689,16 +764,122 @@ mod tests {
 
     #[test]
     fn resizing_only_changes_the_column_count() {
-        // The cell geometry is constant whatever the width.
-        assert_eq!(cell_height(), image_height() + CAPTION_HEIGHT);
-        assert!((CELL_WIDTH / image_height() - IMAGE_ASPECT).abs() < 1e-4);
+        // The cell geometry is constant whatever the dock width.
+        let width = DEFAULT_CELL_WIDTH;
+        assert_eq!(cell_height(width), image_height(width) + CAPTION_HEIGHT);
+        assert!((width / image_height(width) - IMAGE_ASPECT).abs() < 1e-4);
         // Only how many fixed cells fit changes.
-        assert_eq!(grid_columns(50.0), 1);
+        assert_eq!(grid_columns(50.0, width), 1);
         // Two 112 px cells plus the spacing need 230 px.
-        assert_eq!(grid_columns(229.0), 1);
-        assert_eq!(grid_columns(230.0), 2);
-        assert_eq!(grid_columns(1000.0), 8);
-        assert!(grid_columns(2000.0) > grid_columns(1000.0));
+        assert_eq!(grid_columns(229.0, width), 1);
+        assert_eq!(grid_columns(230.0, width), 2);
+        assert_eq!(grid_columns(1000.0, width), 8);
+        assert!(grid_columns(2000.0, width) > grid_columns(1000.0, width));
+        // Bigger cells (Ctrl+wheel) mean fewer columns in the same width.
+        assert_eq!(grid_columns(1000.0, 2.0 * width), 4);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_the_previews_and_clamps() {
+        let now = std::time::Instant::now();
+        let mut state = PlaylistPanelState::default();
+        assert_eq!(state.preview_width, DEFAULT_CELL_WIDTH);
+        state.zoom_previews(1, now);
+        assert_eq!(state.preview_width, DEFAULT_CELL_WIDTH + CELL_ZOOM_STEP);
+        state.zoom_previews(-3, now);
+        assert_eq!(state.preview_width, DEFAULT_CELL_WIDTH - 2.0 * CELL_ZOOM_STEP);
+        state.zoom_previews(100, now);
+        assert_eq!(state.preview_width, MAX_CELL_WIDTH);
+        state.zoom_previews(-100, now);
+        assert_eq!(state.preview_width, MIN_CELL_WIDTH);
+        // A restored value is clamped too.
+        assert_eq!(
+            PlaylistPanelState::with_preview_width(Some(9999.0)).preview_width,
+            MAX_CELL_WIDTH
+        );
+        assert_eq!(
+            PlaylistPanelState::with_preview_width(None).preview_width,
+            DEFAULT_CELL_WIDTH
+        );
+    }
+
+    #[test]
+    fn the_zoomed_width_is_persisted_only_after_the_wheel_stops() {
+        let now = std::time::Instant::now();
+        let mut state = PlaylistPanelState::default();
+        state.zoom_previews(2, now);
+        assert_eq!(
+            state.settled_preview_width(now + PREVIEW_PERSIST_DELAY / 2),
+            None
+        );
+        assert_eq!(
+            state.settled_preview_width(now + PREVIEW_PERSIST_DELAY),
+            Some(DEFAULT_CELL_WIDTH + 2.0 * CELL_ZOOM_STEP)
+        );
+        // Taken once: the app saves it a single time.
+        assert_eq!(
+            state.settled_preview_width(now + PREVIEW_PERSIST_DELAY),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_wheel_over_the_grid_resizes_the_cells() {
+        let ctx = egui::Context::default();
+        let mut playlist = Playlist::new();
+        playlist.append_item("/media/a.mp4", "", None);
+        let mut order = PlaybackOrder::new(1);
+        let mut state = PlaylistPanelState::default();
+        let base = state.preview_width;
+        let mut run = |state: &mut PlaylistPanelState, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(400.0);
+                ui.set_height(800.0);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, state);
+            });
+            output.textures_delta.clear();
+        };
+        run(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(200.0, 400.0))],
+        );
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let wheel = |modifiers| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        };
+        // Ctrl+wheel over the grid zooms.
+        run(
+            &mut state,
+            vec![
+                egui::Event::ModifiersChanged(ctrl),
+                wheel(ctrl),
+            ],
+        );
+        assert!(state.preview_width > base);
+        // Plain wheel does not.
+        let before = state.preview_width;
+        run(
+            &mut state,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                wheel(egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(state.preview_width, before);
     }
 
     #[test]

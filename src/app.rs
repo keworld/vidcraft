@@ -228,6 +228,12 @@ impl VidCraftApp {
             .add_save_extension("Playlist", "m3u8")
             .default_save_extension("Playlist");
 
+        // Preview width is persisted (Ctrl+wheel zoom in the playlist).
+        let playlist_panel = PlaylistPanelState::with_preview_width(
+            settings
+                .get_f64("playlist/previewWidth")
+                .map(|width| width as f32),
+        );
         // Persistent storyboard cache (2 GiB SQLite, LRU): reopening a video
         // restores its thumbnails instead of decoding them again. Failures
         // only disable the cache, never playback.
@@ -285,7 +291,7 @@ impl VidCraftApp {
             playlist: Playlist::new(),
             playlist_order,
             recent_files,
-            playlist_panel: PlaylistPanelState::default(),
+            playlist_panel,
             jobs: Jobs::new(),
             file_dialog,
             file_dialog_generation: 0,
@@ -990,7 +996,13 @@ impl VidCraftApp {
             return;
         }
         self.last_ui_persist = now;
-        if self.ui_state.save(&mut self.settings) {
+        let mut dirty = self.ui_state.save(&mut self.settings);
+        // A Ctrl+wheel zoom of the playlist previews settles into the config.
+        if let Some(width) = self.playlist_panel.settled_preview_width(now) {
+            self.settings.set("playlist/previewWidth", width);
+            dirty = true;
+        }
+        if dirty {
             let _ = self.settings.save();
         }
     }
