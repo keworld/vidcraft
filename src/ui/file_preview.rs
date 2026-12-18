@@ -27,6 +27,9 @@ const PREVIEW_WIDTH: u32 = 256;
 const PREVIEW_SEEK_S: &str = "1.0";
 /// How often the UI wakes while previews are being generated.
 const PENDING_REPAINT: Duration = Duration::from_millis(100);
+/// Texture uploads per frame: a burst of finished previews must not stall
+/// one frame (the rest arrive over the next frames).
+const UPLOAD_BUDGET: usize = 8;
 
 /// The file dialog's single preview.
 #[derive(Default)]
@@ -91,6 +94,8 @@ pub struct ThumbnailCache {
     failed: HashSet<PathBuf>,
     jobs: Option<Sender<PathBuf>>,
     results: Receiver<PreviewResult>,
+    /// Frame of the last result collection (once per frame, not per cell).
+    last_collect_frame: u64,
 }
 
 struct PreviewResult {
@@ -110,7 +115,14 @@ impl ThumbnailCache {
             failed: HashSet::new(),
             jobs: None,
             results,
+            last_collect_frame: u64::MAX,
         }
+    }
+
+    /// Raise the texture budget: a wider/shorter grid can show more cells at
+    /// once than the default, and evicting visible cells made them blink.
+    pub fn reserve(&mut self, capacity: usize) {
+        self.capacity = self.capacity.max(capacity);
     }
 
     /// Whether background previews are still being generated (the caller
@@ -156,7 +168,16 @@ impl ThumbnailCache {
     }
 
     fn collect_results(&mut self, ctx: &egui::Context) {
-        while let Ok(result) = self.results.try_recv() {
+        // Called for every visible cell: do the work once per frame.
+        let frame = ctx.cumulative_pass_nr();
+        if self.last_collect_frame == frame {
+            return;
+        }
+        self.last_collect_frame = frame;
+        for _ in 0..UPLOAD_BUDGET {
+            let Ok(result) = self.results.try_recv() else {
+                break;
+            };
             self.pending.remove(&result.path);
             match result.image {
                 Some(image) => {

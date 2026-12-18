@@ -127,6 +127,13 @@ fn cell_height(cell_width: f32) -> f32 {
     image_height(cell_width) + CAPTION_HEIGHT
 }
 
+/// Preview textures to keep for a grid of `columns` x viewport rows, plus a
+/// margin for the cells scrolling in next. Never below the default.
+fn preview_capacity(columns: usize, viewport_height: f32, cell_height: f32) -> usize {
+    let rows = (viewport_height / cell_height.max(1.0)).ceil() as usize + 1;
+    (rows * columns.max(1) + 16).max(PREVIEW_TEXTURES)
+}
+
 /// Insertion index for a drag over the visible grid: before/after the cell
 /// under the pointer depending on its half, else after the last visible one.
 /// Virtualization means below the grid the target is after the last cell, not
@@ -305,6 +312,11 @@ pub fn playlist_panel(
     let columns = grid_columns(grid_width);
     let width = cell_width(grid_width, columns);
     let height = cell_height(width);
+    // Keep every visible cell's texture: with a fixed 64, enlarging the dock
+    // evicted cells still on screen and they blinked while being re-decoded.
+    state
+        .textures
+        .reserve(preview_capacity(columns, list_height, height));
     let rows = visible.len().div_ceil(columns);
     let (_, dropped) = ui
         .allocate_ui(egui::Vec2::new(ui.available_width(), list_height), |ui| {
@@ -569,6 +581,17 @@ mod tests {
         let broad = cell_height(cell);
         assert!(broad > narrow);
         assert!((broad - image_height(cell) - CAPTION_HEIGHT).abs() < 1e-4);
+    }
+
+    #[test]
+    fn preview_capacity_covers_the_whole_visible_grid() {
+        // A small dock stays at the default budget.
+        assert_eq!(preview_capacity(2, 400.0, 84.0), 64);
+        // A wide dock needs more than the old fixed 64.
+        let wide = preview_capacity(9, 1000.0, 54.0);
+        assert!(wide > 64, "wide = {wide}");
+        assert!(preview_capacity(9, 2000.0, 54.0) > wide);
+        assert!(wide >= 9 * (1000.0f32 / 54.0).ceil() as usize);
     }
 
     #[test]
