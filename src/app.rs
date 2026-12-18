@@ -573,6 +573,13 @@ impl VidCraftApp {
         };
         self.file_dialog
             .update_with_right_panel_ui(ctx, &mut right_panel);
+        // Escape / the window's close button leaves the dialog Closed with
+        // nothing picked. Keep the purpose then and every shortcut stays
+        // blocked for the rest of the session.
+        if file_dialog_finished(self.file_dialog.state()) {
+            self.dialog_purpose = None;
+            return;
+        }
         let single = self.file_dialog.take_picked();
         let multiple = self.file_dialog.take_picked_multiple();
         let Some(purpose) = self.dialog_purpose else {
@@ -1757,7 +1764,23 @@ impl VidCraftApp {
             || self.dialog_purpose.is_some()
             || self.context_menu.is_some()
             || egui::Popup::is_any_open(ctx);
+        let probe = std::env::var_os("PV_SHORTCUT_PROBE").is_some();
+        if probe && (blocked || ctx.text_edit_focused()) {
+            eprintln!(
+                "KEYS pass={} blocked={blocked} dialogs={} purpose={} menu={} popup={} text_focus={} focused={:?}",
+                ctx.cumulative_pass_nr(),
+                self.dialogs.any_open(),
+                self.dialog_purpose.is_some(),
+                self.context_menu.is_some(),
+                egui::Popup::is_any_open(ctx),
+                ctx.text_edit_focused(),
+                ctx.memory(|memory| memory.focused()),
+            );
+        }
         if let Some(id) = crate::keymap::take_shortcut(ctx, &self.settings, blocked) {
+            if probe {
+                eprintln!("KEYS pass={} fired={id}", ctx.cumulative_pass_nr());
+            }
             crate::actions::dispatch(&id, &mut self.checkables, true);
         }
     }
@@ -2435,6 +2458,15 @@ fn is_resizing(pointer_down: bool, last_width: Option<f32>, width: f32) -> bool 
     pointer_down && last_width.is_some_and(|last| (last - width).abs() > 0.5)
 }
 
+/// The file dialog is done (cancelled or fully consumed): the purpose must
+/// not survive it.
+fn file_dialog_finished(state: &egui_file_dialog::DialogState) -> bool {
+    matches!(
+        state,
+        egui_file_dialog::DialogState::Closed | egui_file_dialog::DialogState::Cancelled
+    )
+}
+
 /// Width to persist once a resize has been idle long enough (taken once).
 fn settled_width(now: Instant, changed_at: Option<Instant>, width: f32) -> Option<f32> {
     let changed_at = changed_at?;
@@ -2602,6 +2634,18 @@ mod tests {
             Some(300.0)
         );
         assert_eq!(settled_width(start, None, 300.0), None);
+    }
+
+    #[test]
+    fn a_finished_file_dialog_never_keeps_its_purpose() {
+        use egui_file_dialog::DialogState;
+        assert!(file_dialog_finished(&DialogState::Closed));
+        // Escape sets Cancelled, not Closed.
+        assert!(file_dialog_finished(&DialogState::Cancelled));
+        assert!(!file_dialog_finished(&DialogState::Open));
+        assert!(!file_dialog_finished(&DialogState::Picked(
+            std::path::PathBuf::from("/media/a.mp4")
+        )));
     }
 
     #[test]
