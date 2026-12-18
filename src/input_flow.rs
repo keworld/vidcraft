@@ -6,15 +6,10 @@
 //! state on their own:
 //!
 //! - native window moves (the window manager swallows the pointer release);
-//! - focus-follows-pointer over the control panel;
-//! - which global shortcut is consumed this frame (most specific first).
+//! - focus-follows-pointer over the control panel.
 //!
 //! Everything here is a plain struct or pure function, unit-testable headless.
 
-use std::cmp::Reverse;
-
-use crate::settings::Settings;
-use crate::shortcuts::{self, KeySpec};
 
 /// Facts of one frame after normalization.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,58 +102,6 @@ fn tab_pressed(input: &egui::InputState) -> bool {
             }
         )
     })
-}
-
-/// Consume at most one bound media shortcut (most specific first) and return
-/// its action id. Called once per frame before widgets, so a widget never sees
-/// a key already used by a global action.
-pub fn take_shortcut(ctx: &egui::Context, settings: &Settings, blocked: bool) -> Option<String> {
-    // Only typing owns the keys. Any other focused widget (a button, the
-    // menu bar after a click, ...) must not silence every shortcut - that
-    // made them all dead once something had been clicked.
-    if blocked || ctx.text_edit_focused() {
-        return None;
-    }
-    let mut candidates: Vec<(String, KeySpec)> = Vec::new();
-    // Every action bound in the table (plus user overrides): no separate
-    // whitelist that could drift from the single source of truth.
-    for (id, specs) in shortcuts::bindings_with_overrides(settings) {
-        for spec in specs {
-            candidates.push((id.clone(), spec));
-        }
-    }
-    // More specific shortcuts first: Shift+J must win over J.
-    candidates.sort_by_key(|(_, spec)| Reverse(spec.modifiers.len()));
-    for (id, spec) in candidates {
-        let Some(key) = egui::Key::from_name(&spec.key) else {
-            continue;
-        };
-        if ctx.input_mut(|input| input.consume_key(modifiers_from_spec(&spec), key)) {
-            return Some(id);
-        }
-    }
-    None
-}
-
-/// Convert a parsed shortcut into egui modifiers.
-fn modifiers_from_spec(spec: &KeySpec) -> egui::Modifiers {
-    let mut modifiers = egui::Modifiers::NONE;
-    for modifier in &spec.modifiers {
-        match modifier.as_str() {
-            "Ctrl" => {
-                modifiers.ctrl = true;
-                modifiers.command = true;
-            }
-            "Alt" => modifiers.alt = true,
-            "Shift" => modifiers.shift = true,
-            "Meta" => {
-                modifiers.mac_cmd = true;
-                modifiers.command = true;
-            }
-            _ => {}
-        }
-    }
-    modifiers
 }
 
 /// Whether a widget inside `panel` currently owns keyboard focus. Hiding the
@@ -423,124 +366,4 @@ mod tests {
         assert!(!panel_has_focus(&ctx, None));
     }
 
-    #[test]
-    fn media_shortcuts_are_consumed_most_specific_first() {
-        let ctx = egui::Context::default();
-        let mut settings = Settings::with_defaults();
-        // "J" and "Shift+J" are both bound: the shifted one must win.
-        settings.set("shortcuts/subtitle.next", "J");
-        settings.set("shortcuts/subtitle.previous", "Shift+J");
-        let mut taken = None;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: egui::Key::J,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::SHIFT,
-                }],
-                ..egui::RawInput::default()
-            },
-            |ui| {
-                taken = take_shortcut(ui.ctx(), &settings, false);
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(taken.as_deref(), Some("subtitle.previous"));
-    }
-
-    #[test]
-    fn an_override_binds_an_action_that_had_no_default() {
-        // Save Playlist has no default shortcut: a recorded one must be
-        // consumed by the global layer, like every other action.
-        let ctx = egui::Context::default();
-        let mut settings = Settings::with_defaults();
-        settings.set("shortcuts/file.savePlaylist", "Ctrl+S");
-        let spec = shortcuts::parse("Ctrl+S").unwrap().remove(0);
-        let modifiers = modifiers_from_spec(&spec);
-        let mut taken = None;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: egui::Key::S,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
-                ..egui::RawInput::default()
-            },
-            |ui| {
-                taken = take_shortcut(ui.ctx(), &settings, false);
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(taken.as_deref(), Some("file.savePlaylist"));
-    }
-
-    #[test]
-    fn shortcuts_are_blocked_by_dialogs_and_text_input() {
-        let ctx = egui::Context::default();
-        let settings = Settings::with_defaults();
-        assert_eq!(take_shortcut(&ctx, &settings, true), None);
-    }
-
-    #[test]
-    fn only_text_input_owns_the_keys() {
-        let ctx = egui::Context::default();
-        let settings = Settings::with_defaults();
-        let space = egui::Event::Key {
-            key: egui::Key::Space,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        // A focused button (any widget) must NOT silence shortcuts.
-        for _ in 0..2 {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.button("button").request_focus();
-            });
-            output.textures_delta.clear();
-        }
-        assert!(ctx.memory(|memory| memory.focused()).is_some());
-        let mut taken = None;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![space.clone()],
-                ..egui::RawInput::default()
-            },
-            |ui| {
-                ui.button("button").request_focus();
-                taken = take_shortcut(ui.ctx(), &settings, false);
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(taken.as_deref(), Some("playback.playPause"));
-
-        // A focused text edit does own them (typing).
-        for _ in 0..2 {
-            let mut text = String::new();
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
-            });
-            output.textures_delta.clear();
-        }
-        assert!(ctx.text_edit_focused());
-        let mut taken = None;
-        let mut text = String::new();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events: vec![space],
-                ..egui::RawInput::default()
-            },
-            |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
-                taken = take_shortcut(ui.ctx(), &settings, false);
-            },
-        );
-        output.textures_delta.clear();
-        assert_eq!(taken, None, "typing must not trigger shortcuts");
-    }
 }

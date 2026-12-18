@@ -5,7 +5,7 @@ use egui;
 
 use crate::actions;
 use crate::settings::Settings;
-use crate::shortcuts;
+use crate::keymap;
 use crate::subtitle::SubtitlePrefs;
 use crate::ui_state;
 
@@ -529,7 +529,7 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
             if let Some(id) = state.recording.clone() {
                 ui.separator();
                 ui.label(format!("Press a key combination for {id} (Esc cancels)"));
-                if let Some(spec) = captured_key(ctx) {
+                if let Some(spec) = keymap::capture(ctx) {
                     if spec.is_empty() {
                         state.recording = None;
                     } else {
@@ -546,7 +546,7 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
             if let Some(error) = &state.shortcuts_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
-            let conflicts = shortcuts::conflicts(&shortcuts::bindings_with_overrides(settings));
+            let conflicts = keymap::conflicts(&keymap::bindings(settings));
             if !conflicts.is_empty() {
                 ui.separator();
                 ui.label("Conflicts:");
@@ -573,14 +573,14 @@ pub fn set_shortcut(settings: &mut Settings, action_id: &str, spec: &str) -> Res
         let _ = settings.save();
         return Ok(());
     }
-    let parsed = shortcuts::parse(spec)
+    let parsed = keymap::parse(spec)
         .ok_or_else(|| format!("Invalid shortcut: {spec}"))?;
-    let mut bindings = shortcuts::bindings_with_overrides(settings);
+    let mut bindings = keymap::bindings(settings);
     match bindings.iter_mut().find(|(id, _)| id == action_id) {
         Some(entry) => entry.1 = parsed,
         None => bindings.push((action_id.to_string(), parsed)),
     }
-    let conflicts: Vec<String> = shortcuts::conflicts(&bindings)
+    let conflicts: Vec<String> = keymap::conflicts(&bindings)
         .into_iter()
         .filter(|conflict| conflict.contains(action_id))
         .collect();
@@ -592,104 +592,9 @@ pub fn set_shortcut(settings: &mut Settings, action_id: &str, spec: &str) -> Res
     Ok(())
 }
 
-/// The key combination pressed this frame, Qt-style (`Ctrl+O`), or an empty
-/// string when Escape cancels recording.
-fn captured_key(ctx: &egui::Context) -> Option<String> {
-    ctx.input(|input| {
-        for event in &input.events {
-            let egui::Event::Key {
-                key,
-                modifiers,
-                pressed: true,
-                ..
-            } = event
-            else {
-                continue;
-            };
-            if *key == egui::Key::Escape {
-                return Some(String::new());
-            }
-            let Some(name) = key_name(*key) else {
-                continue;
-            };
-            let mut parts = Vec::new();
-            if modifiers.ctrl {
-                parts.push("Ctrl");
-            }
-            if modifiers.alt {
-                parts.push("Alt");
-            }
-            if modifiers.shift {
-                parts.push("Shift");
-            }
-            if modifiers.mac_cmd {
-                parts.push("Meta");
-            }
-            parts.push(name);
-            return Some(parts.join("+"));
-        }
-        None
-    })
-}
-
-/// Qt-style name of an egui key.
-fn key_name(key: egui::Key) -> Option<&'static str> {
-    use egui::Key;
-    Some(match key {
-        Key::A => "A", Key::B => "B", Key::C => "C", Key::D => "D", Key::E => "E",
-        Key::F => "F", Key::G => "G", Key::H => "H", Key::I => "I", Key::J => "J",
-        Key::K => "K", Key::L => "L", Key::M => "M", Key::N => "N", Key::O => "O",
-        Key::P => "P", Key::Q => "Q", Key::R => "R", Key::S => "S", Key::T => "T",
-        Key::U => "U", Key::V => "V", Key::W => "W", Key::X => "X", Key::Y => "Y",
-        Key::Z => "Z",
-        Key::Num0 => "0", Key::Num1 => "1", Key::Num2 => "2", Key::Num3 => "3",
-        Key::Num4 => "4", Key::Num5 => "5", Key::Num6 => "6", Key::Num7 => "7",
-        Key::Num8 => "8", Key::Num9 => "9",
-        Key::F1 => "F1", Key::F2 => "F2", Key::F3 => "F3", Key::F4 => "F4",
-        Key::F5 => "F5", Key::F6 => "F6", Key::F7 => "F7", Key::F8 => "F8",
-        Key::F9 => "F9", Key::F10 => "F10", Key::F11 => "F11", Key::F12 => "F12",
-        Key::Space => "Space",
-        Key::Enter => "Return",
-        Key::Tab => "Tab",
-        Key::Backspace => "Backspace",
-        Key::Delete => "Delete",
-        Key::Insert => "Insert",
-        Key::Home => "Home",
-        Key::End => "End",
-        Key::PageUp => "PageUp",
-        Key::PageDown => "PageDown",
-        Key::ArrowLeft => "Left",
-        Key::ArrowRight => "Right",
-        Key::ArrowUp => "Up",
-        Key::ArrowDown => "Down",
-        Key::Minus => "-",
-        Key::Plus => "+",
-        Key::Equals => "=",
-        Key::Comma => ",",
-        Key::Period => ".",
-        Key::Slash => "/",
-        Key::Backslash => "\\\\",
-        Key::Semicolon => ";",
-        Key::Quote => "'",
-        Key::OpenBracket => "[",
-        Key::CloseBracket => "]",
-        Key::Backtick => "`",
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn key_names_are_qt_style() {
-        assert_eq!(key_name(egui::Key::O), Some("O"));
-        assert_eq!(key_name(egui::Key::Enter), Some("Return"));
-        assert_eq!(key_name(egui::Key::ArrowLeft), Some("Left"));
-        assert_eq!(key_name(egui::Key::F11), Some("F11"));
-        assert_eq!(key_name(egui::Key::Space), Some("Space"));
-    }
 
     #[test]
     fn shortcut_overrides_validate_and_check_conflicts() {

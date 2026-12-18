@@ -22,7 +22,7 @@ mod app;
 mod notify;
 mod perf;
 mod player;
-mod shortcuts;
+mod keymap;
 mod theme;
 mod ui_state;
 mod ui;
@@ -111,7 +111,7 @@ fn main() {
     // One-time removal of the legacy on-disk thumbnail cache (RAM-only now).
     storyboard::service::cleanup_legacy_cache();
     // Shortcut conflicts are reported at startup (port of main.cpp qWarning).
-    for conflict in shortcuts::conflicts(&shortcuts::bindings_with_overrides(&settings)) {
+    for conflict in keymap::conflicts(&keymap::bindings(&settings)) {
         eprintln!("vidcraft: shortcut conflict: {conflict}");
     }
     app::run(settings, cli.path, fullscreen_at_startup, pause_at_startup, backend);

@@ -1757,7 +1757,7 @@ impl VidCraftApp {
             || self.dialog_purpose.is_some()
             || self.context_menu.is_some()
             || egui::Popup::is_any_open(ctx);
-        if let Some(id) = input_flow::take_shortcut(ctx, &self.settings, blocked) {
+        if let Some(id) = crate::keymap::take_shortcut(ctx, &self.settings, blocked) {
             crate::actions::dispatch(&id, &mut self.checkables, true);
         }
     }
