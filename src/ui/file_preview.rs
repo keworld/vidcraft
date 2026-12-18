@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use egui::TextureHandle;
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::library::media_types;
 
@@ -27,6 +28,9 @@ const PREVIEW_WIDTH: u32 = 256;
 const PREVIEW_SEEK_S: &str = "1.0";
 /// How often the UI wakes while previews are being generated.
 const PENDING_REPAINT: Duration = Duration::from_millis(100);
+/// Stored previews cap (each is a few KB; the database is shared with the
+/// storyboards, which have their own 2 GiB budget).
+const MAX_PREVIEWS: i64 = 20_000;
 /// Texture uploads per frame: a burst of finished previews must not stall
 /// one frame (the rest arrive over the next frames).
 const UPLOAD_BUDGET: usize = 8;
@@ -245,21 +249,71 @@ fn upload(ctx: &egui::Context, path: &Path, image: egui::ColorImage) -> TextureH
 }
 
 /// One cached image for `path`: Dolphin's PNG first, then our own JPEG.
-fn load_cached_image(path: &Path) -> Option<egui::ColorImage> {
+fn load_cached_image(db: Option<&Connection>, path: &Path) -> Option<egui::ColorImage> {
     if let Some(png) = dolphin_thumbnail(path) {
         return decode_png(&png);
     }
-    let jpeg = std::fs::read(preview_cache_path(path)?).ok()?;
+    let jpeg = load_preview(db?, path)?;
     decode_jpeg(&jpeg)
+}
+
+/// A preview stored in the unified cache database.
+fn load_preview(db: &Connection, path: &Path) -> Option<Vec<u8>> {
+    let key = crate::file_id::key_for(path);
+    let jpeg: Vec<u8> = db
+        .query_row("SELECT jpeg FROM previews WHERE key = ?1", [&key], |row| {
+            row.get(0)
+        })
+        .optional()
+        .ok()??;
+    let _ = db.execute(
+        "UPDATE previews SET last_used = ?2 WHERE key = ?1",
+        params![key, now_ms()],
+    );
+    Some(jpeg)
+}
+
+/// Store a preview, keeping the table bounded (oldest evicted first).
+fn save_preview(db: &Connection, path: &Path, jpeg: &[u8]) -> Result<(), String> {
+    let key = crate::file_id::key_for(path);
+    db.execute(
+        "INSERT INTO previews (key, jpeg, last_used) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET jpeg = excluded.jpeg,
+                                       last_used = excluded.last_used",
+        params![key, jpeg, now_ms()],
+    )
+    .map_err(|error| format!("store preview: {error}"))?;
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM previews", [], |row| row.get(0))
+        .map_err(|error| format!("count previews: {error}"))?;
+    if count > MAX_PREVIEWS {
+        db.execute(
+            "DELETE FROM previews WHERE key IN
+                (SELECT key FROM previews ORDER BY last_used ASC LIMIT ?1)",
+            [count - MAX_PREVIEWS],
+        )
+        .map_err(|error| format!("evict previews: {error}"))?;
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Background worker: decode one frame per requested file, store it, and
 /// wake the UI.
 fn preview_worker(jobs: Receiver<PathBuf>, results: Sender<PreviewResult>, ctx: egui::Context) {
+    // One connection for this thread: SQLite serializes writers, the UI
+    // thread never waits on preview I/O.
+    let db = crate::cache::open_default();
     for path in jobs {
-        let image = load_cached_image(&path).or_else(|| {
+        let image = load_cached_image(db.as_ref(), &path).or_else(|| {
             if is_video(&path) {
-                generate_and_store(&path)
+                generate_and_store(db.as_ref(), &path)
             } else {
                 None
             }
@@ -271,12 +325,14 @@ fn preview_worker(jobs: Receiver<PathBuf>, results: Sender<PreviewResult>, ctx: 
     }
 }
 
-/// Decode one frame and keep it in our own cache for the next run.
-fn generate_and_store(path: &Path) -> Option<egui::ColorImage> {
+/// Decode one frame and keep it in the unified cache for the next run.
+fn generate_and_store(db: Option<&Connection>, path: &Path) -> Option<egui::ColorImage> {
     let jpeg = generate_preview(path)?;
     let image = decode_jpeg(&jpeg)?;
-    if let Some(cache) = preview_cache_path(path) {
-        write_private(&cache, &jpeg);
+    if let Some(db) = db {
+        if let Err(error) = save_preview(db, path, &jpeg) {
+            eprintln!("vidcraft: preview cache write failed: {error}");
+        }
     }
     Some(image)
 }
@@ -328,46 +384,6 @@ fn generate_preview(path: &Path) -> Option<Vec<u8>> {
         (!output.stdout.is_empty()).then_some(output.stdout)
     };
     run(false).or_else(|| run(true))
-}
-
-/// Our preview cache file, keyed by the media identity (path+size+mtime).
-fn preview_cache_path(path: &Path) -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    Some(preview_cache_path_in(&base, path))
-}
-
-fn preview_cache_path_in(base: &Path, path: &Path) -> PathBuf {
-    base.join("VidCraft")
-        .join("previews")
-        .join(format!("{}.jpg", crate::file_id::key_for(path)))
-}
-
-/// Write atomically with private permissions (video frames are user data).
-fn write_private(path: &Path, data: &[u8]) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-        restrict_permissions(dir, 0o700);
-    }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    if std::fs::write(&temp, data).is_ok() {
-        restrict_permissions(&temp, 0o600);
-        if std::fs::rename(&temp, path).is_ok() {
-            return;
-        }
-        let _ = std::fs::remove_file(&temp);
-    }
-}
-
-fn restrict_permissions(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
 }
 
 fn is_video(path: &Path) -> bool {
@@ -584,10 +600,14 @@ mod tests {
             jpeg.len(),
             started.elapsed()
         );
-        let cache = preview_cache_path(&path).expect("cache path");
-        write_private(&cache, &jpeg);
+        let dir =
+            std::env::temp_dir().join(format!("vidcraft-preview-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::cache::open(&dir.join("cache.db")).expect("cache");
+        save_preview(&db, &path, &jpeg).expect("store preview");
         let started = std::time::Instant::now();
-        let cached = load_cached_image(&path).expect("cached image");
+        let cached = decode_jpeg(&load_preview(&db, &path).expect("stored preview"))
+            .expect("cached image");
         eprintln!(
             "cached preview {}x{} in {:?}",
             cached.size[0],
@@ -595,18 +615,28 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(cached.size, image.size);
-        let _ = std::fs::remove_file(&cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn preview_cache_is_keyed_by_media_identity() {
-        let base = Path::new("/tmp/cache");
-        let a = preview_cache_path_in(base, Path::new("/media/a.mp4"));
-        let again = preview_cache_path_in(base, Path::new("/media/a.mp4"));
-        let b = preview_cache_path_in(base, Path::new("/media/b.mp4"));
-        assert_eq!(a, again);
-        assert_ne!(a, b);
-        assert_eq!(a.parent(), Some(base.join("VidCraft").join("previews").as_path()));
-        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("jpg"));
+    fn previews_are_stored_in_the_unified_database() {
+        let dir =
+            std::env::temp_dir().join(format!("vidcraft-preview-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = crate::cache::open(&dir.join("cache.db")).expect("cache");
+        let media = Path::new("/media/a.mp4");
+        assert!(load_preview(&db, media).is_none());
+        let jpeg = [0xff, 0xd8, 1, 2, 0xff, 0xd9];
+        save_preview(&db, media, &jpeg).unwrap();
+        assert_eq!(load_preview(&db, media), Some(jpeg.to_vec()));
+        // Keyed by the media identity: another path is a miss.
+        assert!(load_preview(&db, Path::new("/media/b.mp4")).is_none());
+        // The same database also holds the storyboard tables.
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM storyboards", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

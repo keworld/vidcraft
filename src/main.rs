@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 mod actions;
+mod cache;
 mod fonts;
 mod input_flow;
 mod jobs;

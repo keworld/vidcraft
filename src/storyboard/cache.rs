@@ -1,16 +1,16 @@
-//! Persistent storyboard cache (SQLite): a complete storyboard is stored so
-//! reopening a video does not decode every thumbnail again.
+//! Persistent storyboard cache: a complete storyboard is stored so reopening
+//! a video does not decode every thumbnail again.
 //!
-//! Location: `$XDG_CACHE_HOME/VidCraft/storyboard.db` (fallback
-//! `~/.cache/VidCraft/storyboard.db`). Stored JPEG bytes are capped at
-//! [`DEFAULT_BUDGET_BYTES`] (2 GiB); the least recently used storyboard is
-//! evicted first. The directory is private (0700) and the database 0600.
+//! It uses the unified VidCraft cache database (`$XDG_CACHE_HOME/VidCraft/
+//! cache.db`, see [`crate::cache`]) with its own tables. Stored JPEG bytes are
+//! capped at [`DEFAULT_BUDGET_BYTES`] (2 GiB); the least recently used
+//! storyboard is evicted first.
 //!
 //! Everything read back is untrusted input: the layout must match the
 //! request, slot indexes and JPEG markers are validated, and frame lengths
 //! are capped before anything is read into memory.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -21,9 +21,6 @@ use super::map::Layout;
 /// User decision (2026-12-17): 2 GiB of stored storyboards, oldest evicted
 /// first.
 pub const DEFAULT_BUDGET_BYTES: i64 = 2 * 1024 * 1024 * 1024;
-/// Bump when the stored data or its validation fields change: an older cache
-/// is discarded, never trusted.
-const FORMAT_VERSION: i64 = 1;
 /// A thumbnail is a fifth of the video, so even 8K stays far below this.
 /// Anything larger is corrupt and is never read.
 const MAX_FRAME_BYTES: i64 = 1024 * 1024;
@@ -55,78 +52,23 @@ pub struct StoryboardCache {
 }
 
 impl StoryboardCache {
-    /// The app's cache under the XDG cache dir; `None` (with a log line) when
-    /// it cannot be opened - playback must never depend on the cache.
+    /// The app's unified cache database; `None` (with a log line) when it
+    /// cannot be opened - playback must never depend on the cache.
     pub fn open_default() -> Option<Self> {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-        let path = base.join("VidCraft").join("storyboard.db");
-        match Self::open(&path, DEFAULT_BUDGET_BYTES) {
-            Ok(cache) => Some(cache),
-            Err(error) => {
-                eprintln!("vidcraft: storyboard cache disabled: {error}");
-                None
-            }
-        }
+        let conn = crate::cache::open_default()?;
+        Some(Self {
+            conn,
+            budget_bytes: DEFAULT_BUDGET_BYTES,
+        })
     }
 
     /// Open (creating if needed) a cache at `path` with a byte budget.
     pub fn open(path: &Path, budget_bytes: i64) -> Result<Self, String> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|error| format!("create {}: {error}", dir.display()))?;
-            restrict_permissions(dir, 0o700);
-        }
-        let conn = Connection::open(path)
-            .map_err(|error| format!("open {}: {error}", path.display()))?;
-        restrict_permissions(path, 0o600);
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|error| format!("busy timeout: {error}"))?;
-        // A cache does not need durable commits; normal keeps it safe enough.
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|error| format!("synchronous: {error}"))?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|error| format!("foreign keys: {error}"))?;
-        Self::init_schema(&conn)?;
+        let conn = crate::cache::open(path)?;
         Ok(Self {
             conn,
             budget_bytes,
         })
-    }
-
-    fn init_schema(conn: &Connection) -> Result<(), String> {
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| format!("user_version: {error}"))?;
-        if version != FORMAT_VERSION {
-            // A cache is disposable: discard an incompatible file.
-            conn.execute_batch("DROP TABLE IF EXISTS frames; DROP TABLE IF EXISTS storyboards;")
-                .map_err(|error| format!("drop old cache: {error}"))?;
-        }
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS storyboards (
-                key TEXT PRIMARY KEY,
-                fps INTEGER NOT NULL,
-                slot_count INTEGER NOT NULL,
-                duration_ms INTEGER NOT NULL,
-                thumb_w INTEGER NOT NULL,
-                thumb_h INTEGER NOT NULL,
-                bytes INTEGER NOT NULL,
-                last_used INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS frames (
-                key TEXT NOT NULL REFERENCES storyboards(key) ON DELETE CASCADE,
-                slot INTEGER NOT NULL,
-                jpeg BLOB NOT NULL,
-                PRIMARY KEY (key, slot)
-            ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS storyboards_last_used
-                ON storyboards(last_used);",
-        )
-        .map_err(|error| format!("create schema: {error}"))?;
-        conn.pragma_update(None, "user_version", FORMAT_VERSION)
-            .map_err(|error| format!("set user_version: {error}"))
     }
 
     /// Load the storyboard for `key` (possibly partial: resume), or `None`
@@ -478,24 +420,10 @@ fn is_jpeg(data: &[u8]) -> bool {
 }
 
 /// The cache holds video content: keep it private to the user.
-fn restrict_permissions(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
-            eprintln!(
-                "vidcraft: cannot restrict permissions of {}: {error}",
-                path.display()
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_db(name: &str) -> PathBuf {
         // A private subdirectory: never chmod the shared temp dir itself.
