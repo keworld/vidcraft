@@ -150,10 +150,13 @@ pub fn event_hits_video(
 /// Paint the mpv video as an underlay inside the given Ui. egui paints its
 /// chrome afterwards, on top. `video_timer`, when present, records the paint
 /// callback duration for the performance harness.
+/// `freeze` keeps the last video frame while a panel edge is dragged (the
+/// area changes every frame; re-rendering it would make the drag jump).
 pub fn paint_video(
     ui: &mut egui::Ui,
     renderer: Option<RenderHandle>,
     video_timer: Option<Arc<crate::perf::VideoTimer>>,
+    freeze: bool,
 ) {
     let Some(handle) = renderer else {
         // Do NOT use centered_and_justified here: it consumes the whole Ui
@@ -171,7 +174,7 @@ pub fn paint_video(
         let h = (info.viewport.height() * scale).round().max(1.0) as i32;
         // GL's origin is bottom-left.
         let y = info.screen_size_px[1] as i32 - (top + h);
-        let _ = handle.render(painter.gl(), x, y, w, h);
+        let _ = handle.render(painter.gl(), x, y, w, h, freeze);
         if let (Some(timer), Some(started)) = (&video_timer, started) {
             timer.store(started.elapsed());
         }

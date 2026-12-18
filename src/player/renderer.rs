@@ -101,6 +101,42 @@ fn needs_render(has_frame: bool, rendered: (i32, i32), requested: (i32, i32)) ->
     has_frame || rendered != requested
 }
 
+/// One 1:1 blit: source rect in the offscreen FBO, destination in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Blit {
+    source: (i32, i32, i32, i32),
+    destination: (i32, i32, i32, i32),
+}
+
+/// Show the last rendered frame centered, at 1:1, inside `viewport`, cropping
+/// when it does not fit. 1:1 keeps the aspect exact: no stretching.
+fn blit_rect(rendered: (i32, i32), viewport: (i32, i32, i32, i32)) -> Option<Blit> {
+    let (rendered_width, rendered_height) = rendered;
+    let (x, y, width, height) = viewport;
+    if rendered_width <= 0 || rendered_height <= 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let left = x + (width - rendered_width) / 2;
+    let top = y + (height - rendered_height) / 2;
+    // Clip the centered frame to the viewport (it can be larger).
+    let clip_left = left.max(x);
+    let clip_right = (left + rendered_width).min(x + width);
+    let clip_bottom = top.max(y);
+    let clip_top = (top + rendered_height).min(y + height);
+    if clip_left >= clip_right || clip_bottom >= clip_top {
+        return None;
+    }
+    // The FBO is stored bottom-up: dst y maps to src y mirrored.
+    let src_x0 = clip_left - left;
+    let src_x1 = clip_right - left;
+    let src_y0 = rendered_height - (clip_bottom - top);
+    let src_y1 = rendered_height - (clip_top - top);
+    Some(Blit {
+        source: (src_x0, src_y0, src_x1, src_y1),
+        destination: (clip_left, clip_bottom, clip_right, clip_top),
+    })
+}
+
 /// Allocation granularity: a resize drag changes the video area every frame,
 /// and recreating the texture/framebuffer each time was a visible hitch.
 const OFFSCREEN_STEP: i32 = 256;
@@ -130,6 +166,10 @@ pub struct RenderHandle {
 impl RenderHandle {
     /// Render the current mpv frame into the window framebuffer viewport
     /// (x, y, w, h), with a bottom-left origin.
+    /// `freeze` is set while the user drags a panel edge: the video area
+    /// changes every frame and re-rendering it would make the drag jump. The
+    /// last frame is blitted 1:1 (centered, cropped, never stretched) until
+    /// the drag ends.
     pub fn render(
         &self,
         gl: &glow::Context,
@@ -137,6 +177,7 @@ impl RenderHandle {
         y: i32,
         w: i32,
         h: i32,
+        freeze: bool,
     ) -> Result<(), Status> {
         if w <= 0 || h <= 0 {
             return Ok(());
@@ -146,6 +187,25 @@ impl RenderHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let offscreen = ensure_offscreen(gl, &mut slot, w, h)?;
+        if freeze {
+            if let Some(blit) = blit_rect(offscreen.rendered, (x, y, w, h)) {
+                unsafe {
+                    gl.blit_framebuffer(
+                        blit.source.0,
+                        blit.source.1,
+                        blit.source.2,
+                        blit.source.3,
+                        blit.destination.0,
+                        blit.destination.1,
+                        blit.destination.2,
+                        blit.destination.3,
+                        glow::COLOR_BUFFER_BIT,
+                        glow::NEAREST,
+                    );
+                }
+                return Ok(());
+            }
+        }
         let pending_frame = unsafe {
             mpv::mpv_render_context_update(self.ctx_addr as *mut c_void)
                 & mpv::MPV_RENDER_UPDATE_FRAME
@@ -379,6 +439,33 @@ mod tests {
             mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
         );
         assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
+    }
+
+    #[test]
+    fn frozen_blits_are_centered_and_cropped_never_stretched() {
+        let blit = |rendered, viewport| blit_rect(rendered, viewport).map(|b| (b.source, b.destination));
+        // Same size: exact copy, flipped.
+        assert_eq!(
+            blit((900, 555), (0, 0, 900, 555)),
+            Some(((0, 555, 900, 0), (0, 0, 900, 555)))
+        );
+        // Wider viewport: centered horizontally, still 1:1.
+        assert_eq!(
+            blit((900, 555), (0, 0, 1000, 555)),
+            Some(((0, 555, 900, 0), (50, 0, 950, 555)))
+        );
+        // Narrower viewport: cropped equally on both sides, not scaled.
+        assert_eq!(
+            blit((900, 555), (0, 0, 800, 555)),
+            Some(((50, 555, 850, 0), (0, 0, 800, 555)))
+        );
+        // Offset viewport (the video area is not at the window origin).
+        assert_eq!(
+            blit((100, 50), (10, 20, 200, 100)),
+            Some(((0, 50, 100, 0), (60, 45, 160, 95)))
+        );
+        // Nothing rendered yet.
+        assert_eq!(blit((0, 0), (0, 0, 800, 600)), None);
     }
 
     #[test]
