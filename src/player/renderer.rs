@@ -190,6 +190,11 @@ impl RenderHandle {
         if freeze {
             if let Some(blit) = blit_rect(offscreen.rendered, (x, y, w, h)) {
                 unsafe {
+                    // Same binding as the normal path: read the mpv frame,
+                    // draw to the window. Without it the blit reads the
+                    // window itself and smears the UI around.
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(offscreen.fbo));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
                     gl.blit_framebuffer(
                         blit.source.0,
                         blit.source.1,
@@ -202,6 +207,7 @@ impl RenderHandle {
                         glow::COLOR_BUFFER_BIT,
                         glow::NEAREST,
                     );
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 }
                 return Ok(());
             }
