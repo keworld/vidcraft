@@ -295,7 +295,7 @@ pub fn playlist_panel(
         }
     };
     // Captions are cached per width bucket; drop them all if they pile up.
-    if state.captions.len() > 1024 {
+    if state.captions.len() > 2048 {
         state.captions.clear();
     }
     let mut cells: Vec<(usize, egui::Rect)> = Vec::new();
@@ -429,7 +429,9 @@ pub fn playlist_panel(
                                     } else {
                                         egui::FontId::proportional(11.0)
                                     };
-                                    let bucket = (rect.width() / 4.0) as u32;
+                                    // 16 px buckets: a resize drag re-measures
+                                    // four times less often than at 4 px.
+                                    let bucket = (rect.width() / 16.0) as u32;
                                     let caption = state
                                         .captions
                                         .entry((item.id, bucket))
@@ -610,6 +612,47 @@ mod tests {
         // Outside the visible grid: after the last visible cell.
         assert_eq!(grid_drop_target(&cells, egui::pos2(500.0, 500.0)), 13);
         assert_eq!(grid_drop_target(&[], egui::pos2(1.0, 1.0)), 0);
+    }
+
+    /// Performance probe: width sweep like dragging the dock edge.
+    /// Run: cargo test playlist_resize_benchmark -- --ignored --nocapture
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn playlist_resize_benchmark() {
+        use std::time::Instant;
+        let mut playlist = Playlist::new();
+        for index in 0..2000 {
+            let _ = playlist.append_item(&format!("/tmp/clip{index}.mp4"), "", None);
+        }
+        let mut order = PlaybackOrder::new(1);
+        let mut state = PlaylistPanelState::default();
+        let ctx = egui::Context::default();
+        let mut times = Vec::new();
+        for width in (200..=900).step_by(5) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(width as f32);
+                ui.set_height(700.0);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+            });
+            output.textures_delta.clear();
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut sorted = times;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "playlist resize sweep (2000 items, 200..900 px): p50={:.2} ms p95={:.2} ms max={:.2} ms",
+            crate::perf::percentile(&sorted, 0.5),
+            crate::perf::percentile(&sorted, 0.95),
+            sorted.last().copied().unwrap_or(0.0)
+        );
     }
 
     /// Performance probe (Phase 10): lays out a 10 000-item playlist.

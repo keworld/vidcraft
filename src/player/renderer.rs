@@ -88,8 +88,21 @@ pub fn render_params(fbo: &mpv_opengl_fbo, flip_y: &i32) -> [mpv_render_param; 3
 struct Offscreen {
     fbo: glow::Framebuffer,
     texture: glow::Texture,
-    width: i32,
-    height: i32,
+    /// Allocation size of the texture; the rendered area (w x h) may be
+    /// smaller during a resize.
+    allocated: (i32, i32),
+}
+
+/// Allocation granularity: a resize drag changes the video area every frame,
+/// and recreating the texture/framebuffer each time was a visible hitch.
+const OFFSCREEN_STEP: i32 = 256;
+
+/// Texture size for a requested render size, rounded up to whole steps.
+fn allocation_for(width: i32, height: i32) -> (i32, i32) {
+    let round = |value: i32| {
+        ((value.max(1) + OFFSCREEN_STEP - 1) / OFFSCREEN_STEP) * OFFSCREEN_STEP
+    };
+    (round(width), round(height))
 }
 
 /// mpv_render_context wrapper.
@@ -157,7 +170,9 @@ fn ensure_offscreen(
     height: i32,
 ) -> Result<Offscreen, Status> {
     if let Some(existing) = slot {
-        if existing.width == width && existing.height == height {
+        // Reuse while the requested area still fits: resizing only recreates
+        // the GL objects when a new step is crossed.
+        if existing.allocated.0 >= width && existing.allocated.1 >= height {
             return Ok(*existing);
         }
         unsafe {
@@ -167,6 +182,7 @@ fn ensure_offscreen(
         *slot = None;
     }
     let init_error = |message: String| Status::error(StatusCode::Init, message);
+    let (allocated_width, allocated_height) = allocation_for(width, height);
     unsafe {
         let texture = gl
             .create_texture()
@@ -176,8 +192,8 @@ fn ensure_offscreen(
             glow::TEXTURE_2D,
             0,
             glow::RGBA8 as i32,
-            width,
-            height,
+            allocated_width,
+            allocated_height,
             0,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
@@ -210,8 +226,7 @@ fn ensure_offscreen(
         let offscreen = Offscreen {
             fbo,
             texture,
-            width,
-            height,
+            allocated: (allocated_width, allocated_height),
         };
         *slot = Some(offscreen);
         Ok(offscreen)
@@ -344,6 +359,15 @@ mod tests {
             mpv::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS
         );
         assert_eq!(params[2].param_type, 0, "array must be NULL-terminated");
+    }
+
+    #[test]
+    fn offscreen_allocations_are_stepped() {
+        // Rounded up to whole steps, so a resize drag reuses the texture.
+        assert_eq!(allocation_for(900, 555), (1024, 768));
+        assert_eq!(allocation_for(1024, 768), (1024, 768));
+        assert_eq!(allocation_for(1025, 768), (1280, 768));
+        assert_eq!(allocation_for(0, 0), (256, 256));
     }
 
     #[test]
