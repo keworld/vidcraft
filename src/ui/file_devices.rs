@@ -4,7 +4,7 @@
 //! egui-file-dialog lists every `sysinfo` disk as `/dev/sdX` (system disk
 //! included). VidCraft plugs in its own [`FileSystem`] that keeps only mounts
 //! under the user mount roots - where data drives and removable media live -
-//! and displays `LABEL (mount point)`, e.g. `DATA1 (/media/keworld/DATA1)`.
+//! and displays just the filesystem label, e.g. `DATA1`.
 
 use std::collections::HashMap;
 use std::io;
@@ -89,11 +89,6 @@ struct MountEntry {
     mount_point: PathBuf,
 }
 
-/// `LABEL (mount point)` - the name shown in the dialog.
-fn display_name(label: &str, mount_point: &Path) -> String {
-    format!("{label} ({})", mount_point.display())
-}
-
 /// Data-drive mounts from `/proc/self/mounts`: real block devices only, and
 /// never a system filesystem (those are not under a user mount root).
 fn parse_mounts(text: &str) -> Vec<MountEntry> {
@@ -159,8 +154,10 @@ pub fn video_devices(canonicalize_paths: bool) -> Disks {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
+            // Only the label is shown; the mount point is still what the
+            // entry navigates to.
             Disk::new(
-                Some(&display_name(&label, &entry.mount_point)),
+                Some(&label),
                 &entry.mount_point,
                 is_removable(&device),
                 canonicalize_paths,
@@ -251,12 +248,17 @@ tmpfs /tmp tmpfs rw 0 0
     }
 
     #[test]
-    fn mount_fields_are_unescaped_and_named_by_label() {
+    fn mount_fields_are_unescaped_and_devices_show_only_the_label() {
         assert_eq!(unescape_mount("/media/My\\040Disk"), "/media/My Disk");
-        assert_eq!(
-            display_name("DATA1", Path::new("/media/keworld/DATA1")),
-            "DATA1 (/media/keworld/DATA1)"
+        let disk = Disk::new(
+            Some("DATA1"),
+            Path::new("/media/keworld/DATA1"),
+            false,
+            false,
         );
+        assert_eq!(disk.display_name(), "DATA1");
+        // The mount point is still what the entry navigates to.
+        assert_eq!(disk.mount_point(), Path::new("/media/keworld/DATA1"));
         let entries = parse_mounts("/dev/sdb1 /mnt/My\\040Disk xfs rw 0 0\n");
         assert_eq!(entries[0].mount_point, PathBuf::from("/mnt/My Disk"));
     }
