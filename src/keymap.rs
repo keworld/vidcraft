@@ -184,6 +184,23 @@ pub fn take_shortcut(
     None
 }
 
+/// Whether a key is a modifier itself (`Ctrl`, `Shift`, ...): egui reports the
+/// physical modifier keys as key presses, but they are part of the chord being
+/// recorded, never its key.
+pub fn is_modifier_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+            | egui::Key::SuperLeft
+            | egui::Key::SuperRight
+    )
+}
+
 /// The chord pressed this frame as a spec string (for the recorder UI); an
 /// empty string means Escape cancelled it.
 pub fn capture(ctx: &egui::Context) -> Option<String> {
@@ -200,6 +217,10 @@ pub fn capture(ctx: &egui::Context) -> Option<String> {
             };
             if *key == egui::Key::Escape {
                 return Some(String::new());
+            }
+            // Ctrl alone is not a chord: wait for the real key.
+            if is_modifier_key(*key) {
+                continue;
             }
             return Some(format(&Chord {
                 modifiers: *modifiers,
@@ -414,5 +435,44 @@ mod tests {
         );
         output.textures_delta.clear();
         assert_eq!(captured.as_deref(), Some("Ctrl+S"));
+    }
+
+    #[test]
+    fn capture_ignores_a_modifier_pressed_alone() {
+        // egui reports the physical Ctrl key as a key press: recording
+        // Ctrl+F must not end on Ctrl.
+        let ctx = egui::Context::default();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let mut captured = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Key {
+                        key: egui::Key::ControlLeft,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::F,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                captured = capture(ui.ctx());
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(captured.as_deref(), Some("Ctrl+F"));
     }
 }
