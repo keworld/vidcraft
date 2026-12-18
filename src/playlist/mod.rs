@@ -49,6 +49,9 @@ pub struct Playlist {
     current_index: Option<usize>,
     current_id: u64,
     next_id: u64,
+    /// Bumped on every content change (insert/remove/move/sort): UI caches
+    /// key on it instead of rebuilding per frame.
+    revision: u64,
 }
 
 impl Playlist {
@@ -69,6 +72,16 @@ impl Playlist {
 
     pub fn items(&self) -> &[PlaylistItem] {
         &self.items
+    }
+
+    /// Content revision: changes whenever items are inserted, removed,
+    /// moved or sorted.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn item_at(&self, index: usize) -> Option<&PlaylistItem> {
@@ -150,6 +163,7 @@ impl Playlist {
         if self.current_index.is_some_and(|current| current >= row) {
             self.set_current_index_internal(Some(self.current_index.unwrap() + inserted));
         }
+        self.bump_revision();
         true
     }
 
@@ -173,6 +187,7 @@ impl Playlist {
                 self.set_current_index_internal(Some(index));
             }
         }
+        self.bump_revision();
         true
     }
 
@@ -212,6 +227,7 @@ impl Playlist {
             }
             _ => {}
         }
+        self.bump_revision();
         true
     }
 
@@ -269,9 +285,12 @@ impl Playlist {
         });
         let unchanged = sorted.iter().map(|item| item.id).eq(old_ids);
         self.items = sorted;
-        if !unchanged && self.current_id != 0 {
-            let index = self.index_of_id(self.current_id);
-            self.set_current_index_internal(index);
+        if !unchanged {
+            self.bump_revision();
+            if self.current_id != 0 {
+                let index = self.index_of_id(self.current_id);
+                self.set_current_index_internal(index);
+            }
         }
         true
     }
@@ -352,6 +371,21 @@ mod tests {
 
     fn item(path: &str) -> PlaylistItem {
         PlaylistItem::new(path)
+    }
+
+    #[test]
+    fn revision_tracks_content_changes() {
+        let mut playlist = Playlist::new();
+        let start = playlist.revision();
+        playlist.append_item("/media/a.mp4", "", None);
+        assert!(playlist.revision() > start);
+        let after_append = playlist.revision();
+        // A sort that changes nothing does not invalidate caches.
+        playlist.sort_items(SortMode::Name, true);
+        assert_eq!(playlist.revision(), after_append);
+        playlist.append_item("/media/b.mp4", "", None);
+        playlist.move_rows(0, 1, 2);
+        assert!(playlist.revision() > after_append);
     }
 
     #[test]

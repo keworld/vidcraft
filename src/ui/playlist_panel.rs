@@ -47,6 +47,11 @@ pub struct PlaylistPanelState {
     pub collapsed: bool,
     /// Preview textures of the grid (bounded LRU).
     textures: crate::ui::file_preview::ThumbnailCache,
+    /// Filtered indices, valid for the stored (filter, playlist revision).
+    visible_cache: Option<(String, u64, std::rc::Rc<Vec<usize>>)>,
+    /// Elided captions by (item id, width bucket): resizing re-measures only
+    /// when the bucket changes.
+    captions: std::collections::HashMap<(u64, u32), String>,
 }
 
 impl Default for PlaylistPanelState {
@@ -58,6 +63,8 @@ impl Default for PlaylistPanelState {
             sort_ascending: true,
             collapsed: false,
             textures: crate::ui::file_preview::ThumbnailCache::new(PREVIEW_TEXTURES),
+            visible_cache: None,
+            captions: std::collections::HashMap::new(),
         }
     }
 }
@@ -263,9 +270,27 @@ pub fn playlist_panel(
     );
 
     let current = playlist.current_index();
-    let visible: Vec<usize> = (0..playlist.len())
-        .filter(|index| matches_filter(playlist, *index, &state.filter))
-        .collect();
+    // The filtered list is rebuilt only when the filter or the playlist
+    // changes: filtering 10k items every frame was a visible cost.
+    let revision = playlist.revision();
+    let visible: std::rc::Rc<Vec<usize>> = match &state.visible_cache {
+        Some((filter, cached, visible)) if filter == &state.filter && *cached == revision => {
+            visible.clone()
+        }
+        _ => {
+            let visible: std::rc::Rc<Vec<usize>> = std::rc::Rc::new(
+                (0..playlist.len())
+                    .filter(|index| matches_filter(playlist, *index, &state.filter))
+                    .collect(),
+            );
+            state.visible_cache = Some((state.filter.clone(), revision, visible.clone()));
+            visible
+        }
+    };
+    // Captions are cached per width bucket; drop them all if they pile up.
+    if state.captions.len() > 1024 {
+        state.captions.clear();
+    }
     let mut cells: Vec<(usize, egui::Rect)> = Vec::new();
     let mut play: Option<usize> = None;
     let mut remove: Option<usize> = None;
@@ -392,8 +417,14 @@ pub fn playlist_panel(
                                     } else {
                                         egui::FontId::proportional(11.0)
                                     };
-                                    let caption =
-                                        elide(ui, &item.title, &font, rect.width() - 4.0);
+                                    let bucket = (rect.width() / 4.0) as u32;
+                                    let caption = state
+                                        .captions
+                                        .entry((item.id, bucket))
+                                        .or_insert_with(|| {
+                                            elide(ui, &item.title, &font, rect.width() - 4.0)
+                                        })
+                                        .clone();
                                     ui.painter().text(
                                         egui::pos2(rect.center().x, image_rect.bottom() + 2.0),
                                         egui::Align2::CENTER_TOP,

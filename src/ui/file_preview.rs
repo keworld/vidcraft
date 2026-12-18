@@ -132,14 +132,9 @@ impl ThumbnailCache {
             return None;
         }
         if path.is_file() {
-            if let Some(image) = load_cached_image(path) {
-                let texture = upload(ctx, path, image);
-                self.insert(path.to_path_buf(), texture.clone());
-                return Some(texture);
-            }
-            if is_video(path) {
-                self.enqueue(ctx, path);
-            }
+            // Cache reads, JPEG/PNG decoding and ffmpeg all run in the
+            // worker: the UI thread only uploads the finished image.
+            self.enqueue(ctx, path);
         }
         None
     }
@@ -230,18 +225,28 @@ fn load_cached_image(path: &Path) -> Option<egui::ColorImage> {
 /// wake the UI.
 fn preview_worker(jobs: Receiver<PathBuf>, results: Sender<PreviewResult>, ctx: egui::Context) {
     for path in jobs {
-        let jpeg = generate_preview(&path);
-        let image = jpeg.as_deref().and_then(decode_jpeg);
-        if image.is_some() {
-            if let (Some(jpeg), Some(cache)) = (&jpeg, preview_cache_path(&path)) {
-                write_private(&cache, jpeg);
+        let image = load_cached_image(&path).or_else(|| {
+            if is_video(&path) {
+                generate_and_store(&path)
+            } else {
+                None
             }
-        }
+        });
         if results.send(PreviewResult { path, image }).is_err() {
             break;
         }
         ctx.request_repaint();
     }
+}
+
+/// Decode one frame and keep it in our own cache for the next run.
+fn generate_and_store(path: &Path) -> Option<egui::ColorImage> {
+    let jpeg = generate_preview(path)?;
+    let image = decode_jpeg(&jpeg)?;
+    if let Some(cache) = preview_cache_path(path) {
+        write_private(&cache, &jpeg);
+    }
+    Some(image)
 }
 
 /// ffmpeg arguments: one frame one second in, bounded to the preview width.
