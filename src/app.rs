@@ -1885,22 +1885,10 @@ impl eframe::App for VidCraftApp {
             ui.ctx().request_repaint_after(after);
         }
 
-        let mut control_rect = egui::Rect::NOTHING;
-        if !minimal && mode == PlacementMode::Stacked && !decision.hidden {
-            let advanced_visible = self
-                .settings
-                .get_bool("controls/advancedVisible")
-                .unwrap_or(false);
-            let background = control_panel::panel_background(self.tokens.chrome, mode, 1.0);
-            let panel = egui::Panel::bottom("control-panel").show(ui, |ui| {
-                control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                    self.control_panel_contents(ui, now, facts);
-                });
-            });
-            control_rect = panel.response.rect;
-            self.control_panel_state.set_panel_rect(control_rect);
-        }
-
+        // The playlist dock is laid out BEFORE the control panel in both
+        // placements, so it always spans the full height below the title bar
+        // and the control panel is pushed to its left (stacked) instead of
+        // sitting under it.
         // Playlist dock on the right (View > Playlist, Playlist > Show Playlist).
         if self.ui_state.effective_visible(ui_state::PLAYLIST_VISIBLE) {
             // The collapsed strip keeps its own panel id so each state keeps
@@ -1949,6 +1937,23 @@ impl eframe::App for VidCraftApp {
                     }
                 });
         }
+
+        let mut control_rect = egui::Rect::NOTHING;
+        if !minimal && mode == PlacementMode::Stacked && !decision.hidden {
+            let advanced_visible = self
+                .settings
+                .get_bool("controls/advancedVisible")
+                .unwrap_or(false);
+            let background = control_panel::panel_background(self.tokens.chrome, mode, 1.0);
+            let panel = egui::Panel::bottom("control-panel").show(ui, |ui| {
+                control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
+                    self.control_panel_contents(ui, now, facts);
+                });
+            });
+            control_rect = panel.response.rect;
+            self.control_panel_state.set_panel_rect(control_rect);
+        }
+
 
         let mut panels_time = panels_start.elapsed();
 
