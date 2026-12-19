@@ -1781,7 +1781,10 @@ impl VidCraftApp {
             if probe {
                 eprintln!("KEYS pass={} fired={id}", ctx.cumulative_pass_nr());
             }
-            crate::actions::dispatch(&id, &mut self.checkables, true);
+            // A toggle-enabled shortcut flips a checkable action instead of
+            // setting it (Ctrl+Shift+M toggles minimal mode).
+            let value = crate::keymap::dispatch_value(&self.settings, &self.checkables, &id);
+            crate::actions::dispatch(&id, &mut self.checkables, value);
         }
     }
 

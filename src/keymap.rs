@@ -137,6 +137,52 @@ pub fn bindings(settings: &Settings) -> Vec<(String, Vec<Chord>)> {
         .collect()
 }
 
+/// Effective shortcut text for display: the user override, else the
+/// metadata default; empty when unbound.
+pub fn effective_spec<'a>(settings: &'a Settings, action: &'a actions::Action) -> &'a str {
+    settings
+        .get(&format!("shortcuts/{}", action.id))
+        .or(action.shortcut)
+        .unwrap_or("")
+}
+
+/// Settings key of the toggle flag of one action's shortcut.
+pub fn toggle_key(action_id: &str) -> String {
+    format!("shortcuts/toggle/{action_id}")
+}
+
+/// Whether the shortcut of `action_id` toggles the action's state instead of
+/// turning it on (only meaningful for checkable actions).
+pub fn toggle_enabled(settings: &Settings, action_id: &str) -> bool {
+    settings
+        .get_bool(&toggle_key(action_id))
+        .unwrap_or(false)
+}
+
+/// Store (or clear) the toggle flag and persist it.
+pub fn set_toggle(settings: &mut Settings, action_id: &str, enabled: bool) {
+    let key = toggle_key(action_id);
+    if enabled {
+        settings.set(&key, "true");
+    } else {
+        settings.remove(&key);
+    }
+    let _ = settings.save();
+}
+
+/// Value to dispatch when a shortcut fires: a toggle-enabled shortcut of a
+/// checkable action flips its state, everything else triggers with `true`.
+pub fn dispatch_value(
+    settings: &Settings,
+    checkables: &actions::CheckableState,
+    action_id: &str,
+) -> bool {
+    match checkables.get(action_id) {
+        Some(current) if toggle_enabled(settings, action_id) => !current,
+        _ => true,
+    }
+}
+
 /// Duplicate chords across commands: `<id-a> <-> <id-b>: <chord>`.
 pub fn conflicts(bindings: &[(String, Vec<Chord>)]) -> Vec<String> {
     let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
@@ -285,6 +331,40 @@ mod tests {
         // An empty override disables a default.
         settings.set("shortcuts/playback.playPause", "");
         assert!(lookup(&bindings(&settings), "playback.playPause").is_none());
+    }
+
+    #[test]
+    fn effective_spec_prefers_the_override_and_can_disable_it() {
+        let mut settings = Settings::with_defaults();
+        let minimal = actions::metadata("view.minimalMode").unwrap();
+        assert_eq!(effective_spec(&settings, minimal), "Ctrl+Shift+M");
+        settings.set("shortcuts/view.minimalMode", "Ctrl+Shift+N");
+        assert_eq!(effective_spec(&settings, minimal), "Ctrl+Shift+N");
+        settings.set("shortcuts/view.minimalMode", "");
+        assert_eq!(effective_spec(&settings, minimal), "");
+    }
+
+    #[test]
+    fn a_toggle_shortcut_flips_the_checkable_instead_of_setting_it() {
+        let mut settings = Settings::with_defaults();
+        let mut state = actions::CheckableState::new();
+        // Not a toggle: the shortcut always turns the action on (the old
+        // one-way behavior).
+        assert!(dispatch_value(&settings, &state, "view.minimalMode"));
+        actions::dispatch("view.minimalMode", &mut state, true);
+        assert!(dispatch_value(&settings, &state, "view.minimalMode"));
+        // Toggle: the shortcut flips whatever the state is now.
+        set_toggle(&mut settings, "view.minimalMode", true);
+        assert!(toggle_enabled(&settings, "view.minimalMode"));
+        assert!(!dispatch_value(&settings, &state, "view.minimalMode"));
+        actions::dispatch("view.minimalMode", &mut state, false);
+        assert!(dispatch_value(&settings, &state, "view.minimalMode"));
+        // Non-checkable actions are commands: the value is irrelevant.
+        assert!(dispatch_value(&settings, &state, "playback.playPause"));
+        // Clearing the flag restores the one-way behavior.
+        set_toggle(&mut settings, "view.minimalMode", false);
+        assert!(!toggle_enabled(&settings, "view.minimalMode"));
+        assert!(dispatch_value(&settings, &state, "view.minimalMode"));
     }
 
     #[test]

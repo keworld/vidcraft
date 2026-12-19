@@ -176,6 +176,11 @@ impl Settings {
     /// Write all values to the config file (one `key=value` per line,
     /// sorted by key).
     pub fn save(&self) -> Result<(), String> {
+        // Tests exercise code that persists settings: they must never
+        // overwrite the real user configuration.
+        if cfg!(test) {
+            return Ok(());
+        }
         let path = config_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)

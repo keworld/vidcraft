@@ -205,7 +205,7 @@ fn menu_contents(
                         .into_iter()
                         .filter(|a| a.menu_path.split_once('/') == Some((menu, submenu)))
                     {
-                        action_row(ui, sub_action, state);
+                        action_row(ui, sub_action, state, settings);
                     }
                 });
             }
@@ -214,7 +214,7 @@ fn menu_contents(
                     ui.separator();
                 }
                 last_group = Some(action.group);
-                action_row(ui, action, state);
+                action_row(ui, action, state, settings);
             }
         }
     }
@@ -299,11 +299,21 @@ fn open_recent_submenu(
 }
 
 /// A checkable or command menu row for one action.
-fn action_row(ui: &mut egui::Ui, action: &Action, state: &mut CheckableState) {
+///
+/// The shortcut shown is the effective one (user override, else the metadata
+/// default), read from the settings every frame - reassigning a shortcut in
+/// the editor updates the menus immediately.
+fn action_row(
+    ui: &mut egui::Ui,
+    action: &Action,
+    state: &mut CheckableState,
+    settings: &crate::settings::Settings,
+) {
     let checked = state.get(action.id);
     let radio = is_radio(action.id);
-    // Metadata may list several bindings ("F;F11;Alt+Return"): show the first.
-    let shortcut = action.shortcut.map(|text| text.split(';').next().unwrap_or(text));
+    let spec = crate::keymap::effective_spec(settings, action);
+    // A spec may list several bindings ("F;F11;Alt+Return"): show the first.
+    let shortcut = (!spec.is_empty()).then(|| spec.split(';').next().unwrap_or(spec));
     let response = row(ui, action.label, shortcut, checked, radio);
     if response.clicked() {
         match checked {

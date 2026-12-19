@@ -508,16 +508,8 @@ fn action_matches(action: &actions::Action, spec: &str, needle: &str) -> bool {
         || spec.to_lowercase().contains(&needle)
 }
 
-/// Effective shortcut text of an action (override, else default).
-fn effective_spec(settings: &Settings, action: &actions::Action) -> String {
-    settings
-        .get(&format!("shortcuts/{}", action.id))
-        .or(action.shortcut)
-        .unwrap_or("")
-        .to_string()
-}
-
-/// Remove every shortcut override; returns how many were removed.
+/// Remove every shortcut override and toggle flag; returns how many were
+/// removed.
 fn reset_all_shortcuts(settings: &mut Settings) -> usize {
     let keys = settings.keys_with_prefix("shortcuts/");
     for key in &keys {
@@ -610,7 +602,7 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
                             .filter(|action| {
                                 action_matches(
                                     action,
-                                    &effective_spec(settings, action),
+                                    keymap::effective_spec(settings, action),
                                     &state.shortcut_filter,
                                 )
                             })
@@ -638,7 +630,10 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
                                         for action in rows {
                                             let key = format!("shortcuts/{}", action.id);
                                             let overridden = settings.get(&key).is_some();
-                                            let spec = effective_spec(settings, action);
+                                            // Owned: the toggle checkbox below
+                                            // mutates the settings.
+                                            let spec = keymap::effective_spec(settings, action)
+                                                .to_string();
                                             ui.add(
                                                 egui::Label::new(action.label).truncate(),
                                             );
@@ -653,6 +648,26 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
                                                         "default: {}",
                                                         action.shortcut.unwrap_or("none")
                                                     ));
+                                                }
+                                                // Checkable actions can have a
+                                                // toggle shortcut: it flips the
+                                                // state instead of setting it.
+                                                if action.checkable {
+                                                    let mut toggle = keymap::toggle_enabled(
+                                                        settings, action.id,
+                                                    );
+                                                    if ui
+                                                        .checkbox(&mut toggle, "toggle")
+                                                        .on_hover_text(
+                                                            "The shortcut flips the state \
+                                                             instead of turning it on",
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        keymap::set_toggle(
+                                                            settings, action.id, toggle,
+                                                        );
+                                                    }
                                                 }
                                             });
                                             // Buttons hug the right edge of
