@@ -87,29 +87,75 @@ fn menu_style(style: &mut egui::Style) {
     style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
 }
 
+/// How many leading menus fit in `available`, keeping room for the overflow
+/// button when some menus are left out.
+///
+/// Widths are the measured button widths from the previous frame; an unknown
+/// width (0) counts as fitting, so the very first frame draws everything and
+/// the next frame corrects.
+fn menus_that_fit(widths: &[f32], available: f32, spacing: f32, overflow_width: f32) -> usize {
+    let width = |index: usize| widths.get(index).copied().unwrap_or(0.0);
+    let all: f32 = (0..widths.len()).map(|index| width(index) + spacing).sum();
+    if all <= available {
+        return widths.len();
+    }
+    let mut used = overflow_width + spacing;
+    let mut fit = 0;
+    for index in 0..widths.len() {
+        if used + width(index) + spacing > available {
+            break;
+        }
+        used += width(index) + spacing;
+        fit += 1;
+    }
+    fit
+}
+
 /// Add the menu entries directly into the current (horizontal) Ui, so they
 /// can live inside the self-drawn title bar. Returns the rects of the
 /// top-level buttons so the title-bar drag logic can ignore them.
+///
+/// `widths` caches the measured button widths (index = menu position, one
+/// extra slot for the overflow button): menus that do not fit go into a "»"
+/// overflow menu instead of being cut off by the caption buttons.
 pub fn menu_bar_inline(
     state: &mut CheckableState,
     ui: &mut egui::Ui,
     settings: &mut crate::settings::Settings,
+    widths: &mut Vec<f32>,
 ) -> Vec<egui::Rect> {
+    let menus = top_level_menus();
+    widths.resize(menus.len() + 1, 0.0);
+    let spacing = 2.0;
+    let overflow_width = ui.spacing().interact_size.x.max(widths[menus.len()]);
+    let fit = menus_that_fit(&widths[..menus.len()], ui.available_width(), spacing, overflow_width);
+
     let mut rects = Vec::new();
     MenuBar::new().style(bar_style).ui(ui, |ui| {
-        for menu in top_level_menus() {
+        for (index, menu) in menus.iter().enumerate().take(fit) {
             let (response, _) =
-                MenuButton::new(menu).ui(ui, |ui| menu_contents(menu, state, settings, ui));
+                MenuButton::new(*menu).ui(ui, |ui| menu_contents(menu, state, settings, ui));
+            widths[index] = response.rect.width();
             let popup_id = egui::Popup::default_response_id(&response);
             // PhotoCraft behaviour: while a menu is open, hovering another
             // title switches to it; Alt+letter opens one like a click.
             let any_open = egui::Popup::is_any_open(ui.ctx());
             let this_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-            let mnemonic_pressed =
-                mnemonic(menu).is_some_and(|key| ui.input(|i| i.modifiers.alt && i.key_pressed(key)));
+            let mnemonic_pressed = mnemonic(menu)
+                .is_some_and(|key| ui.input(|i| i.modifiers.alt && i.key_pressed(key)));
             if mnemonic_pressed || (any_open && !this_open && response.hovered()) {
                 egui::Popup::open_id(ui.ctx(), popup_id);
             }
+            rects.push(response.rect);
+        }
+        if fit < menus.len() {
+            // The menus that do not fit stay reachable as submenus.
+            let (response, _) = MenuButton::new("»").ui(ui, |ui| {
+                for menu in &menus[fit..] {
+                    submenu_row(ui, menu, |ui| menu_contents(menu, state, settings, ui));
+                }
+            });
+            widths[menus.len()] = response.rect.width();
             rects.push(response.rect);
         }
     });
@@ -123,7 +169,7 @@ pub fn menu_bar(
     settings: &mut crate::settings::Settings,
 ) {
     ui.horizontal(|ui| {
-        menu_bar_inline(state, ui, settings);
+        menu_bar_inline(state, ui, settings, &mut Vec::new());
     });
 }
 
@@ -412,6 +458,22 @@ pub fn menu_heading(ui: &mut egui::Ui, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_overflow_reserves_room_before_dropping_menus() {
+        // Every menu fits: no overflow.
+        assert_eq!(menus_that_fit(&[40.0, 50.0, 60.0], 500.0, 2.0, 40.0), 3);
+        // Unknown widths (first frame) fit everything: the bar draws once,
+        // then corrects with the measured widths.
+        assert_eq!(menus_that_fit(&[0.0, 0.0, 0.0], 10.0, 2.0, 40.0), 3);
+        // 40+2 + 50+2 + 60+2 = 156 > 120: fit while keeping the overflow
+        // (40+2) room.
+        assert_eq!(menus_that_fit(&[40.0, 50.0, 60.0], 120.0, 2.0, 40.0), 1);
+        // Exactly the overflow button: nothing else fits, the overflow stays.
+        assert_eq!(menus_that_fit(&[40.0, 50.0], 30.0, 2.0, 40.0), 0);
+        // Available for all but the last: 40+2+50+2 = 94 <= 96.
+        assert_eq!(menus_that_fit(&[40.0, 50.0], 96.0, 2.0, 40.0), 2);
+    }
 
     #[test]
     fn top_menus_come_from_metadata() {

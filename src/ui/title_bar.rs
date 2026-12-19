@@ -20,6 +20,9 @@ use crate::ui::icons;
 #[derive(Debug, Default)]
 pub struct TitleBarState {
     last_click: Option<(Instant, Vec2)>,
+    /// Measured top-level menu widths, so the menu bar can move the menus
+    /// that no longer fit into its overflow button (one frame behind).
+    menu_widths: Vec<f32>,
 }
 
 /// Caption button size, flush in the corner.
@@ -101,6 +104,11 @@ pub fn title_bar(
                     .max_rect(left_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
+                    // Space contract: the menus own [left edge..caption
+                    // buttons] and nothing outside it - a narrow window
+                    // clips them instead of drawing text under the caption
+                    // buttons (whose background is transparent).
+                    ui.set_clip_rect(left_rect);
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let (brand_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
@@ -110,7 +118,12 @@ pub fn title_bar(
                     );
                     // Menu bar lives inside the title bar (PhotoCraft-style).
                     if show_menus {
-                        crate::ui::chrome::menu_bar_inline(state, ui, settings)
+                        crate::ui::chrome::menu_bar_inline(
+                            state,
+                            ui,
+                            settings,
+                            &mut bar_state.menu_widths,
+                        )
                     } else {
                         Vec::new()
                     }
