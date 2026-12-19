@@ -2001,25 +2001,78 @@ impl eframe::App for VidCraftApp {
         // and the control panel is pushed to its left (stacked) instead of
         // sitting under it.
         // Playlist dock on the right (View > Playlist, Playlist > Show Playlist).
-        if self.ui_state.effective_visible(ui_state::PLAYLIST_VISIBLE) {
-            // The collapsed strip keeps its own panel id so each state keeps
-            // its remembered width.
-            let collapsed = self.playlist_panel.collapsed;
-            let panel = if collapsed {
-                egui::Panel::right("playlist-collapsed").exact_size(30.0)
-            } else {
+        // The layout plan owns the horizontal space contract: it clamps the
+        // dock against the video floor (so the separator stops instead of
+        // squeezing its neighbours) and degrades the dock - strip, then
+        // hidden - when the window itself is too small. It runs every frame,
+        // so a window resize is handled exactly like a separator drag.
+        let frame_margin = egui::Frame::side_top_panel(ui.style()).total_margin().sum().x;
+        let layout_input = crate::ui::layout::LayoutInput {
+            region: ui.available_rect_before_wrap(),
+            playlist: crate::ui::layout::PlaylistInput {
+                visible: self.ui_state.effective_visible(ui_state::PLAYLIST_VISIBLE),
+                collapsed: self.playlist_panel.collapsed,
                 // The row width is content width; the panel's frame adds its
                 // margins outside it (egui's side panel frame).
-                let frame_margin =
-                    egui::Frame::side_top_panel(ui.style()).total_margin().sum().x;
-                let min_width = self.playlist_panel.min_width + frame_margin;
-                egui::Panel::right("playlist")
-                    // Restored from the config, never below the action row.
-                    .default_size(self.playlist_width.max(min_width))
-                    // Never narrower than the action button row: it must stay
-                    // on one line (measured by the panel itself).
-                    .min_size(min_width)
-                    .resizable(true)
+                min_width: self.playlist_panel.min_width + frame_margin,
+                requested_width: self.playlist_width,
+            },
+            video_min: crate::ui::layout::VIDEO_MIN_SIZE,
+        };
+        let plan = crate::ui::layout::plan(layout_input);
+        debug_assert!(plan.is_consistent(&layout_input));
+        if std::env::var_os("PV_LAYOUT_PROBE").is_some() {
+            eprintln!(
+                "LAYOUT region={:?} playlist_min={} requested={} -> {:?} range={:?} taken={} content={:?} degraded={}",
+                layout_input.region,
+                layout_input.playlist.min_width,
+                layout_input.playlist.requested_width,
+                plan.playlist,
+                plan.playlist_width,
+                plan.playlist_taken,
+                plan.content,
+                plan.degraded,
+            );
+        }
+        if plan.playlist != crate::ui::layout::PlaylistState::Hidden {
+            // The collapsed strip keeps its own panel id so each state keeps
+            // its remembered width.
+            let panel = match plan.playlist {
+                crate::ui::layout::PlaylistState::Collapsed => {
+                    // The strip is 30 px: a compact frame so the 26 px expand
+                    // button fits inside it (the standard side-panel margins
+                    // would make the content wider than the strip, and egui
+                    // then reserves nothing for the panel).
+                    egui::Panel::right("playlist-collapsed")
+                        .frame(
+                            egui::Frame::side_top_panel(ui.style())
+                                .inner_margin(egui::Margin::symmetric(2, 8)),
+                        )
+                        .show_separator_line(false)
+                        .exact_size(crate::ui::layout::PLAYLIST_COLLAPSED_WIDTH)
+                }
+                _ => {
+                    // After a temporary clamp (small window), the preferred
+                    // width comes back as soon as it fits again.
+                    if plan.playlist_width.max >= self.playlist_width
+                        && !ui.input(|input| input.pointer.any_down())
+                    {
+                        crate::ui::layout::restore_preferred_width(
+                            ui.ctx(),
+                            "playlist",
+                            self.playlist_width,
+                        );
+                    }
+                    egui::Panel::right("playlist")
+                        // Restored from the config, never below the action row.
+                        .default_size(plan.playlist_width.clamp(self.playlist_width))
+                        // Never narrower than the action button row: it must
+                        // stay on one line (measured by the panel itself).
+                        .min_size(plan.playlist_width.min)
+                        // Never wider than the video floor allows.
+                        .max_size(plan.playlist_width.max)
+                        .resizable(true)
+                }
             };
             let shown = panel.show(ui, |ui| {
                     let requests = playlist_panel::playlist_panel(
@@ -2027,6 +2080,7 @@ impl eframe::App for VidCraftApp {
                         &mut self.playlist,
                         &mut self.playlist_order,
                         &mut self.playlist_panel,
+                        plan.playlist == crate::ui::layout::PlaylistState::Collapsed,
                     );
                     for request in requests {
                         match request {
@@ -2049,10 +2103,15 @@ impl eframe::App for VidCraftApp {
                         }
                     }
                 });
-            if !collapsed {
-                // Remember the dragged width; it is saved once idle and
-                // restored as the default size on the next start.
-                let width = shown.response.rect.width();
+            // Remember the width only when the USER dragged the separator:
+            // a width change caused by the plan clamping the dock in a small
+            // window must not overwrite the saved preference.
+            let resizing = ui
+                .ctx()
+                .read_response(crate::ui::layout::panel_resize_id("playlist"))
+                .is_some_and(|response| response.dragged() || response.drag_stopped());
+            if plan.playlist == crate::ui::layout::PlaylistState::Expanded && resizing {
+                let width = shown.response.rect.width().min(plan.playlist_width.max);
                 if (width - self.playlist_width).abs() > 0.5 {
                     self.playlist_width = width;
                     self.playlist_width_changed_at = Some(now);
@@ -2093,10 +2152,12 @@ impl eframe::App for VidCraftApp {
                         self.control_panel_contents(ui, now, facts);
                     });
                 });
-            control_rect = panel.response.rect;
+            // The panel's response rect is its outer content rect, which can
+            // reach past the space the dock gave it; hit tests and autohide
+            // must only ever see the visible part.
+            control_rect = panel.response.rect.intersect(plan.content);
             self.control_panel_state.set_panel_rect(control_rect);
         }
-
 
         let mut panels_time = panels_start.elapsed();
 
@@ -2216,7 +2277,17 @@ impl eframe::App for VidCraftApp {
                         self.control_panel_contents(ui, now, facts);
                     });
                 });
-            control_rect = area.response.rect;
+            // The Area is anchored to the video and must stay inside it: the
+            // transport row wraps instead of overflowing (layout contract).
+            // +4: a wrapped row reports one item spacing past the last widget
+            // it could not place (egui measurement, nothing is painted there).
+            debug_assert!(
+                area.response.rect.max.x <= video_rect.max.x + 4.0,
+                "control panel {:?} escaped the video {:?}",
+                area.response.rect,
+                video_rect
+            );
+            control_rect = area.response.rect.intersect(video_rect);
             self.control_panel_state.set_panel_rect(control_rect);
             panels_time += overlay_start.elapsed();
         }
@@ -2517,6 +2588,9 @@ pub fn run(
     let startup_state = UiState::load(&settings);
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_decorations(false)
+        // The layout contract's floor: below this no region can keep its
+        // minimum, so the window itself must not get smaller.
+        .with_min_inner_size(crate::ui::layout::MIN_WINDOW_SIZE)
         .with_inner_size([900.0, 600.0]);
     if let Some((position, size)) =
         parse_geometry(settings.get("window/normalGeometry").unwrap_or(""))

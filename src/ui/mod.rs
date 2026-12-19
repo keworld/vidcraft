@@ -10,6 +10,7 @@ pub mod file_preview;
 pub mod title_bar;
 pub mod icon_data;
 pub mod icons;
+pub mod layout;
 pub mod playlist_panel;
 pub mod transport_panel;
 pub mod control_panel;

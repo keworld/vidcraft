@@ -5,7 +5,8 @@
 //! Control panel layout (user-approved): one row with
 //! `[previous | Play/Pause | Next | Stop | Rewind | Repeat | Shuffle]`,
 //! optionally followed by the resume offer `[Watch from start (mm:ss)]`, a
-//! flexible gap, then `[Mute | volume slider]`.
+//! flexible gap, then `[Mute | volume slider]`. The row wraps instead of
+//! overflowing when the panel is narrow (layout space contract).
 
 use egui::{self, Vec2};
 
@@ -104,7 +105,9 @@ pub fn transport_panel(
     resume_offer: Option<f64>,
 ) -> TransportChanges {
     let mut changes = TransportChanges::default();
-    ui.horizontal(|ui| {
+    // Wrapped, never overflowing: when the panel is narrow the row grows in
+    // height instead of painting outside its region (layout space contract).
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for id in LEADING {
             let Some(action) = actions::metadata(id) else {
@@ -150,7 +153,11 @@ pub fn transport_panel(
         // right-to-left layout would reverse its direction).
         const MUTE_WIDTH: f32 = 30.0;
         let right_width = MUTE_WIDTH + ui.spacing().item_spacing.x + VOLUME_WIDTH;
-        ui.add_space((ui.available_width() - right_width).max(0.0));
+        // `available_width()` is the whole line in a wrapped layout: use the
+        // space actually left after the cursor, or the spacer would push the
+        // right group onto a new line and make the row wider than its region.
+        let remaining = ui.max_rect().right() - ui.cursor().min.x;
+        ui.add_space((remaining - right_width).max(0.0));
 
         let mute = icons::icon_button(
             ui,
@@ -218,6 +225,43 @@ mod tests {
         assert_eq!(wheel_volume(50, 0), 50);
         // Several notches in one frame apply once each, still clamped.
         assert_eq!(wheel_volume(50, 3), 65);
+    }
+
+    /// The row wraps inside a narrow region instead of painting outside it:
+    /// the layout space contract holds even below the old ~415 px minimum.
+    #[test]
+    fn the_transport_row_wraps_instead_of_overflowing() {
+        let ctx = egui::Context::default();
+        let mut state = CheckableState::new();
+        // The unbreakable floor is the widest item (the volume slider).
+        for width in [110.0, 120.0, 200.0] {
+            let mut area_rect = egui::Rect::NOTHING;
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(400.0, 400.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let area = egui::Area::new(egui::Id::new("probe"))
+                            .fixed_pos(egui::Pos2::ZERO)
+                            .show(ui.ctx(), |ui| {
+                                ui.set_width(width);
+                                transport_panel(&mut state, ui, false, 50, None);
+                            });
+                        area_rect = area.response.rect;
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            assert!(
+                area_rect.width() <= width + 1.0,
+                "width={width}: area={area_rect:?}"
+            );
+        }
     }
 
     #[test]

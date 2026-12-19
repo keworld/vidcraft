@@ -231,17 +231,22 @@ fn caption_galley(
 }
 
 /// Draw the playlist dock inside the given UI.
+///
+/// `collapsed` is the resolved render mode (the user's toggle OR the layout
+/// plan forcing the strip because the window is too small), never just the
+/// stored state: a 30 px panel must draw the 30 px content.
 pub fn playlist_panel(
     ui: &mut egui::Ui,
     playlist: &mut Playlist,
     order: &mut PlaybackOrder,
     state: &mut PlaylistPanelState,
+    collapsed: bool,
 ) -> Vec<PlaylistRequest> {
     let probe_started = std::time::Instant::now();
     let mut requests = Vec::new();
 
     // Collapsed to a strip: only the expand button remains.
-    if state.collapsed {
+    if collapsed {
         if crate::ui::icons::icon_button(ui, "chevron-left", 26.0, "Expand playlist", false)
             .clicked()
         {
@@ -678,15 +683,16 @@ mod tests {
         let mut state = PlaylistPanelState::default();
         let mut requests = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            requests = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+            requests = playlist_panel(ui, &mut playlist, &mut order, &mut state, false);
         });
         output.textures_delta.clear();
         assert!(requests.is_empty());
 
         // Collapsed to a strip it draws only the expand button.
         state.collapsed = true;
+        let collapsed = state.collapsed;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            requests = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+            requests = playlist_panel(ui, &mut playlist, &mut order, &mut state, collapsed);
         });
         output.textures_delta.clear();
         assert!(requests.is_empty());
@@ -710,7 +716,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(width);
                 ui.set_height(600.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, state, false);
             });
             output.textures_delta.clear();
         };
@@ -744,7 +750,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(width);
                 ui.set_height(600.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state, false);
             });
             output.textures_delta.clear();
             eprintln!("width {width:5.1} -> min_width {:5.1}", state.min_width);
@@ -843,7 +849,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(400.0);
                 ui.set_height(800.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, state, false);
             });
             output.textures_delta.clear();
         };
@@ -937,7 +943,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(width as f32);
                 ui.set_height(700.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state, false);
             });
             output.textures_delta.clear();
             times.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -977,7 +983,7 @@ mod tests {
             let start = Instant::now();
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(400.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state, false);
             });
             output.textures_delta.clear();
             if frame >= 2 {
