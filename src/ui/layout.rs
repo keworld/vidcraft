@@ -17,8 +17,8 @@ use egui::{Rect, Vec2};
 /// Guard band kept between two dock regions so their rects never touch.
 pub const GUARD: f32 = 1.0;
 
-/// Width of the collapsed playlist strip (expand button only).
-pub const PLAYLIST_COLLAPSED_WIDTH: f32 = 30.0;
+/// Inset of the floating playlist toggle from the video's top-right corner.
+pub const COLLAPSE_BUTTON_MARGIN: f32 = 8.0;
 
 /// Floor of the video surface: the picture stays usable and the control panel
 /// (which overlays it in Overlay placement) keeps room for its wrapped rows.
@@ -72,6 +72,10 @@ pub struct LayoutInput {
 }
 
 /// The dock state the plan resolved to.
+///
+/// `Collapsed` takes no space at all: the dock is gone and only a floating
+/// toggle over the video remains. `Hidden` is the user turning the playlist
+/// off entirely (View > Playlist), so not even the toggle is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistState {
     Hidden,
@@ -117,31 +121,20 @@ pub fn plan(input: LayoutInput) -> LayoutPlan {
         PlaylistState::Hidden
     };
     let mut width_range = SizeRange::new(expanded_min, expanded_min);
-    match state {
-        PlaylistState::Expanded => {
-            let max = (region_w - reserved - GUARD).max(0.0);
-            if max >= expanded_min {
-                width_range = SizeRange::new(expanded_min, max);
-            } else if PLAYLIST_COLLAPSED_WIDTH + reserved + GUARD <= region_w {
-                // The expanded dock cannot keep its own minimum: degrade to
-                // the strip before touching the video floor.
-                state = PlaylistState::Collapsed;
-            } else {
-                // Even the strip would push the video below its floor: hide.
-                state = PlaylistState::Hidden;
-            }
+    if state == PlaylistState::Expanded {
+        let max = (region_w - reserved - GUARD).max(0.0);
+        if max >= expanded_min {
+            width_range = SizeRange::new(expanded_min, max);
+        } else {
+            // The expanded dock cannot keep its own minimum: collapse it. The
+            // collapsed toggle floats over the video and takes no space, so
+            // there is nothing left to hide for.
+            state = PlaylistState::Collapsed;
         }
-        PlaylistState::Collapsed => {
-            if PLAYLIST_COLLAPSED_WIDTH + reserved + GUARD > region_w {
-                state = PlaylistState::Hidden;
-            }
-        }
-        PlaylistState::Hidden => {}
     }
 
     let playlist_taken = match state {
-        PlaylistState::Hidden => 0.0,
-        PlaylistState::Collapsed => PLAYLIST_COLLAPSED_WIDTH.min(region_w),
+        PlaylistState::Hidden | PlaylistState::Collapsed => 0.0,
         PlaylistState::Expanded => width_range.clamp(input.playlist.requested_width),
     };
     let content_width = (region_w - playlist_taken).max(0.0);
@@ -189,10 +182,7 @@ impl LayoutPlan {
             && self.content.min.y >= region.min.y
             && self.content.max.y <= region.max.y + 0.01;
         let taken_ok = match self.playlist {
-            PlaylistState::Hidden => self.playlist_taken == 0.0,
-            PlaylistState::Collapsed => {
-                self.playlist_taken == PLAYLIST_COLLAPSED_WIDTH.min(region.width().max(0.0))
-            }
+            PlaylistState::Hidden | PlaylistState::Collapsed => self.playlist_taken == 0.0,
             PlaylistState::Expanded => {
                 self.playlist_width.min <= self.playlist_taken + 0.01
                     && self.playlist_taken <= self.playlist_width.max + 0.01
@@ -252,25 +242,26 @@ mod tests {
     }
 
     #[test]
-    fn the_playlist_collapses_before_it_hides() {
-        // Expanded min 212 + video 200 + guard does not fit in 400, but the
-        // 30 px strip does.
+    fn the_playlist_collapses_to_a_floating_toggle_when_it_cannot_fit() {
+        // Expanded min 212 + video 200 + guard does not fit in 400: collapse.
         let collapsed = plan(input(400.0, 300.0, false));
         assert_eq!(collapsed.playlist, PlaylistState::Collapsed);
-        assert_eq!(collapsed.playlist_taken, PLAYLIST_COLLAPSED_WIDTH);
+        // Collapsed takes no space: the content column keeps the whole width.
+        assert_eq!(collapsed.playlist_taken, 0.0);
+        assert_eq!(collapsed.content.width(), 400.0);
         assert!(!collapsed.degraded);
-        // Too small even for the strip: hidden, and the content column keeps
-        // the whole width.
-        let hidden = plan(input(200.0, 300.0, false));
-        assert_eq!(hidden.playlist, PlaylistState::Hidden);
-        assert_eq!(hidden.playlist_taken, 0.0);
-        assert_eq!(hidden.content.width(), 200.0);
+        // Even at the video floor the toggle still fits (it floats).
+        let tiny = plan(input(200.0, 300.0, false));
+        assert_eq!(tiny.playlist, PlaylistState::Collapsed);
+        assert_eq!(tiny.content.width(), 200.0);
+        assert!(!tiny.degraded);
     }
 
     #[test]
     fn an_already_collapsed_or_hidden_playlist_is_left_alone() {
         let collapsed = plan(input(1000.0, 300.0, true));
         assert_eq!(collapsed.playlist, PlaylistState::Collapsed);
+        assert_eq!(collapsed.playlist_taken, 0.0);
         let mut hidden_input = input(1000.0, 300.0, false);
         hidden_input.playlist.visible = false;
         assert_eq!(plan(hidden_input).playlist, PlaylistState::Hidden);
@@ -299,14 +290,9 @@ mod tests {
                         },
                         |ui| {
                             match plan.playlist {
-                                PlaylistState::Hidden => {}
-                                PlaylistState::Collapsed => {
-                                    egui::Panel::right("playlist-collapsed")
-                                        .exact_size(PLAYLIST_COLLAPSED_WIDTH)
-                                        .show(ui, |ui| {
-                                            ui.take_available_space();
-                                        });
-                                }
+                                // Collapsed draws only a floating toggle: no
+                                // panel, no reserved space.
+                                PlaylistState::Hidden | PlaylistState::Collapsed => {}
                                 PlaylistState::Expanded => {
                                     egui::Panel::right("playlist")
                                         .default_size(

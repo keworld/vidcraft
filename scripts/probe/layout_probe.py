@@ -256,12 +256,17 @@ def analyze(png, geometry, expect, log_path):
     want = expect["dock"]
     if want == "any":
         pass
-    elif want == "hidden":
+    elif want in ("hidden", "collapsed"):
         if dock is not None:
-            return False, f"playlist should be hidden, measured dock={dock}"
-    elif want == "collapsed":
-        if dock is None or abs(dock - 30) > 2:
-            return False, f"playlist should be the 30 px strip, measured {dock}"
+            return False, f"playlist should be gone, measured dock={dock}"
+        # The floating toggle is the only thing left when collapsed; it sits
+        # at the video's top-right corner and is absent when hidden.
+        if region_top is not None:
+            corner = px[int(w - 8 - 13), int(region_top + 8 + 13)]
+            if want == "collapsed" and max(corner) <= 20:
+                return False, f"floating toggle missing at the top-right (pixel {corner})"
+            if want == "hidden" and max(corner) > 20:
+                return False, f"no toggle expected when hidden (pixel {corner})"
     elif want == "min":
         if dock is None or not (196 <= dock <= 240):
             return False, f"playlist should sit at its measured minimum, measured {dock}"

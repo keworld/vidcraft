@@ -190,6 +190,28 @@ pub fn icon_button(
     }
 }
 
+/// Icon button with a painted background, for floating overlays (the
+/// collapsed playlist toggle): the background is always visible and hover
+/// adds the usual highlight. The icon stays opaque on top.
+pub fn floating_icon_button(
+    ui: &mut egui::Ui,
+    name: &str,
+    size: f32,
+    tooltip: &str,
+    background: Color32,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let visuals = ui.style().interact(&response);
+    ui.painter()
+        .rect_filled(rect, visuals.corner_radius, background);
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    }
+    draw_icon(ui, name, rect.shrink(size * 0.18), visuals.fg_stroke.color);
+    response.on_hover_text(tooltip)
+}
+
 /// The icon that stands for a transport/toolbar action.
 pub fn action_icon(id: &str, playing: bool, muted: bool) -> &'static str {
     match id {

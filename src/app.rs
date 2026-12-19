@@ -2034,53 +2034,35 @@ impl eframe::App for VidCraftApp {
                 plan.degraded,
             );
         }
-        if plan.playlist != crate::ui::layout::PlaylistState::Hidden {
-            // The collapsed strip keeps its own panel id so each state keeps
-            // its remembered width.
-            let panel = match plan.playlist {
-                crate::ui::layout::PlaylistState::Collapsed => {
-                    // The strip is 30 px: a compact frame so the 26 px expand
-                    // button fits inside it (the standard side-panel margins
-                    // would make the content wider than the strip, and egui
-                    // then reserves nothing for the panel).
-                    egui::Panel::right("playlist-collapsed")
-                        .frame(
-                            egui::Frame::side_top_panel(ui.style())
-                                .inner_margin(egui::Margin::symmetric(2, 8)),
-                        )
-                        .show_separator_line(false)
-                        .exact_size(crate::ui::layout::PLAYLIST_COLLAPSED_WIDTH)
-                }
-                _ => {
-                    // After a temporary clamp (small window), the preferred
-                    // width comes back as soon as it fits again.
-                    if plan.playlist_width.max >= self.playlist_width
-                        && !ui.input(|input| input.pointer.any_down())
-                    {
-                        crate::ui::layout::restore_preferred_width(
-                            ui.ctx(),
-                            "playlist",
-                            self.playlist_width,
-                        );
-                    }
-                    egui::Panel::right("playlist")
-                        // Restored from the config, never below the action row.
-                        .default_size(plan.playlist_width.clamp(self.playlist_width))
-                        // Never narrower than the action button row: it must
-                        // stay on one line (measured by the panel itself).
-                        .min_size(plan.playlist_width.min)
-                        // Never wider than the video floor allows.
-                        .max_size(plan.playlist_width.max)
-                        .resizable(true)
-                }
-            };
+        // A collapsed playlist reserves nothing: the video owns the whole
+        // content column and only the floating toggle is drawn later.
+        if plan.playlist == crate::ui::layout::PlaylistState::Expanded {
+            // After a temporary clamp (small window), the preferred width
+            // comes back as soon as it fits again.
+            if plan.playlist_width.max >= self.playlist_width
+                && !ui.input(|input| input.pointer.any_down())
+            {
+                crate::ui::layout::restore_preferred_width(
+                    ui.ctx(),
+                    "playlist",
+                    self.playlist_width,
+                );
+            }
+            let panel = egui::Panel::right("playlist")
+                // Restored from the config, never below the action row.
+                .default_size(plan.playlist_width.clamp(self.playlist_width))
+                // Never narrower than the action button row: it must stay on
+                // one line (measured by the panel itself).
+                .min_size(plan.playlist_width.min)
+                // Never wider than the video floor allows.
+                .max_size(plan.playlist_width.max)
+                .resizable(true);
             let shown = panel.show(ui, |ui| {
                     let requests = playlist_panel::playlist_panel(
                         ui,
                         &mut self.playlist,
                         &mut self.playlist_order,
                         &mut self.playlist_panel,
-                        plan.playlist == crate::ui::layout::PlaylistState::Collapsed,
                     );
                     for request in requests {
                         match request {
@@ -2110,7 +2092,7 @@ impl eframe::App for VidCraftApp {
                 .ctx()
                 .read_response(crate::ui::layout::panel_resize_id("playlist"))
                 .is_some_and(|response| response.dragged() || response.drag_stopped());
-            if plan.playlist == crate::ui::layout::PlaylistState::Expanded && resizing {
+            if resizing {
                 let width = shown.response.rect.width().min(plan.playlist_width.max);
                 if (width - self.playlist_width).abs() > 0.5 {
                     self.playlist_width = width;
@@ -2254,6 +2236,45 @@ impl eframe::App for VidCraftApp {
                 });
             });
         self.last_video_rect = Some(central.response.rect);
+
+        // Collapsed playlist: a floating toggle over the video's top-right
+        // corner. It reserves no layout space (the video owns the whole
+        // content column) and sits above the video like the overlay control
+        // panel at the bottom. The icon is flipped from the expanded header's
+        // collapse chevron.
+        if plan.playlist == crate::ui::layout::PlaylistState::Collapsed {
+            let video_rect = central.response.rect;
+            let opacity = self
+                .settings
+                .get_f64("controls/overlayOpacity")
+                .unwrap_or(0.85) as f32;
+            let background = control_panel::panel_background(
+                self.tokens.chrome,
+                PlacementMode::Overlay,
+                opacity,
+            );
+            let size = 26.0;
+            let margin = crate::ui::layout::COLLAPSE_BUTTON_MARGIN;
+            egui::Area::new(egui::Id::new("playlist-toggle"))
+                .order(egui::Order::Middle)
+                .fixed_pos(egui::pos2(
+                    video_rect.max.x - margin - size,
+                    video_rect.min.y + margin,
+                ))
+                .show(ui.ctx(), |ui| {
+                    if crate::ui::icons::floating_icon_button(
+                        ui,
+                        "chevron-left",
+                        size,
+                        "Expand playlist",
+                        background,
+                    )
+                    .clicked()
+                    {
+                        self.playlist_panel.collapsed = false;
+                    }
+                });
+        }
 
         // Overlay control panel: an Area above the video, anchored to the
         // bottom of the video area (above the status bar when visible). Middle
