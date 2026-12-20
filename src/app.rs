@@ -131,6 +131,8 @@ pub struct VidCraftApp {
     storyboard: StoryboardService,
     /// Storyboard generation waits for the duration once the file is loaded.
     storyboard_pending: bool,
+    /// Fullscreen cursor auto-hide state.
+    cursor_autohide: CursorAutohide,
     /// A preload for the current file is waiting for its duration.
     preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
@@ -200,6 +202,68 @@ fn drag_preview_target(
         return None;
     }
     preview
+}
+
+/// Cursor auto-hide in fullscreen: the pointer disappears after 3 s without
+/// movement and comes back on the next move.
+#[derive(Debug, Default)]
+struct CursorAutohide {
+    last_pos: Option<egui::Pos2>,
+    last_move: Option<Instant>,
+    hidden: bool,
+}
+
+impl CursorAutohide {
+    const IDLE: Duration = Duration::from_secs(3);
+
+    /// Feed one frame. Returns `Some(visible)` when the cursor visibility must
+    /// change, and how long until `update` must run again (so the hide fires
+    /// without any input event).
+    fn update(
+        &mut self,
+        now: Instant,
+        pointer: Option<egui::Pos2>,
+        fullscreen: bool,
+    ) -> (Option<bool>, Option<Duration>) {
+        if !fullscreen {
+            self.last_pos = pointer;
+            self.last_move = None;
+            if self.hidden {
+                self.hidden = false;
+                return (Some(true), None);
+            }
+            return (None, None);
+        }
+        if pointer != self.last_pos {
+            self.last_pos = pointer;
+            self.last_move = Some(now);
+            let shown = if self.hidden {
+                self.hidden = false;
+                Some(true)
+            } else {
+                None
+            };
+            // Schedule the hide even if nothing else repaints.
+            return (shown, Some(Self::IDLE));
+        }
+        let last_move = match self.last_move {
+            Some(last) => last,
+            None => {
+                self.last_move = Some(now);
+                now
+            }
+        };
+        let elapsed = now.saturating_duration_since(last_move);
+        if !self.hidden && elapsed >= Self::IDLE {
+            self.hidden = true;
+            return (Some(false), None);
+        }
+        if self.hidden {
+            (None, None)
+        } else {
+            (None, Some(Self::IDLE.saturating_sub(elapsed)))
+        }
+    }
 }
 
 /// The P indicator belongs to a deliberate pause: not while a media switch
@@ -324,6 +388,7 @@ impl VidCraftApp {
             overlay_thumbnail: None,
             storyboard,
             storyboard_pending: false,
+            cursor_autohide: CursorAutohide::default(),
             preload_pending: false,
             seek_handoff: None,
             pending_seek_after_load: None,
@@ -1941,6 +2006,19 @@ impl eframe::App for VidCraftApp {
         if let Some(perf) = &mut self.perf {
             perf.begin_frame(ui.ctx().cumulative_pass_nr());
         }
+        // Fullscreen: hide the pointer after 3 s of stillness, restore it on
+        // the next move. Scheduled repaint makes the hide fire with no input.
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let (cursor_change, cursor_repaint) =
+            self.cursor_autohide
+                .update(now, pointer, self.checkables.fullscreen);
+        if let Some(visible) = cursor_change {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorVisible(visible));
+        }
+        if let Some(after) = cursor_repaint {
+            ui.ctx().request_repaint_after(after);
+        }
         // mpv events update position/duration/pause/end state; drain them
         // before anything reads the player.
         let events_start = Instant::now();
@@ -2785,6 +2863,52 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_cursor_hides_after_three_seconds_and_returns_on_move() {
+        let base = Instant::now();
+        let mut state = CursorAutohide::default();
+        let pos = egui::pos2(100.0, 100.0);
+        // First frame: no change, a repaint is scheduled for the hide.
+        let (change, repaint) = state.update(base, Some(pos), true);
+        assert_eq!(change, None);
+        assert_eq!(repaint, Some(CursorAutohide::IDLE));
+        // Still for 2 s: still visible.
+        let (change, _) = state.update(base + Duration::from_secs(2), Some(pos), true);
+        assert_eq!(change, None);
+        // 3 s without movement: hide.
+        let (change, _) = state.update(base + Duration::from_secs(3), Some(pos), true);
+        assert_eq!(change, Some(false));
+        // Anything later stays hidden until a move.
+        let (change, _) = state.update(base + Duration::from_secs(9), Some(pos), true);
+        assert_eq!(change, None);
+        // A move shows it again and restarts the timer.
+        let (change, repaint) = state.update(
+            base + Duration::from_secs(10),
+            Some(pos + egui::vec2(5.0, 0.0)),
+            true,
+        );
+        assert_eq!(change, Some(true));
+        assert_eq!(repaint, Some(CursorAutohide::IDLE));
+        let (change, _) = state.update(base + Duration::from_secs(13), Some(pos + egui::vec2(5.0, 0.0)), true);
+        assert_eq!(change, Some(false));
+    }
+
+    #[test]
+    fn leaving_fullscreen_restores_the_cursor() {
+        let base = Instant::now();
+        let mut state = CursorAutohide::default();
+        let pos = egui::pos2(10.0, 10.0);
+        let _ = state.update(base, Some(pos), true);
+        let _ = state.update(base + Duration::from_secs(4), Some(pos), true);
+        // Hidden while fullscreen...
+        assert!(state.hidden);
+        // ...shown again as soon as fullscreen ends.
+        let (change, repaint) = state.update(base + Duration::from_secs(5), Some(pos), false);
+        assert_eq!(change, Some(true));
+        assert_eq!(repaint, None);
+        assert!(!state.hidden);
+    }
 
     #[test]
     fn drag_preview_target_only_when_storyboard_disabled_and_dragging() {
