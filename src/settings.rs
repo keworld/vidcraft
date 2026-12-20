@@ -32,6 +32,9 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("playback/seekThrottleMs", "0".to_string()),
         ("playback/resumeEnabled", "true".to_string()),
         ("audio/volumeStep", "5".to_string()),
+        // Multi-window mode (default): off means one window, later launches
+        // forward their files to it.
+        ("multiInstance", "true".to_string()),
         ("autoScanFolder", "true".to_string()),
         ("scanRecursive", "false".to_string()),
         ("playlist/repeatMode", "0".to_string()),
@@ -278,6 +281,7 @@ mod tests {
         assert_eq!(settings.get_f64("playback/defaultSpeed"), Some(1.0));
         assert_eq!(settings.get_int("playback/seekStep"), Some(5));
         assert_eq!(settings.get_int("audio/volumeStep"), Some(5));
+        assert_eq!(settings.get_bool("multiInstance"), Some(true));
         assert_eq!(settings.get_bool("autoScanFolder"), Some(true));
         assert_eq!(settings.get_bool("scanRecursive"), Some(false));
         assert_eq!(settings.get_int("playlist/repeatMode"), Some(0));

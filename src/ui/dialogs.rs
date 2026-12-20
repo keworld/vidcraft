@@ -29,6 +29,7 @@ pub struct DialogOutcome {
 struct PreferencesDraft {
     default_speed: String,
     seek_step: i32,
+    multi_instance: bool,
     storyboard_enabled: bool,
     storyboard_threads: i32,
     show_previews: bool,
@@ -47,6 +48,7 @@ impl PreferencesDraft {
                 settings.get_f64("playback/defaultSpeed").unwrap_or(1.0)
             ),
             seek_step: settings.get_int("playback/seekStep").unwrap_or(5) as i32,
+            multi_instance: settings.get_bool("multiInstance").unwrap_or(true),
             storyboard_enabled: settings.get_bool("storyboard/enabled").unwrap_or(true),
             storyboard_threads: settings
                 .get_int("storyboard/threads")
@@ -302,6 +304,18 @@ fn show_preferences(
             egui::ScrollArea::vertical()
                 .max_height(max_height)
                 .show(ui, |ui| {
+            ui.heading("Application");
+            ui.checkbox(
+                &mut draft.multi_instance,
+                "Allow multiple windows (multi instance)",
+            );
+            if !draft.multi_instance {
+                ui.label(
+                    "One window: opening another video adds it to the playlist and plays it here.",
+                );
+            }
+            ui.label("Applies on the next launch.");
+            ui.separator();
             ui.heading("Playback");
             egui::Grid::new("preferences-playback")
                 .num_columns(2)
@@ -454,6 +468,7 @@ fn show_preferences(
                         Some("Subtitle outline color must be #RRGGBB.".to_string());
                     state.preferences = Some(draft);
                 } else {
+                    settings.set("multiInstance", draft.multi_instance);
                     settings.set("playback/defaultSpeed", speed);
                     settings.set("playback/seekStep", draft.seek_step);
                     let previous_threads =
@@ -813,11 +828,13 @@ mod tests {
         settings.set("playback/defaultSpeed", 1.5);
         settings.set("playback/seekStep", 5);
         settings.set("storyboard/threads", 4);
+        settings.set("multiInstance", false);
         settings.set("fileDialog/showPreviews", false);
         let draft = PreferencesDraft::from_settings(&settings);
         assert_eq!(draft.default_speed, "1.50");
         assert_eq!(draft.seek_step, 5);
         assert_eq!(draft.storyboard_threads, 4);
+        assert!(!draft.multi_instance);
         assert!(!draft.show_previews);
         assert!(draft.auto_scan);
         assert!(!draft.scan_recursive);

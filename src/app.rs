@@ -94,7 +94,9 @@ pub struct VidCraftApp {
     renderer: Option<Renderer>,
     player: Player,
     settings: Settings,
-    path: Option<String>,
+    startup_paths: Vec<String>,
+    /// Paths forwarded by later launches in one-instance mode (empty = focus).
+    forwarded_paths: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     checkables: CheckableState,
     notifications: NotificationCenter,
     gl: Option<Arc<glow::Context>>,
@@ -298,7 +300,8 @@ impl VidCraftApp {
             renderer: None,
             player,
             settings,
-            path: None,
+            startup_paths: Vec::new(),
+            forwarded_paths: None,
             checkables,
             notifications: NotificationCenter::new(),
             gl: None,
@@ -369,8 +372,17 @@ impl VidCraftApp {
         self
     }
 
-    pub fn with_path(mut self, path: Option<String>) -> Self {
-        self.path = path;
+    pub fn with_paths(mut self, paths: Vec<String>) -> Self {
+        self.startup_paths = paths;
+        self
+    }
+
+    /// Receiver of paths forwarded by later launches (one-instance mode).
+    pub fn with_forwarded_paths(
+        mut self,
+        forwarded: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
+    ) -> Self {
+        self.forwarded_paths = forwarded;
         self
     }
 
@@ -503,24 +515,37 @@ impl VidCraftApp {
 
     // ----- files, folders and jobs --------------------------------------------
 
-    fn open_paths(&mut self, paths: Vec<PathBuf>, play_first: bool) {
-        let mut first_added = None;
+    /// Append paths (folders are scanned) and return the playlist indexes
+    /// that were actually added, in order.
+    fn append_paths(&mut self, paths: Vec<PathBuf>) -> Vec<usize> {
+        let mut added = Vec::new();
         for path in paths {
             if path.is_dir() {
                 self.start_scan(path.to_string_lossy().into_owned(), false);
             } else {
                 let text = path.to_string_lossy().into_owned();
-                if self.playlist.append_item(&text, "", None).is_some()
-                    && first_added.is_none()
-                {
-                    first_added = Some(self.playlist.len() - 1);
+                if self.playlist.append_item(&text, "", None).is_some() {
+                    added.push(self.playlist.len() - 1);
                 }
             }
         }
+        added
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>, play_first: bool) {
+        let added = self.append_paths(paths);
         if play_first {
-            if let Some(index) = first_added {
-                self.play_playlist_index(index);
+            if let Some(index) = added.first() {
+                self.play_playlist_index(*index);
             }
+        }
+    }
+
+    /// Append paths and start the newest (last added) item.
+    fn open_paths_play_newest(&mut self, paths: Vec<PathBuf>) {
+        let added = self.append_paths(paths);
+        if let Some(index) = added.last() {
+            self.play_playlist_index(*index);
         }
     }
 
@@ -1112,18 +1137,43 @@ impl VidCraftApp {
             }
         }
         if !media.is_empty() {
-            self.open_paths(media, true);
+            if self.settings.get_bool("multiInstance").unwrap_or(true) {
+                self.open_paths(media, true);
+            } else {
+                // One-window mode: keep what is playing and switch to the
+                // newest dropped video.
+                self.open_paths_play_newest(media);
+            }
         }
     }
 
     fn handle_startup_path(&mut self) {
-        if let Some(path) = self.path.take() {
-            self.open_paths(vec![PathBuf::from(path)], true);
+        if !self.startup_paths.is_empty() {
+            let paths: Vec<PathBuf> = self.startup_paths.drain(..).map(PathBuf::from).collect();
+            self.open_paths(paths, true);
             // PV_PAUSE applies once the startup file is loaded.
             if self.pause_at_startup {
                 self.pause_at_startup = false;
                 self.pending_autoplay = None;
                 let _ = self.player.pause();
+            }
+        }
+    }
+
+    /// Paths forwarded by a later launch in one-instance mode: add them to the
+    /// playlist and play the newest one in this window.
+    fn poll_forwarded_paths(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.forwarded_paths.as_ref() else {
+            return;
+        };
+        let mut messages = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            messages.push(message);
+        }
+        for paths in messages {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if !paths.is_empty() {
+                self.open_paths_play_newest(paths);
             }
         }
     }
@@ -2543,6 +2593,7 @@ impl eframe::App for VidCraftApp {
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());
         self.handle_startup_path();
+        self.poll_forwarded_paths(ui.ctx());
         self.persist_resume(now);
         self.persist_ui_state(now);
         let playlist_rows = self.playlist.len();
@@ -2662,10 +2713,11 @@ fn parse_geometry(text: &str) -> Option<(egui::Pos2, egui::Vec2)> {
 /// fullscreen/pause flags and initialized player backend.
 pub fn run(
     settings: Settings,
-    path: Option<String>,
+    paths: Vec<String>,
     fullscreen_at_startup: bool,
     pause_at_startup: bool,
     player: Player,
+    forwarded_paths: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
 ) {
     // The whole window frame is drawn by egui (PhotoCraft-style), so the
     // native decorations are disabled and custom resize handles are used.
@@ -2705,7 +2757,8 @@ pub fn run(
             // starts rendering even when the pointer is outside the window.
             crate::player::event_loop::set_repaint_context(cc.egui_ctx.clone());
             let mut app = VidCraftApp::new(settings, player)
-                .with_path(path)
+                .with_paths(paths)
+                .with_forwarded_paths(forwarded_paths)
                 .with_startup_flags(pause_at_startup);
             app.applied_always_on_top = startup_always_on_top;
             if fullscreen_at_startup {

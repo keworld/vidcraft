@@ -31,30 +31,28 @@ mod subtitle;
 mod resume;
 mod file_id;
 mod storyboard;
+mod instance;
 
 
 /// Parsed command line.
 struct Cli {
     reset_ui: bool,
-    path: Option<String>,
+    /// Media paths to open (double-click / drag onto the launcher).
+    paths: Vec<String>,
     help: bool,
 }
 
 fn parse_args(args: &[String]) -> Cli {
     let mut cli = Cli {
         reset_ui: false,
-        path: None,
+        paths: Vec::new(),
         help: false,
     };
     for arg in args {
         match arg.as_str() {
             "--reset-ui" => cli.reset_ui = true,
             "--help" => cli.help = true,
-            _ => {
-                if cli.path.is_none() {
-                    cli.path = Some(arg.clone());
-                }
-            }
+            _ => cli.paths.push(arg.clone()),
         }
     }
     cli
@@ -69,7 +67,7 @@ fn env_flag_is_one(name: &str) -> bool {
 }
 
 fn print_usage() {
-    println!("Usage: vidcraft [--reset-ui] [file]");
+    println!("Usage: vidcraft [--reset-ui] [file...]");
 }
 
 fn main() {
@@ -97,6 +95,23 @@ fn main() {
     }
 
     let mut settings = settings::load();
+    // One-window mode (multiInstance off): forward paths to the running
+    // instance and exit. Best effort: IPC failure never blocks startup.
+    let multi_instance = settings.get_bool("multiInstance").unwrap_or(true);
+    // Forward absolute paths: the running instance resolves them in its own
+    // working directory.
+    let initial_paths: Vec<std::path::PathBuf> = cli
+        .paths
+        .iter()
+        .map(|path| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
+        })
+        .collect();
+    let forwarded_paths = match instance::acquire(!multi_instance, &initial_paths) {
+        instance::Acquire::Forwarded => return,
+        instance::Acquire::Primary(receiver) => Some(receiver),
+        instance::Acquire::Unguarded => None,
+    };
     if reset_ui {
         // --reset-ui / PV_RESET_UI resets only the UI-state registry, never
         // the whole configuration.
@@ -114,7 +129,14 @@ fn main() {
     for conflict in keymap::conflicts(&keymap::bindings(&settings)) {
         eprintln!("vidcraft: shortcut conflict: {conflict}");
     }
-    app::run(settings, cli.path, fullscreen_at_startup, pause_at_startup, backend);
+    app::run(
+        settings,
+        cli.paths,
+        fullscreen_at_startup,
+        pause_at_startup,
+        backend,
+        forwarded_paths,
+    );
 }
 
 #[cfg(test)]
@@ -125,7 +147,7 @@ mod tests {
     fn parse_args_no_arguments() {
         let cli = parse_args(&[]);
         assert!(!cli.reset_ui);
-        assert!(cli.path.is_none());
+        assert!(cli.paths.is_empty());
         assert!(!cli.help);
     }
 
@@ -145,7 +167,13 @@ mod tests {
     #[test]
     fn parse_args_optional_file_path() {
         let cli = parse_args(&["movie.mp4".to_string()]);
-        assert_eq!(cli.path, Some("movie.mp4".to_string()));
+        assert_eq!(cli.paths, vec!["movie.mp4".to_string()]);
+    }
+
+    #[test]
+    fn parse_args_keeps_every_media_path() {
+        let cli = parse_args(&["a.mp4".to_string(), "b.mkv".to_string()]);
+        assert_eq!(cli.paths, vec!["a.mp4".to_string(), "b.mkv".to_string()]);
     }
 
     #[test]
@@ -154,7 +182,7 @@ mod tests {
             "movie.mp4".to_string(),
             "--reset-ui".to_string(),
         ]);
-        assert_eq!(cli.path, Some("movie.mp4".to_string()));
+        assert_eq!(cli.paths, vec!["movie.mp4".to_string()]);
         assert!(cli.reset_ui);
     }
 }
