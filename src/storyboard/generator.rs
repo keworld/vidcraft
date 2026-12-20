@@ -311,6 +311,22 @@ pub fn parse_frame_rate(text: &str) -> Option<f64> {
     Some(num / den)
 }
 
+/// Media duration in milliseconds, from ffprobe.
+pub fn probe_duration_ms(path: &str) -> Option<u64> {
+    let args = super::command::args(super::command::StoryboardCommand::ProbeDuration { path });
+    let output = Command::new("ffprobe")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let seconds: f64 = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    Some((seconds * 1000.0).round() as u64)
+}
+
 /// Displayed size (SAR applied) of the first video stream, from ffprobe.
 pub fn probe_display_size(path: &str) -> Option<(f64, f64)> {
     let args = super::command::args(super::command::StoryboardCommand::ProbeDisplaySize { path });

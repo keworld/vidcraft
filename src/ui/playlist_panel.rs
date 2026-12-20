@@ -8,6 +8,7 @@ use egui;
 
 use crate::playlist::order::{PlaybackOrder, RepeatMode};
 use crate::playlist::{Playlist, SortMode};
+use crate::storyboard::preview::{HoverImage, HoveredItem};
 
 /// Grid metrics: cells have a fixed width (Ctrl+wheel zooms it), previews keep
 /// 16:9 and the caption sits below. Resizing the dock only changes how many
@@ -70,6 +71,11 @@ pub struct PlaylistPanelState {
     /// Laid-out captions by (item id, width bucket, current): resizing
     /// re-measures only when one of them changes.
     captions: std::collections::HashMap<(u64, u32, bool), std::sync::Arc<egui::Galley>>,
+    /// Item under the pointer this frame (set here, read by the app to drive
+    /// the hover preview).
+    pub hovered: Option<HoveredItem>,
+    /// Keyframe animation to draw over one item (set by the app).
+    pub hover_image: Option<HoverImage>,
 }
 
 impl Default for PlaylistPanelState {
@@ -86,6 +92,8 @@ impl Default for PlaylistPanelState {
             textures: crate::ui::file_preview::ThumbnailCache::new(PREVIEW_TEXTURES),
             visible_cache: None,
             captions: std::collections::HashMap::new(),
+            hovered: None,
+            hover_image: None,
         }
     }
 }
@@ -358,6 +366,7 @@ pub fn playlist_panel(
     let mut cells: Vec<(usize, egui::Rect)> = Vec::new();
     let mut play: Option<usize> = None;
     let mut remove: Option<usize> = None;
+    let mut hovered: Option<HoveredItem> = None;
 
     // Reserve the footer row so the list never grows past the panel (an
     // overflowing panel would push its separator into the control panel).
@@ -507,6 +516,25 @@ pub fn playlist_panel(
                                             );
                                         }
                                     }
+                                    // Hover animation (keyframe slideshow) drawn
+                                    // over the static preview of this item.
+                                    if let Some(image) = &state.hover_image {
+                                        if image.index == index {
+                                            let fitted = crate::ui::video_surface::fit_contain(
+                                                image_rect.shrink(2.0),
+                                                image.texture.size_vec2(),
+                                            );
+                                            ui.painter().image(
+                                                image.texture.id(),
+                                                fitted,
+                                                egui::Rect::from_min_max(
+                                                    egui::Pos2::ZERO,
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                egui::Color32::WHITE,
+                                            );
+                                        }
+                                    }
                                     let color = if current == Some(index) {
                                         ui.visuals().selection.bg_fill
                                     } else {
@@ -607,6 +635,15 @@ pub fn playlist_panel(
                                     {
                                         remove = Some(index);
                                     }
+                                    if response.hovered()
+                                        && !remove_hovered
+                                        && !response.dragged()
+                                    {
+                                        hovered = Some(HoveredItem {
+                                            index,
+                                            path: item.path.clone(),
+                                        });
+                                    }
                                     if response.clicked() {
                                         state.selected = Some(index);
                                     }
@@ -636,6 +673,7 @@ pub fn playlist_panel(
             })
         })
         .inner;
+    state.hovered = hovered;
     let grid_us = grid_started.elapsed().as_micros();
 
     if let Some(from) = dropped.map(|index| *index) {

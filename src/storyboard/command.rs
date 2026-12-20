@@ -12,6 +12,9 @@ pub enum StoryboardCommand<'a> {
     ProbeDisplaySize {
         path: &'a str,
     },
+    ProbeDuration {
+        path: &'a str,
+    },
     /// Scan keyframes only. Emits MJPEG frames for I-frames.
     ///
     /// `start_ms` resumes the scan after a watermark: `-ss` seeks there and
@@ -103,6 +106,15 @@ pub fn args(command: StoryboardCommand<'_>) -> Vec<String> {
             "stream=width,height,sample_aspect_ratio".into(),
             "-of".into(),
             "csv=p=0".into(),
+            file_arg(path),
+        ],
+        StoryboardCommand::ProbeDuration { path } => vec![
+            "-v".into(),
+            "error".into(),
+            "-show_entries".into(),
+            "format=duration".into(),
+            "-of".into(),
+            "default=nw=1:nk=1".into(),
             file_arg(path),
         ],
         StoryboardCommand::KeyframeScan {

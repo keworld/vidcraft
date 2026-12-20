@@ -146,6 +146,30 @@ impl StoryboardCache {
         })
     }
 
+    /// Layout a stored entry was written with, without needing the media.
+    pub fn stored_layout(&self, key: &str) -> Option<Layout> {
+        if !is_valid_key(key) {
+            return None;
+        }
+        let metadata = self.metadata(key).ok()??;
+        if metadata.fps <= 0 || metadata.slot_count <= 0 || metadata.duration_ms <= 0 {
+            return None;
+        }
+        Some(Layout {
+            fps: metadata.fps as u32,
+            slot_count: metadata.slot_count as usize,
+            duration_ms: metadata.duration_ms as u64,
+        })
+    }
+
+    /// Refresh the LRU stamp: the active media must never age into the
+    /// eviction victim while the user browses other previews.
+    pub fn mark_used(&self, key: &str) {
+        if is_valid_key(key) {
+            let _ = self.touch(key);
+        }
+    }
+
     fn metadata(&self, key: &str) -> Result<Option<StoredMetadata>, String> {
         self.conn
             .query_row(

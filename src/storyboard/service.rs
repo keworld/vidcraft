@@ -164,6 +164,9 @@ enum TextureKey {
 enum Phase {
     Idle,
     Scan,
+    /// Scan child stopped on purpose (a hover preview needs the single child);
+    /// the watermark allows resuming later.
+    Paused,
     Done,
 }
 
@@ -239,6 +242,31 @@ impl StoryboardService {
         duration_ms: u64,
         source_fps: Option<f64>,
     ) {
+        let layout = Layout::for_media(duration_ms, source_fps);
+        self.set_media_layout(path, media_key, layout);
+    }
+
+    /// Open a media for a hover preview: reuse the cached layout when the file
+    /// was seen before (thumbnails and previews share one keyframe cache),
+    /// else probe duration/frame rate once.
+    pub fn set_media_preview(&mut self, path: &str, media_key: &str) -> bool {
+        if let Some(layout) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.stored_layout(media_key))
+        {
+            self.set_media_layout(path, media_key, layout);
+            return true;
+        }
+        let Some(duration_ms) = super::generator::probe_duration_ms(path) else {
+            return false;
+        };
+        let source_fps = super::generator::probe_source_fps(path);
+        self.set_media(path, media_key, duration_ms, source_fps);
+        true
+    }
+
+    pub fn set_media_layout(&mut self, path: &str, media_key: &str, layout: Layout) {
         self.drain_results(usize::MAX);
         self.checkpoint();
         self.scanner = None;
@@ -249,7 +277,6 @@ impl StoryboardService {
         self.path = Some(path.to_string());
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = Generation(self.next_generation);
-        let layout = Layout::for_media(duration_ms, source_fps);
         self.buffer.reset(media_key.to_string(), layout, generation);
         self.textures.clear();
         self.texture_order.clear();
@@ -277,6 +304,65 @@ impl StoryboardService {
             }
         }
         self.start_scan(generation, path);
+    }
+
+    /// Whether a scan child is currently running.
+    pub fn is_scanning(&self) -> bool {
+        self.phase == Phase::Scan && self.scanner.is_some()
+    }
+
+    /// Stop the scan child on purpose (killed and reaped) keeping everything
+    /// decoded so far; [`Self::resume_scan`] continues from the watermark.
+    pub fn pause_scan(&mut self) {
+        if !self.is_scanning() {
+            return;
+        }
+        self.drain_results(usize::MAX);
+        self.scanner = None;
+        self.phase = Phase::Paused;
+        self.checkpoint();
+    }
+
+    /// Resume a scan paused by [`Self::pause_scan`].
+    pub fn resume_scan(&mut self) {
+        if self.phase != Phase::Paused || self.keyframes_complete {
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let generation = self.buffer.generation();
+        self.start_scan(generation, &path);
+    }
+
+    /// Keyframes held in RAM (sorted by PTS).
+    pub fn keyframe_times(&self) -> Vec<u64> {
+        self.buffer.keyframes().iter().map(|(pts, _)| *pts).collect()
+    }
+
+    /// Whether the keyframe scan reached EOF.
+    pub fn keyframes_complete(&self) -> bool {
+        self.keyframes_complete
+    }
+
+    /// Slot layout of the active media.
+    pub fn layout(&self) -> Option<Layout> {
+        self.buffer.layout()
+    }
+
+    /// Whether the active storyboard belongs to `path`.
+    pub fn is_current_media(&self, path: &str) -> bool {
+        self.path.as_deref() == Some(path)
+    }
+
+    /// Keep the active media the most recently used cache entry.
+    pub fn mark_cache_used(&mut self) {
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
+        if let Some(key) = self.buffer.media_key() {
+            cache.mark_used(key);
+        }
     }
 
     fn start_scan(&mut self, generation: Generation, path: &str) {

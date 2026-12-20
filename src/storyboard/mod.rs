@@ -5,4 +5,5 @@ pub mod cache;
 pub mod command;
 pub mod generator;
 pub mod map;
+pub mod preview;
 pub mod service;

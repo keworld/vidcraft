@@ -131,6 +131,16 @@ pub struct VidCraftApp {
     storyboard: StoryboardService,
     /// Storyboard generation waits for the duration once the file is loaded.
     storyboard_pending: bool,
+    /// Spare storyboard instance for playlist hover previews (one media at a
+    /// time, released on mouse leave).
+    preview_storyboard: StoryboardService,
+    /// Hover preview state machine (one slideshow at a time).
+    hover_preview: crate::storyboard::preview::HoverPreview,
+    /// Image produced by the hover preview, drawn on the next frame.
+    hover_preview_image: Option<crate::storyboard::preview::HoverImage>,
+    /// The playing media is touched in the cache LRU periodically so previews
+    /// of other files can never evict it as "oldest".
+    last_storyboard_touch: Instant,
     /// Fullscreen cursor auto-hide state.
     cursor_autohide: CursorAutohide,
     /// A preload for the current file is waiting for its duration.
@@ -342,12 +352,11 @@ impl VidCraftApp {
         // only disable the cache, never playback.
         let mut storyboard = StoryboardService::new();
         storyboard.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
-        storyboard.set_threads(
-            settings
-                .get_int("storyboard/threads")
-                .unwrap_or(1)
-                .max(1) as usize,
-        );
+        let storyboard_threads = settings
+            .get_int("storyboard/threads")
+            .unwrap_or(1)
+            .max(1) as usize;
+        storyboard.set_threads(storyboard_threads);
 
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
@@ -387,7 +396,16 @@ impl VidCraftApp {
             hover_thumbnail: None,
             overlay_thumbnail: None,
             storyboard,
+            preview_storyboard: {
+                let mut preview = StoryboardService::new();
+                preview.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
+                preview.set_threads(storyboard_threads);
+                preview
+            },
             storyboard_pending: false,
+            hover_preview: crate::storyboard::preview::HoverPreview::new(),
+            hover_preview_image: None,
+            last_storyboard_touch: Instant::now(),
             cursor_autohide: CursorAutohide::default(),
             preload_pending: false,
             seek_handoff: None,
@@ -2031,6 +2049,15 @@ impl eframe::App for VidCraftApp {
         // Storyboard frames arrive from ffmpeg; upload a bounded number.
         let poll_started = Instant::now();
         self.storyboard.poll();
+        self.preview_storyboard.poll();
+        // Keep the playing media the newest LRU entry: previews of other
+        // files must never evict it as "oldest last used".
+        if now.saturating_duration_since(self.last_storyboard_touch)
+            >= std::time::Duration::from_secs(60)
+        {
+            self.last_storyboard_touch = now;
+            self.storyboard.mark_cache_used();
+        }
         let poll_us = poll_started.elapsed().as_micros();
         let mut events_time = events_start.elapsed();
         if std::env::var_os("PV_PLAYLIST_PROBE").is_some() {
@@ -2246,6 +2273,7 @@ impl eframe::App for VidCraftApp {
                 // Never wider than the video floor allows.
                 .max_size(plan.playlist_width.max)
                 .resizable(true);
+            self.playlist_panel.hover_image = self.hover_preview_image.take();
             let shown = panel.show(ui, |ui| {
                     let requests = playlist_panel::playlist_panel(
                         ui,
@@ -2292,6 +2320,24 @@ impl eframe::App for VidCraftApp {
                 }
             }
         }
+        // Playlist hover preview: one keyframe slideshow at a time, driven
+        // from the item under the pointer (the panel reports it every shown
+        // frame). Leaving the item, dragging or hovering its remove button
+        // stops it and releases its RAM.
+        let hovered = if plan.playlist == crate::ui::layout::PlaylistState::Expanded {
+            self.playlist_panel.hovered.clone()
+        } else {
+            None
+        };
+        let storyboard_enabled = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
+        self.hover_preview_image = self.hover_preview.update(
+            ui.ctx(),
+            now,
+            hovered.as_ref(),
+            storyboard_enabled,
+            &mut self.storyboard,
+            &mut self.preview_storyboard,
+        );
 
         // The panel background for this frame: opaque when stacked, the
         // configured alpha when overlaying. Shared with the center indicator.
