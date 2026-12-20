@@ -245,7 +245,7 @@ pub fn action_icon(id: &str, playing: bool, muted: bool) -> &'static str {
         "file.openUrl" => "link",
         "file.openRecent" => "clock",
         "file.savePlaylist" => "save",
-        "file.exit" | "file.close" => "x",
+        "file.exit" => "x",
         "video.zoomFit" => "grid-2x2",
         "video.zoomIn" => "plus",
         "video.zoomOut" => "minus",

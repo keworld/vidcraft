@@ -27,7 +27,6 @@ pub const ACTIONS: &[Action] = &[
     Action { id: "file.openUrl", label: "Open URL...", shortcut: Some("Ctrl+L"), checkable: false, menu_path: "File", group: 0, order: 2, toolbar: None },
     Action { id: "file.openRecent", label: "Open Recent", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 3, toolbar: None },
     Action { id: "file.savePlaylist", label: "Save Playlist...", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 4, toolbar: None },
-    Action { id: "file.close", label: "Close", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 5, toolbar: None },
     Action { id: "file.exit", label: "Exit", shortcut: None, checkable: false, menu_path: "File", group: 0, order: 6, toolbar: None },
     // Playback
     Action { id: "playback.playPause", label: "Play/Pause", shortcut: Some("Space"), checkable: false, menu_path: "Play", group: 0, order: 0, toolbar: Some("Playback") },

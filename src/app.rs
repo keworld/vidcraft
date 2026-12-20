@@ -794,7 +794,7 @@ impl VidCraftApp {
                         self.open_paths(vec![PathBuf::from(path)], true);
                     }
                 }
-                "file.exit" | "file.close" => {
+                "file.exit" => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 "playback.speedUp" => self.set_speed(self.player.speed() + 0.25),
