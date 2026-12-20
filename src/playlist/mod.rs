@@ -92,6 +92,14 @@ impl Playlist {
         self.items.iter().position(|item| item.id == id)
     }
 
+    /// First item pointing at `path` (compared as absolute paths).
+    pub fn index_of_path(&self, path: &str) -> Option<usize> {
+        let wanted = absolute_path(path);
+        self.items
+            .iter()
+            .position(|item| absolute_path(&item.path) == wanted)
+    }
+
     pub fn current_index(&self) -> Option<usize> {
         self.current_index
     }
@@ -131,6 +139,10 @@ impl Playlist {
             duration,
             ..PlaylistItem::default()
         };
+        if self.index_of_path(path).is_some() {
+            // One item per file: opening it again never duplicates it.
+            return None;
+        }
         let row = self.items.len();
         if !self.insert_items(row, vec![item]) {
             return None;
@@ -144,6 +156,17 @@ impl Playlist {
             return false;
         }
         if items.iter().any(|item| item.path.is_empty()) {
+            return false;
+        }
+        // One item per file: skip paths already in the playlist and repeated
+        // paths inside this batch (m3u files and multi-file opens can repeat).
+        let mut seen: std::collections::HashSet<String> = self
+            .items
+            .iter()
+            .map(|item| absolute_path(&item.path))
+            .collect();
+        let items = unique_by_path(items, &mut seen);
+        if items.is_empty() {
             return false;
         }
         let mut assigned: Vec<u64> = Vec::new();
@@ -234,12 +257,14 @@ impl Playlist {
     /// Replace every item; the current item follows `current_path` when it is
     /// still present, else the first item.
     pub fn replace_items(&mut self, items: Vec<PlaylistItem>, current_path: &str) -> bool {
+        if items.iter().any(|item| item.path.is_empty()) {
+            return false;
+        }
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let items = unique_by_path(items, &mut seen);
         let mut normalized = Vec::with_capacity(items.len());
         let mut assigned: Vec<u64> = Vec::new();
         for item in items {
-            if item.path.is_empty() {
-                return false;
-            }
             let mut item = self.normalize_item(item);
             if assigned.contains(&item.id) {
                 item.id = self.allocate_id();
@@ -343,6 +368,24 @@ pub fn absolute_path(path: &str) -> String {
         .into_owned()
 }
 
+/// Keep the first item per absolute path, skipping paths already in `seen`
+/// and recording the kept ones there. One item per file, ever.
+fn unique_by_path(
+    items: Vec<PlaylistItem>,
+    seen: &mut std::collections::HashSet<String>,
+) -> Vec<PlaylistItem> {
+    let mut unique = Vec::new();
+    for item in items {
+        if item.path.is_empty() {
+            continue;
+        }
+        if seen.insert(absolute_path(&item.path)) {
+            unique.push(item);
+        }
+    }
+    unique
+}
+
 fn compare_items(left: &PlaylistItem, right: &PlaylistItem, mode: SortMode) -> Ordering {
     let comparison = match mode {
         SortMode::Name => left.title.to_lowercase().cmp(&right.title.to_lowercase()),
@@ -397,6 +440,37 @@ mod tests {
         assert_eq!(playlist.item_at(0).unwrap().title, "clip.mkv");
         assert_eq!(playlist.item_at(1).unwrap().title, "Other");
         assert_eq!(playlist.index_of_id(second), Some(1));
+    }
+
+    #[test]
+    fn one_item_per_file() {
+        let mut playlist = Playlist::new();
+        assert!(playlist.append_item("/media/a.mp4", "", None).is_some());
+        // The same file is never added twice (exact or relative spelling).
+        assert!(playlist.append_item("/media/a.mp4", "", None).is_none());
+        assert_eq!(playlist.len(), 1);
+        // A batch with repeated paths keeps only the first occurrence.
+        assert!(playlist.insert_items(
+            0,
+            vec![item("/media/b.mp4"), item("/media/b.mp4"), item("/media/c.mp4")]
+        ));
+        assert_eq!(playlist.len(), 3);
+        let paths: Vec<&str> = playlist.items().iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(paths, vec!["/media/b.mp4", "/media/c.mp4", "/media/a.mp4"]);
+        // Replacing with duplicates dedupes too.
+        assert!(playlist.replace_items(vec![item("/x.mp4"), item("/x.mp4")], ""));
+        assert_eq!(playlist.len(), 1);
+        assert_eq!(playlist.index_of_path("/x.mp4"), Some(0));
+    }
+
+    #[test]
+    fn relative_and_absolute_spellings_are_the_same_file() {
+        let mut playlist = Playlist::new();
+        let absolute = absolute_path("media/clip.mp4");
+        assert!(playlist.append_item("media/clip.mp4", "", None).is_some());
+        assert!(playlist.append_item(&absolute, "", None).is_none());
+        assert_eq!(playlist.len(), 1);
+        assert_eq!(playlist.index_of_path(&absolute), Some(0));
     }
 
     #[test]

@@ -516,20 +516,23 @@ impl VidCraftApp {
     // ----- files, folders and jobs --------------------------------------------
 
     /// Append paths (folders are scanned) and return the playlist indexes
-    /// that were actually added, in order.
+    /// they resolve to, in order. A file already in the playlist resolves to
+    /// its existing item instead of being added twice.
     fn append_paths(&mut self, paths: Vec<PathBuf>) -> Vec<usize> {
-        let mut added = Vec::new();
+        let mut targets = Vec::new();
         for path in paths {
             if path.is_dir() {
                 self.start_scan(path.to_string_lossy().into_owned(), false);
             } else {
                 let text = path.to_string_lossy().into_owned();
-                if self.playlist.append_item(&text, "", None).is_some() {
-                    added.push(self.playlist.len() - 1);
+                if let Some(existing) = self.playlist.index_of_path(&text) {
+                    targets.push(existing);
+                } else if self.playlist.append_item(&text, "", None).is_some() {
+                    targets.push(self.playlist.len() - 1);
                 }
             }
         }
-        added
+        targets
     }
 
     fn open_paths(&mut self, paths: Vec<PathBuf>, play_first: bool) {
