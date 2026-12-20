@@ -10,11 +10,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use egui::TextureHandle;
 
-use super::cache::StoryboardCache;
+use super::cache::{CachedStoryboardV2, StoredMeta, StoryboardCache};
 use super::generator::{
-    Frame, GenerateRequest, GeneratedFrame, Generator, SpawnOptions, MAX_DECODE_THREADS,
+    Frame, GeneratedItem, GeneratorV2, MAX_DECODE_THREADS,
 };
 use super::map::Layout;
+use super::policy::fallback_allowed;
 
 /// Media generation: results from an older generation are ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -23,6 +24,12 @@ pub struct Generation(pub u64);
 /// GPU textures kept uploaded at once (the frames themselves all stay in RAM,
 /// so this only bounds VRAM, not the storyboard).
 const TEXTURE_WINDOW: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TextureKey {
+    Slot(usize),
+    Keyframe(u64),
+}
 
 /// How many generated frames are stored per UI frame (bounded memcpy work).
 const RESULT_BUDGET: usize = 64;
@@ -37,8 +44,10 @@ pub struct StoryboardBuffer {
     media_key: Option<String>,
     layout: Option<Layout>,
     frame_size: Option<(usize, usize)>,
-    slots: Vec<Option<Frame>>,
-    loaded: usize,
+    slots: Vec<Option<Frame>>,           // dense slot frames (RAM)
+    keyframes: Vec<(u64, Frame)>,        // sorted by pts_ms
+    loaded_dense: usize,
+    loaded_keyframes: usize,
 }
 
 impl StoryboardBuffer {
@@ -53,7 +62,9 @@ impl StoryboardBuffer {
         self.generation = generation;
         self.frame_size = None;
         self.slots = (0..layout.slot_count).map(|_| None).collect();
-        self.loaded = 0;
+        self.keyframes.clear();
+        self.loaded_dense = 0;
+        self.loaded_keyframes = 0;
     }
 
     pub fn generation(&self) -> Generation {
@@ -73,7 +84,7 @@ impl StoryboardBuffer {
         self.frame_size
     }
 
-    /// Store one frame; false when it is stale (old generation) or out of range.
+    /// Store one dense frame; false when stale or out of range.
     pub fn store(
         &mut self,
         generation: Generation,
@@ -89,10 +100,26 @@ impl StoryboardBuffer {
             return false;
         };
         if target.is_none() {
-            self.loaded += 1;
+            self.loaded_dense += 1;
         }
         *target = Some(frame);
         self.frame_size = Some((width, height));
+        true
+    }
+
+    /// Store a keyframe (PTS ms). Keeps sorted unique by pts.
+    pub fn store_keyframe(&mut self, generation: Generation, pts_ms: u64, width: usize, height: usize, frame: Frame) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        match self.keyframes.binary_search_by_key(&pts_ms, |(p, _)| *p) {
+            Ok(_) => {}
+            Err(i) => {
+                self.keyframes.insert(i, (pts_ms, frame));
+                self.loaded_keyframes += 1;
+                self.frame_size = Some((width, height));
+            }
+        }
         true
     }
 
@@ -100,8 +127,16 @@ impl StoryboardBuffer {
         self.slots.get(slot)?.as_ref()
     }
 
+    pub fn keyframes(&self) -> &[(u64, Frame)] {
+        &self.keyframes
+    }
+
     pub fn loaded(&self) -> usize {
-        self.loaded
+        self.loaded_dense
+    }
+
+    pub fn loaded_keyframes(&self) -> usize {
+        self.loaded_keyframes
     }
 
     /// Stored frames by slot (`Some` = filled). Read by the cache.
@@ -121,17 +156,42 @@ pub struct ThumbnailHit {
 /// and the small GPU texture window.
 pub struct StoryboardService {
     buffer: StoryboardBuffer,
-    generator: Option<Generator>,
-    results: Receiver<GeneratedFrame>,
-    result_tx: Sender<GeneratedFrame>,
+    generator: Option<GeneratorV2>,
+    results: Receiver<GeneratedItem>,
+    result_tx: Sender<GeneratedItem>,
     next_generation: u64,
-    textures: HashMap<usize, TextureHandle>,
-    texture_order: VecDeque<usize>,
+    textures: HashMap<TextureKey, TextureHandle>,
+    texture_order: VecDeque<TextureKey>,
     cache: Option<StoryboardCache>,
     /// Slots stored since the last cache checkpoint (resume safety).
     pending_slots: Vec<usize>,
     /// Decoder threads for the ffmpeg child (Preferences; 1 = default).
     threads: usize,
+    /// Whether the keyframe phase is complete (from cache/meta).
+    keyframes_complete: bool,
+    dirty: bool,
+    // v2 runtime state
+    path: Option<String>,
+    keyframes_ms: Vec<u64>,
+    block_map: super::blocks::BlockMap,
+    phase: Phase,
+    dense_ranges: Vec<super::policy::Range>,
+    dense_batch_index: usize,
+    pending_keyframes: Vec<u64>,
+    active_dense_batch: Vec<super::policy::Range>,
+    dense_batch_failures: usize,
+}
+
+/// Test-only count of dense ffmpeg batches spawned (one child per batch).
+#[cfg(test)]
+static DENSE_SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    KeyframeScan,
+    DenseFill,
+    Done,
 }
 
 impl StoryboardService {
@@ -148,6 +208,17 @@ impl StoryboardService {
             cache: None,
             pending_slots: Vec::new(),
             threads: 1,
+            keyframes_complete: false,
+            dirty: false,
+            path: None,
+            keyframes_ms: Vec::new(),
+            block_map: super::blocks::BlockMap::default(),
+            phase: Phase::Idle,
+            dense_ranges: Vec::new(),
+            dense_batch_index: 0,
+            pending_keyframes: Vec::new(),
+            active_dense_batch: Vec::new(),
+            dense_batch_failures: 0,
         }
     }
 
@@ -173,12 +244,19 @@ impl StoryboardService {
         duration_ms: u64,
         source_fps: Option<f64>,
     ) {
-        // Take what the outgoing generator already produced before dropping it.
         self.drain_results(usize::MAX);
         self.checkpoint();
         self.save_if_complete();
         self.generator = None;
         self.pending_slots.clear();
+        self.pending_keyframes.clear();
+        self.keyframes_complete = false;
+        self.keyframes_ms.clear();
+        self.block_map = super::blocks::BlockMap::default();
+        self.dense_ranges.clear();
+        self.dense_batch_index = 0;
+        self.phase = Phase::Idle;
+        self.path = Some(path.to_string());
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = Generation(self.next_generation);
         let layout = Layout::for_media(duration_ms, source_fps);
@@ -186,125 +264,437 @@ impl StoryboardService {
         self.textures.clear();
         self.texture_order.clear();
         while self.results.try_recv().is_ok() {}
-        if let Some(cached) = self
-            .cache
-            .as_mut()
-            .and_then(|cache| cache.load(media_key, layout))
-        {
-            let complete = cached.complete;
-            let resume: Vec<bool> = cached.frames.iter().map(Option::is_some).collect();
-            let (thumb_w, thumb_h) = cached.thumb;
-            for (slot, frame) in cached.frames.into_iter().enumerate() {
-                if let Some(frame) = frame {
-                    self.buffer
-                        .store(generation, slot, thumb_w, thumb_h, frame);
-                }
+
+        // Prefer new v2 cache model.
+        if let Some(cached) = self.cache.as_mut().and_then(|cache| cache.load_v2(media_key, layout)) {
+            self.apply_cached_v2(generation, cached);
+            self.keyframes_ms = self.buffer.keyframes().iter().map(|(p, _)| *p).collect();
+            if !self.keyframes_ms.is_empty() {
+                self.block_map = if self.keyframes_complete {
+                    super::blocks::BlockMap::from_keyframes(&self.keyframes_ms, layout.duration_ms)
+                } else {
+                    super::blocks::BlockMap::from_keyframes_progressive(&self.keyframes_ms, layout.duration_ms, false)
+                };
             }
-            if complete {
-                return;
+            if self.keyframes_complete && !self.block_map.is_empty() {
+                self.start_dense_phase(generation, path, layout);
+            } else if !self.keyframes_complete {
+                self.start_keyframe_scan(generation, path, layout);
+            } else {
+                self.phase = Phase::Done;
             }
-            // Resume: the scheduler skips the restored slots and continues
-            // at the first gap after them.
-            self.generator = Some(Generator::spawn_with(
-                GenerateRequest {
-                    generation,
-                    path: path.to_string(),
-                    layout,
-                },
-                self.result_tx.clone(),
-                SpawnOptions {
-                    resume,
-                    threads: Some(self.threads),
-                },
-            ));
             return;
         }
-        self.generator = Some(Generator::spawn_with(
-            GenerateRequest {
+
+        // Legacy cache entry (old full-cache model) is treated as stale by v2 loader.
+        // Start fresh with keyframe scan.
+        self.start_keyframe_scan(generation, path, layout);
+    }
+
+    fn keyframe_resume_start_ms(&self) -> Option<u64> {
+        if self.keyframes_ms.is_empty() {
+            None
+        } else {
+            // Resume watermark (A6): restart from last known keyframe.
+            self.keyframes_ms.iter().copied().max()
+        }
+    }
+
+    fn start_keyframe_scan(&mut self, generation: Generation, path: &str, layout: Layout) {
+        self.phase = Phase::KeyframeScan;
+        let start_ms = self.keyframe_resume_start_ms();
+        self.generator = Some(super::generator::spawn_keyframe_scan(
+            super::generator::KeyframeScanRequest {
                 generation,
                 path: path.to_string(),
                 layout,
+                threads: self.threads,
+                start_ms,
             },
             self.result_tx.clone(),
-            SpawnOptions {
-                resume: Vec::new(),
-                threads: Some(self.threads),
-            },
         ));
     }
 
-    /// Media closed: cancel the generator and free every frame and texture.
-    pub fn reset(&mut self) {
-        self.drain_results(usize::MAX);
-        self.checkpoint();
-        self.save_if_complete();
-        self.generator = None;
-        self.pending_slots.clear();
-        self.buffer = StoryboardBuffer::new();
-        self.textures.clear();
-        self.texture_order.clear();
-        while self.results.try_recv().is_ok() {}
+    fn start_dense_phase(&mut self, generation: Generation, path: &str, layout: Layout) {
+        // A3: no dense block => no dense child / no dense JPEG fill.
+        let has_dense_block = self.block_map.blocks().iter().any(|b| b.dense);
+        if !has_dense_block {
+            self.dense_ranges.clear();
+            self.dense_batch_index = 0;
+            self.active_dense_batch.clear();
+            self.phase = Phase::Done;
+            self.persist_v2_meta();
+            return;
+        }
+        self.dense_ranges = self.compute_missing_dense_ranges(layout);
+        self.dense_batch_index = 0;
+        self.dense_batch_failures = 0;
+        self.active_dense_batch.clear();
+        if self.dense_ranges.is_empty() {
+            self.phase = Phase::Done;
+            self.persist_v2_meta();
+            return;
+        }
+        self.phase = Phase::DenseFill;
+        self.spawn_next_dense_batch(generation, path, layout);
+    }
+
+    fn compute_missing_dense_ranges(&self, layout: Layout) -> Vec<super::policy::Range> {
+        let mut needs_dense = vec![false; layout.slot_count];
+        let mut present = vec![false; layout.slot_count];
+        for slot in 0..layout.slot_count {
+            let time_ms = (layout.time_for_slot(slot) * 1000.0).round() as u64;
+            let dense = self.block_map.block_for_time(time_ms).map(|b| b.dense).unwrap_or(true);
+            needs_dense[slot] = dense;
+            present[slot] = self.buffer.frame(slot).is_some();
+        }
+        super::policy::missing_dense_runs(&needs_dense, &present)
+    }
+
+    /// Requested ranges that should be retried.
+    ///
+    /// I12: a frame-count deviation is accepted when the PTS mapping is
+    /// consistent (source-fps rounding leaves gaps at range boundaries on
+    /// 23.976/29.97). A range is retried only when nothing was delivered or
+    /// the output was truncated (the last needed slot is missing), which means
+    /// the child crashed or its output was cut.
+    fn unacceptable_missing_in_ranges(
+        &self,
+        ranges: &[super::policy::Range],
+        layout: Layout,
+    ) -> Vec<super::policy::Range> {
+        let mut failed = Vec::new();
+        for range in ranges {
+            let mut needed = 0usize;
+            let mut missing = 0usize;
+            let mut last_needed: Option<usize> = None;
+            for slot in range.start_slot..range.end_slot.min(layout.slot_count) {
+                let time_ms = (layout.time_for_slot(slot) * 1000.0).round() as u64;
+                let dense = self.block_map.block_for_time(time_ms).map(|b| b.dense).unwrap_or(true);
+                if !dense {
+                    continue;
+                }
+                needed += 1;
+                last_needed = Some(slot);
+                if self.buffer.frame(slot).is_none() {
+                    missing += 1;
+                }
+            }
+            if needed == 0 {
+                continue;
+            }
+            let truncated = last_needed.is_some_and(|slot| self.buffer.frame(slot).is_none());
+            if missing == needed || truncated {
+                failed.push(*range);
+            }
+        }
+        failed
+    }
+
+    /// Replace pending batches with (optionally) the ranges that must be
+    /// retried, followed by the ranges not processed yet.
+    fn requeue_missing_dense_ranges(
+        &mut self,
+        missing: Vec<super::policy::Range>,
+        _layout: Layout,
+        include_missing: bool,
+    ) {
+        let batches = super::policy::chunk_ranges(&self.dense_ranges, super::policy::MAX_RANGES_PER_CHILD);
+        let remaining = if self.dense_batch_index < batches.len() {
+            batches[self.dense_batch_index..].iter().flatten().copied().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut new_ranges = Vec::new();
+        if include_missing {
+            new_ranges.extend(missing);
+        }
+        new_ranges.extend(remaining);
+        self.dense_ranges = new_ranges;
+        self.dense_batch_index = 0;
+        self.active_dense_batch.clear();
+    }
+
+    fn spawn_next_dense_batch(&mut self, generation: Generation, path: &str, layout: Layout) {
+        let batches = super::policy::chunk_ranges(&self.dense_ranges, super::policy::MAX_RANGES_PER_CHILD);
+        if self.dense_batch_index >= batches.len() {
+            self.generator = None;
+            self.active_dense_batch.clear();
+            self.phase = Phase::Done;
+            return;
+        }
+        let ranges = batches[self.dense_batch_index].clone();
+        self.dense_batch_index += 1;
+        #[cfg(test)]
+        DENSE_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.active_dense_batch = ranges.clone();
+        self.generator = Some(super::generator::spawn_dense_batch(
+            super::generator::DenseBatchRequest {
+                generation,
+                path: path.to_string(),
+                layout,
+                ranges,
+                keyframes_ms: self.keyframes_ms.clone(),
+                threads: self.threads,
+            },
+            self.result_tx.clone(),
+        ));
+    }
+
+    fn apply_cached_v2(&mut self, generation: Generation, cached: CachedStoryboardV2) {
+        let (thumb_w, thumb_h) = cached.thumb;
+        self.keyframes_complete = cached.meta.keyframes_complete;
+        for (slot, frame) in cached.dense_frames.into_iter().enumerate() {
+            if let Some(frame) = frame {
+                self.buffer.store(generation, slot, thumb_w, thumb_h, frame);
+            }
+        }
+        for (pts_ms, frame) in cached.keyframes {
+            self.buffer.store_keyframe(generation, pts_ms, thumb_w, thumb_h, frame);
+        }
+        self.dirty = false;
+    }
+
+    fn persist_v2_meta(&mut self) {
+        let Some(cache) = self.cache.as_mut() else { return; };
+        let (Some(layout), Some(key), Some(thumb)) = (
+            self.buffer.layout(),
+            self.buffer.media_key(),
+            self.buffer.frame_size().or(Some((0, 0))),
+        ) else { return; };
+        // only persist when we know frame size; if unknown, skip until frames arrive
+        if thumb == (0, 0) { return; }
+        let block_map_for_store = if self.keyframes_complete {
+            self.block_map.clone()
+        } else {
+            super::blocks::BlockMap::from_keyframes_progressive(
+                &self.keyframes_ms,
+                layout.duration_ms,
+                false,
+            )
+        };
+        let blocks: Vec<(u64, u64, bool)> = block_map_for_store
+            .blocks()
+            .iter()
+            .map(|b| (b.start_ms, b.end_ms, b.dense))
+            .collect();
+        let scanned_to_ms = if self.keyframes_complete {
+            layout.duration_ms
+        } else {
+            self.keyframes_ms.iter().copied().max().unwrap_or(0)
+        };
+        let meta = StoredMeta {
+            blocks,
+            keyframes: self.keyframes_ms.clone(),
+            keyframes_complete: self.keyframes_complete,
+            keyframes_scanned_to_ms: scanned_to_ms,
+            dense_scanned_to_ms: 0,
+        };
+        // Policy (D15/I1/I2): dense JPEGs only for dense blocks, keyframe
+        // JPEGs only for sparse blocks; only the frames decoded since the
+        // last checkpoint are written.
+        let dense_pending: Vec<(usize, &Frame)> = self
+            .pending_slots
+            .iter()
+            .filter_map(|slot| {
+                let frame = self.buffer.frame(*slot)?;
+                let time_ms = (layout.time_for_slot(*slot) * 1000.0).round() as u64;
+                let dense = block_map_for_store
+                    .block_for_time(time_ms)
+                    .map(|b| b.dense)
+                    .unwrap_or(true);
+                super::policy::should_store_dense(dense).then_some((*slot, frame))
+            })
+            .collect();
+        let keyframes = self.buffer.keyframes();
+        let keyframe_pending: Vec<(u64, &Frame)> = self
+            .pending_keyframes
+            .iter()
+            .filter_map(|pts| {
+                let idx = keyframes.binary_search_by_key(pts, |(p, _)| *p).ok()?;
+                let frame = &keyframes[idx].1;
+                let dense = block_map_for_store
+                    .block_for_time(*pts)
+                    .map(|b| b.dense)
+                    .unwrap_or(true);
+                super::policy::should_store_keyframe(dense).then_some((*pts, frame))
+            })
+            .collect();
+        match cache.checkpoint_v2(
+            key,
+            layout,
+            thumb,
+            &dense_pending,
+            &keyframe_pending,
+            &meta,
+        ) {
+            Ok(()) => {
+                self.dirty = false;
+                self.pending_slots.clear();
+                self.pending_keyframes.clear();
+            }
+            Err(error) => {
+                eprintln!("vidcraft: storyboard cache v2 write failed: {error}");
+            }
+        }
     }
 
     /// Store freshly generated frames (bounded per call so the UI never
     /// stalls on a burst). Persists the storyboard once generation finishes.
     pub fn poll(&mut self) {
         self.drain_results(RESULT_BUDGET);
-        if self.pending_slots.len() >= CHECKPOINT_FRAMES {
+        if self.pending_slots.len() >= CHECKPOINT_FRAMES
+            || self.pending_keyframes.len() >= CHECKPOINT_FRAMES
+        {
             self.checkpoint();
         }
-        let finished = self
-            .generator
-            .as_ref()
-            .is_some_and(Generator::is_finished);
+        let finished = self.generator.as_ref().is_some_and(GeneratorV2::is_finished);
         if finished {
-            // The thread is done: one empty read means every frame it
-            // produced has been stored, so the storyboard can be persisted.
-            match self.results.try_recv() {
-                Ok(generated) => self.store_generated(generated),
-                Err(_) => {
-                    self.checkpoint();
-                    self.save_if_complete();
-                    // Drop joins the already finished thread.
+            self.drain_results(usize::MAX);
+            if self.phase == Phase::DenseFill {
+                if let (Some(path), Some(layout)) = (self.path.clone(), self.buffer.layout()) {
+                    let generation = self.buffer.generation();
+                    let missing = self.unacceptable_missing_in_ranges(&self.active_dense_batch, layout);
+                    if missing.is_empty() {
+                        self.dense_batch_failures = 0;
+                        // Persist progress after a successful batch.
+                        self.persist_v2_meta();
+                        self.spawn_next_dense_batch(generation, &path, layout);
+                        if self.phase == Phase::Done {
+                            self.checkpoint();
+                            self.save_if_complete();
+                            self.generator = None;
+                        }
+                    } else {
+                        // D16: mismatch/failure -> retry smaller, then fallback, then skip for session.
+                        self.dense_batch_failures += 1;
+                        if self.dense_batch_failures == 1 && self.active_dense_batch.len() > 1 {
+                            // Split: retry the failed ranges as smaller batches.
+                            self.requeue_missing_dense_ranges(missing, layout, true);
+                            self.spawn_next_dense_batch(generation, &path, layout);
+                        } else if self.dense_batch_failures <= 3 {
+                            // Retry once more (ranges are already single).
+                            self.requeue_missing_dense_ranges(missing, layout, true);
+                            self.spawn_next_dense_batch(generation, &path, layout);
+                        } else {
+                            // Give up on these ranges for this session (bounded), continue the rest.
+                            eprintln!("vidcraft: storyboard dense batch skipped after retries: {missing:?}");
+                            self.dense_batch_failures = 0;
+                            self.requeue_missing_dense_ranges(Vec::new(), layout, false);
+                            self.spawn_next_dense_batch(generation, &path, layout);
+                            if self.phase == Phase::Done {
+                                self.persist_v2_meta();
+                                self.generator = None;
+                            }
+                        }
+                    }
+                } else {
+                    self.phase = Phase::Done;
                     self.generator = None;
                 }
+            } else if self.phase == Phase::KeyframeScan {
+                // If the scan thread finished without a completion message, persist
+                // the watermark so the next session resumes instead of rescanning.
+                if !self.keyframes_complete {
+                    self.persist_v2_meta();
+                    self.phase = Phase::Done;
+                    self.generator = None;
+                }
+            } else {
+                self.checkpoint();
+                self.save_if_complete();
+                self.generator = None;
             }
         }
     }
 
-    fn store_generated(&mut self, generated: GeneratedFrame) {
-        if generated.generation != self.buffer.generation() {
-            return;
-        }
-        let slot = generated.slot;
-        if self.buffer.store(
-            generated.generation,
-            slot,
-            generated.width,
-            generated.height,
-            generated.frame,
-        ) {
-            self.pending_slots.push(slot);
+    fn store_generated(&mut self, item: GeneratedItem) {
+        match item {
+            GeneratedItem::DenseFrame(generated) => {
+                if generated.generation != self.buffer.generation() {
+                    return;
+                }
+                let slot = generated.slot;
+                if self.buffer.store(
+                    generated.generation,
+                    slot,
+                    generated.width,
+                    generated.height,
+                    generated.frame,
+                ) {
+                    self.pending_slots.push(slot);
+                    self.dirty = true;
+                }
+            }
+            GeneratedItem::Keyframe { generation, pts_ms, width, height, frame } => {
+                if generation != self.buffer.generation() {
+                    return;
+                }
+                if self.buffer.store_keyframe(generation, pts_ms, width, height, frame) {
+                    if !self.pending_keyframes.contains(&pts_ms) {
+                        self.pending_keyframes.push(pts_ms);
+                    }
+                    // Track keyframes progressively for A6 resume watermark.
+                    if let Err(index) = self.keyframes_ms.binary_search(&pts_ms) {
+                        self.keyframes_ms.insert(index, pts_ms);
+                    }
+                    self.dirty = true;
+                }
+            }
+            GeneratedItem::KeyframesComplete { generation, keyframes_ms } => {
+                if generation != self.buffer.generation() {
+                    return;
+                }
+                self.keyframes_complete = true;
+                // Merge with any previously scanned keyframes (A6 resume).
+                self.keyframes_ms.extend(keyframes_ms);
+                self.keyframes_ms.sort_unstable();
+                self.keyframes_ms.dedup();
+                let layout = match self.buffer.layout() {
+                    Some(layout) => layout,
+                    None => return,
+                };
+                self.block_map =
+                    super::blocks::BlockMap::from_keyframes(&self.keyframes_ms, layout.duration_ms);
+                // Persist meta+keyframes now (A6).
+                self.persist_v2_meta();
+                // Move to dense phase.
+                if let Some(path) = self.path.clone() {
+                    self.start_dense_phase(generation, &path, layout);
+                } else {
+                    self.phase = Phase::Done;
+                }
+            }
+            GeneratedItem::DenseBatchDone { .. } => {
+                // The batch outcome is judged in poll() from the slots it filled.
+            }
         }
     }
 
     fn drain_results(&mut self, budget: usize) {
         for _ in 0..budget {
-            let Ok(generated) = self.results.try_recv() else {
+            let Ok(item) = self.results.try_recv() else {
                 break;
             };
-            self.store_generated(generated);
+            self.store_generated(item);
         }
     }
 
     /// Persist the slots stored since the last checkpoint, so a killed app
     /// resumes instead of decoding from zero.
     fn checkpoint(&mut self) {
-        if self.pending_slots.is_empty() {
+        if self.pending_slots.is_empty() && self.pending_keyframes.is_empty() {
             return;
         }
+        // v2 path: persist meta + frames atomically (resume-safe).
+        if self.keyframes_complete || !self.block_map.is_empty() || self.phase != Phase::Idle {
+            self.persist_v2_meta();
+            return;
+        }
+        // Legacy fallback (should be rare; the v2 flow starts with keyframe scan).
         let Some(cache) = self.cache.as_mut() else {
             self.pending_slots.clear();
+            self.pending_keyframes.clear();
             return;
         };
         let (Some(layout), Some(key), Some(thumb)) = (
@@ -321,18 +711,29 @@ impl StoryboardService {
             .filter_map(|slot| slots.get(*slot)?.as_ref().map(|frame| (*slot, frame)))
             .collect();
         match cache.checkpoint(key, layout, thumb, &frames) {
-            Ok(()) => self.pending_slots.clear(),
+            Ok(()) => {
+                self.pending_slots.clear();
+                self.pending_keyframes.clear();
+                self.dirty = false;
+            }
             Err(error) => {
                 eprintln!("vidcraft: storyboard cache checkpoint failed: {error}");
                 self.pending_slots.clear();
+                self.pending_keyframes.clear();
             }
         }
     }
 
-    /// Write the active storyboard to the cache when every slot is present.
-    /// Called when the generator finishes, before the media changes and at
-    /// shutdown; it atomically replaces the incremental checkpoints.
+    /// Persist the active storyboard. In the v2 flow every frame was already
+    /// checkpointed incrementally, so this only flushes the final meta.
     fn save_if_complete(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if self.keyframes_complete || !self.block_map.is_empty() || self.phase != Phase::Idle {
+            self.persist_v2_meta();
+            return;
+        }
         let Some(cache) = self.cache.as_mut() else {
             return;
         };
@@ -350,69 +751,131 @@ impl StoryboardService {
         }
         if let Err(error) = cache.store(key, layout, thumb, self.buffer.slots()) {
             eprintln!("vidcraft: storyboard cache write failed: {error}");
+        } else {
+            self.dirty = false;
         }
     }
 
-    /// Hover lookup: the image of the slot covering `time_s`, if present in
-    /// RAM. Its texture is uploaded on demand (one small upload), never a
-    /// decode or a seek.
+    /// Hover lookup: exact dense slot from RAM, else the nearest available
+    /// image (dense slot or keyframe) within the fallback cap. Never decodes,
+    /// never reads the cache and never asks the generator for work (D5, I5).
     pub fn lookup(&mut self, ctx: &egui::Context, time_s: f64) -> Option<ThumbnailHit> {
         let layout = self.buffer.layout()?;
         let slot = layout.slot_for_time(time_s);
-        let texture = self.texture_for_slot(ctx, slot);
-        if texture.is_none() {
-            // Nothing there yet: ask the generator scheduler to prioritize it.
-            if let Some(generator) = &self.generator {
-                generator.demand(time_s);
+        if let Some(texture) = self.texture_for_slot(ctx, slot) {
+            return Some(ThumbnailHit {
+                time: layout.time_for_slot(slot),
+                texture,
+            });
+        }
+        let mut best: Option<(f64, TextureKey)> = None;
+        for (i, frame) in self.buffer.slots().iter().enumerate() {
+            if frame.is_none() {
+                continue;
+            }
+            let t = layout.time_for_slot(i);
+            let d = (t - time_s).abs();
+            if !fallback_allowed(d) {
+                continue;
+            }
+            match best {
+                Some((bd, _)) if d >= bd => {}
+                _ => best = Some((d, TextureKey::Slot(i))),
             }
         }
-        Some(ThumbnailHit {
-            time: layout.time_for_slot(slot),
-            texture: texture?,
-        })
-    }
-
-    /// Commit (click/release): demand bypassing hover debounce.
-    pub fn demand_commit(&self, time_s: f64) {
-        if let Some(generator) = &self.generator {
-            generator.demand_commit(time_s);
+        for (pts_ms, _) in self.buffer.keyframes() {
+            let t = *pts_ms as f64 / 1000.0;
+            let d = (t - time_s).abs();
+            if !fallback_allowed(d) {
+                continue;
+            }
+            match best {
+                Some((bd, _)) if d > bd => {}
+                Some((bd, TextureKey::Slot(_))) if (d - bd).abs() < f64::EPSILON => {}
+                _ => best = Some((d, TextureKey::Keyframe(*pts_ms))),
+            }
         }
+        let (_distance_s, key) = best?;
+        let (time, texture) = match key {
+            TextureKey::Slot(s) => (layout.time_for_slot(s), self.texture_for_slot(ctx, s)?),
+            TextureKey::Keyframe(ms) => (ms as f64 / 1000.0, self.texture_for_keyframe(ctx, ms)?),
+        };
+        Some(ThumbnailHit { time, texture })
     }
 
-    fn texture_for_slot(
-        &mut self,
-        ctx: &egui::Context,
-        slot: usize,
-    ) -> Option<TextureHandle> {
-        if let Some(texture) = self.textures.get(&slot) {
+    /// Drop the active storyboard without persisting it. Used when the media
+    /// changes or the feature is turned off.
+    pub fn reset(&mut self) {
+        self.generator = None; // Drop cancels + joins the thread.
+        self.pending_slots.clear();
+        self.pending_keyframes.clear();
+        self.buffer = StoryboardBuffer::new();
+        self.textures.clear();
+        self.texture_order.clear();
+        self.keyframes_complete = false;
+        self.dirty = false;
+        self.path = None;
+        self.keyframes_ms.clear();
+        self.block_map = super::blocks::BlockMap::default();
+        self.phase = Phase::Idle;
+        self.dense_ranges.clear();
+        self.dense_batch_index = 0;
+        self.active_dense_batch.clear();
+        self.dense_batch_failures = 0;
+        while self.results.try_recv().is_ok() {}
+    }
+
+    /// Disable storyboard activity: cancel the generator and clear runtime
+    /// state. Does not persist anything.
+    pub fn disable(&mut self) {
+        self.reset();
+    }
+
+    fn texture_for_slot(&mut self, ctx: &egui::Context, slot: usize) -> Option<TextureHandle> {
+        let key = TextureKey::Slot(slot);
+        if let Some(texture) = self.textures.get(&key) {
             let texture = texture.clone();
-            self.touch(slot);
+            self.touch(key);
             return Some(texture);
         }
         let data = &self.buffer.frame(slot)?.data;
-        // JPEG stays in RAM; RGBA exists only for the GPU upload.
         let (width, height, rgba) = jpeg_to_rgba(data)?;
         let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-        let texture = ctx.load_texture(
-            format!("storyboard-{slot}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        );
-        self.textures.insert(slot, texture.clone());
-        self.texture_order.push_back(slot);
+        let texture = ctx.load_texture(format!("storyboard-slot-{slot}"), image, egui::TextureOptions::LINEAR);
+        self.insert_texture(key, texture.clone());
+        Some(texture)
+    }
+
+    fn texture_for_keyframe(&mut self, ctx: &egui::Context, pts_ms: u64) -> Option<TextureHandle> {
+        let key = TextureKey::Keyframe(pts_ms);
+        if let Some(texture) = self.textures.get(&key) {
+            let texture = texture.clone();
+            self.touch(key);
+            return Some(texture);
+        }
+        let (_, frame) = self.buffer.keyframes().binary_search_by_key(&pts_ms, |(p, _)| *p).ok().map(|i| &self.buffer.keyframes()[i])?;
+        let (width, height, rgba) = jpeg_to_rgba(&frame.data)?;
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+        let texture = ctx.load_texture(format!("storyboard-kf-{pts_ms}"), image, egui::TextureOptions::LINEAR);
+        self.insert_texture(key, texture.clone());
+        Some(texture)
+    }
+
+    fn insert_texture(&mut self, key: TextureKey, texture: TextureHandle) {
+        self.textures.insert(key, texture);
+        self.texture_order.push_back(key);
         while self.texture_order.len() > TEXTURE_WINDOW {
             if let Some(oldest) = self.texture_order.pop_front() {
                 self.textures.remove(&oldest);
             }
         }
-        Some(texture)
     }
 
-    fn touch(&mut self, slot: usize) {
-        if let Some(index) = self.texture_order.iter().position(|entry| *entry == slot) {
+    fn touch(&mut self, key: TextureKey) {
+        if let Some(index) = self.texture_order.iter().position(|entry| *entry == key) {
             self.texture_order.remove(index);
         }
-        self.texture_order.push_back(slot);
+        self.texture_order.push_back(key);
     }
 
     pub fn loaded(&self) -> usize {
@@ -493,6 +956,7 @@ pub fn cleanup_legacy_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storyboard::generator::GeneratedFrame;
 
     /// 16x9 solid red JPEG (q5), generated once with ffmpeg.
     const TINY_JPEG: &[u8] = &[
@@ -523,10 +987,20 @@ mod tests {
         }
     }
 
-    fn generated(generation: Generation, slot: usize) -> GeneratedFrame {
-        GeneratedFrame {
+    fn generated(generation: Generation, slot: usize) -> GeneratedItem {
+        GeneratedItem::DenseFrame(GeneratedFrame {
             generation,
             slot,
+            width: 16,
+            height: 9,
+            frame: frame(),
+        })
+    }
+
+    fn keyframe(generation: Generation, pts_ms: u64) -> GeneratedItem {
+        GeneratedItem::Keyframe {
+            generation,
+            pts_ms,
             width: 16,
             height: 9,
             frame: frame(),
@@ -580,6 +1054,44 @@ mod tests {
     }
 
     #[test]
+    fn lookup_falls_back_to_nearest_within_cap_and_none_outside() {
+        let ctx = ctx();
+        let layout = Layout::for_duration(120_000);
+        let mut service = StoryboardService::new();
+        service.buffer.reset("file".to_string(), layout, Generation(1));
+        // Dense slot at 0s.
+        service.buffer.store(Generation(1), 0, 16, 9, frame());
+        // Keyframe at 20s.
+        service.buffer.store_keyframe(Generation(1), 20_000, 16, 9, frame());
+        // Cursor at 8s: nearest is slot 0 (8s away) -> allowed (<=10s)
+        let hit = service.lookup(&ctx, 8.0).unwrap();
+        assert_eq!(hit.time, layout.time_for_slot(0));
+        // Cursor at 25s: nearest is keyframe at 20s (5s away) -> keyframe time
+        let hit = service.lookup(&ctx, 25.0).unwrap();
+        assert_eq!(hit.time, 20.0);
+        // Cursor at 40s: nearest is keyframe at 20s (20s away) -> outside cap, none
+        assert!(service.lookup(&ctx, 40.0).is_none());
+    }
+
+    #[test]
+    fn disable_clears_runtime_state_without_writing_cache() {
+        let ctx = ctx();
+        let layout = Layout::for_duration(10_000);
+        let mut service = StoryboardService::new();
+        service.buffer.reset("file".to_string(), layout, Generation(1));
+        service.buffer.store(Generation(1), 0, 16, 9, frame());
+        service.pending_slots.push(0);
+        service.dirty = true;
+        let _ = service.lookup(&ctx, 0.0);
+        service.disable();
+        assert_eq!(service.loaded(), 0);
+        assert_eq!(service.media_key(), None);
+        assert!(service.textures.is_empty());
+        assert!(service.pending_slots.is_empty());
+        assert!(service.generator.is_none());
+    }
+
+    #[test]
     fn only_a_texture_window_is_kept_on_the_gpu() {
         let ctx = ctx();
         let layout = Layout::for_duration(120_000);
@@ -613,7 +1125,9 @@ mod tests {
 
 
     #[test]
-    fn a_complete_cached_storyboard_is_restored_without_a_generator() {
+    fn legacy_complete_cache_is_treated_as_stale_and_regenerated() {
+        // Plan storyboard-gop-blocks-keyframes (D1/D8/A6): old full-cache entries
+        // without storyboard_meta are stale and replaced.
         let dir = std::env::temp_dir().join(format!(
             "vidcraft-storyboard-service-{}",
             std::process::id()
@@ -622,11 +1136,7 @@ mod tests {
         let path = dir.join("storyboard.db");
         let layout = Layout::for_media(60_000, Some(30.0));
         let frames: Vec<Option<Frame>> = (0..layout.slot_count)
-            .map(|_| {
-                Some(Frame {
-                    data: TINY_JPEG.to_vec(),
-                })
-            })
+            .map(|_| Some(Frame { data: TINY_JPEG.to_vec() }))
             .collect();
         let mut cache = StoryboardCache::open(&path, 1 << 20).unwrap();
         cache
@@ -636,12 +1146,9 @@ mod tests {
         let mut service = StoryboardService::new();
         service.set_cache(Some(cache));
         service.set_media("/media/movie.mkv", "0123456789abcdef", 60_000, Some(30.0));
-        assert_eq!(service.loaded(), layout.slot_count);
-        assert!(
-            service.generator.is_none(),
-            "a cache hit must not spawn ffmpeg"
-        );
-        assert_eq!(service.media_key(), Some("0123456789abcdef"));
+        // Legacy entry is not restored as v2; generation is started (old generator path for now).
+        assert_eq!(service.loaded(), 0);
+        assert!(service.generator.is_some(), "stale legacy cache must trigger regeneration");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -689,4 +1196,281 @@ mod tests {
         assert!(unrelated.exists(), "unrelated user files are never removed");
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// Phase 4 measurement: full pipeline (phase A then phase B), spawn
+    /// count, timings, cache size and hover coverage for one media.
+    fn measure_pipeline(label: &str, path: &str, duration_ms: u64, source_fps: f64) {
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping {label}: missing media {path}");
+            return;
+        }
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipping {label}: ffmpeg missing");
+            return;
+        }
+        let layout = Layout::for_media(duration_ms, Some(source_fps));
+        let dir = std::env::temp_dir().join(format!(
+            "vidcraft-phase4-{}-{}",
+            std::process::id(),
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 2 * 1024 * 1024 * 1024).ok());
+        service.set_threads(1);
+        DENSE_SPAWNS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        service.set_media(path, "0123456789abcdef", duration_ms, Some(source_fps));
+        let mut phase_a_done: Option<std::time::Duration> = None;
+        let deadline = start + std::time::Duration::from_secs(600);
+        while std::time::Instant::now() < deadline {
+            service.poll();
+            if phase_a_done.is_none() && service.keyframes_complete {
+                phase_a_done = Some(start.elapsed());
+            }
+            if service.phase == Phase::Done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        service.poll();
+        let total = start.elapsed();
+        let phase_a = phase_a_done.expect("phase A completed");
+        let phase_b = total.saturating_sub(phase_a);
+        let dense_ranges = service.dense_ranges.len();
+        let batches = crate::storyboard::policy::chunk_ranges(
+            &service.dense_ranges,
+            crate::storyboard::policy::MAX_RANGES_PER_CHILD,
+        )
+        .len();
+        let spawns = DENSE_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+        let dense_present = service.buffer.slots().iter().filter(|slot| slot.is_some()).count();
+        let keyframe_count = service.buffer.keyframes().len();
+        // Hover coverage: a slot has an image when its dense frame is present,
+        // or a keyframe is within the fallback cap.
+        let mut no_image = 0usize;
+        let mut fallback_distances: Vec<f64> = Vec::new();
+        for slot in 0..layout.slot_count {
+            let t = layout.time_for_slot(slot);
+            if service.buffer.frame(slot).is_some() {
+                fallback_distances.push(0.0);
+                continue;
+            }
+            let nearest_kf = service
+                .buffer
+                .keyframes()
+                .iter()
+                .map(|(pts, _)| (*pts as f64 / 1000.0 - t).abs())
+                .fold(f64::INFINITY, f64::min);
+            if nearest_kf <= crate::storyboard::policy::MAX_FALLBACK_S {
+                fallback_distances.push(nearest_kf);
+            } else {
+                no_image += 1;
+            }
+        }
+        fallback_distances.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pct = |p: f64| -> f64 {
+            if fallback_distances.is_empty() { return 0.0; }
+            let idx = ((p / 100.0) * (fallback_distances.len() - 1) as f64).round() as usize;
+            fallback_distances[idx]
+        };
+        let cache_bytes = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+        let hours = duration_ms as f64 / 3_600_000.0;
+        eprintln!(
+            "PHASE4[{label}] layout fps={} slots={} duration_ms={duration_ms} src_fps={source_fps:.3}",
+            layout.fps, layout.slot_count
+        );
+        eprintln!(
+            "PHASE4[{label}] phaseA={:?} keyframes={} phaseB={:?} total={:?}",
+            phase_a, keyframe_count, phase_b, total
+        );
+        eprintln!(
+            "PHASE4[{label}] dense ranges={dense_ranges} batches={batches} spawns={spawns} slots_present={dense_present}/{}",
+            layout.slot_count
+        );
+        eprintln!(
+            "PHASE4[{label}] cache {:.2} MB = {:.2} MB/hour",
+            cache_bytes as f64 / (1024.0 * 1024.0),
+            (cache_bytes as f64 / (1024.0 * 1024.0)) / hours
+        );
+        eprintln!(
+            "PHASE4[{label}] hover no_image={} ({:.2}%) fallback(no dense) p50={:.3}s p95={:.3}s max={:.3}s",
+            no_image,
+            100.0 * no_image as f64 / layout.slot_count as f64,
+            pct(50.0),
+            pct(95.0),
+            pct(100.0)
+        );
+        assert!(service.keyframes_complete, "{label}: phase A must complete");
+        assert_eq!(service.phase, Phase::Done, "{label}: phase B must complete");
+        assert!(!service.block_map.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore] // real media, long
+    fn phase4_measure_short_gop_sample() {
+        measure_pipeline(
+            "short-gop",
+            "/home/keworld/Videos/Hotel_California_Keworld.mp4",
+            434_800,
+            30.0,
+        );
+    }
+
+    #[test]
+    #[ignore] // real media, long
+    fn phase4_measure_long_gop_30fps() {
+        measure_pipeline("gop20s-30fps", "/tmp/opencode/vc/gop_long_30fps.mp4", 120_000, 30.0);
+    }
+
+    #[test]
+    #[ignore] // real media, long
+    fn phase4_measure_long_gop_23976() {
+        measure_pipeline("gop25s-23976", "/tmp/opencode/vc/gop_long_23976.mp4", 119_995, 24_000.0 / 1_001.0);
+    }
+
+    #[test]
+    fn keyframe_scan_completion_builds_blocks_and_persists_v2_meta() {
+        let layout = Layout { fps: 1, slot_count: 10, duration_ms: 10_000 };
+        let dir = std::env::temp_dir().join(format!("vidcraft-storyboard-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+        service.buffer.reset("0123456789abcdef".to_string(), layout, Generation(1));
+        service.next_generation = 1;
+        service.phase = Phase::KeyframeScan;
+        service.path = Some("/tmp/in.mp4".to_string());
+        service.keyframes_complete = false;
+
+        service.store_generated(keyframe(Generation(1), 0));
+        service.store_generated(keyframe(Generation(1), 5_000));
+        service.store_generated(GeneratedItem::KeyframesComplete {
+            generation: Generation(1),
+            keyframes_ms: vec![0, 5_000],
+        });
+
+        assert!(service.keyframes_complete);
+        assert_eq!(service.phase, Phase::DenseFill);
+        assert!(!service.block_map.is_empty());
+        let dense_count = service.block_map.blocks().iter().filter(|b| b.dense).count();
+        assert!(dense_count >= 1);
+
+        let mut cache = StoryboardCache::open(&cache_path, 1024 * 1024).expect("cache reopen");
+        let cached = cache.load_v2("0123456789abcdef", layout).expect("v2 present");
+        assert!(cached.meta.keyframes_complete);
+        assert_eq!(cached.meta.keyframes, vec![0, 5_000]);
+        assert_eq!(cached.meta.blocks.len(), service.block_map.blocks().len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumed_keyframe_scan_merges_and_persists_watermark() {
+        let layout = Layout { fps: 1, slot_count: 20, duration_ms: 20_000 };
+        let dir = std::env::temp_dir().join(format!("vidcraft-storyboard-v2-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+        service.buffer.reset("0011223344556677".to_string(), layout, Generation(1));
+        service.next_generation = 1;
+        service.phase = Phase::KeyframeScan;
+        service.path = Some("/tmp/in.mp4".to_string());
+        service.keyframes_complete = false;
+        service.keyframes_ms = vec![0, 5_000];
+        service.pending_keyframes = vec![0, 5_000];
+        service.dirty = true;
+        service.buffer.store_keyframe(Generation(1), 0, 16, 9, frame());
+        service.buffer.store_keyframe(Generation(1), 5_000, 16, 9, frame());
+
+        // Resume completion merges newly discovered keyframes.
+        service.store_generated(GeneratedItem::KeyframesComplete {
+            generation: Generation(1),
+            keyframes_ms: vec![5_000, 15_000],
+        });
+
+        assert!(service.keyframes_complete);
+        assert_eq!(service.keyframes_ms, vec![0, 5_000, 15_000]);
+        assert_eq!(service.keyframe_resume_start_ms(), Some(15_000));
+
+        let mut cache = StoryboardCache::open(&cache_path, 1024 * 1024).expect("cache reopen");
+        let cached = cache.load_v2("0011223344556677", layout).expect("v2 present");
+        assert!(cached.meta.keyframes_complete);
+        assert_eq!(cached.meta.keyframes, vec![0, 5_000, 15_000]);
+        assert_eq!(cached.meta.keyframes_scanned_to_ms, layout.duration_ms);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_scan_persists_only_closed_blocks_and_watermark() {
+        let layout = Layout { fps: 1, slot_count: 60, duration_ms: 60_000 };
+        let dir = std::env::temp_dir().join(format!("vidcraft-storyboard-v2-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+        service.buffer.reset("8899aabbccddeeff".to_string(), layout, Generation(1));
+        service.next_generation = 1;
+        service.phase = Phase::KeyframeScan;
+        service.path = Some("/tmp/in.mp4".to_string());
+        service.keyframes_complete = false;
+        // keyframes every 5s: closed blocks should be 0-10,10-20,... but tail (open) must not persist
+        service.keyframes_ms = vec![0, 5_000, 10_000, 15_000, 20_000, 25_000];
+        for &pts in &service.keyframes_ms {
+            service.buffer.store_keyframe(Generation(1), pts, 16, 9, frame());
+        }
+        service.dirty = true;
+        service.persist_v2_meta();
+
+        let mut cache = StoryboardCache::open(&cache_path, 1024 * 1024).expect("cache reopen");
+        let cached = cache.load_v2("8899aabbccddeeff", layout).expect("v2 present");
+        assert!(!cached.meta.keyframes_complete);
+        assert_eq!(cached.meta.keyframes_scanned_to_ms, 25_000);
+        // only closed blocks; last open block starting at 20s must not be persisted
+        assert!(cached.meta.blocks.iter().all(|(_s,e,_)| *e <= 25_000));
+        assert!(cached.meta.blocks.iter().all(|(s,e,_)| *e > *s));
+        assert!(!cached.meta.blocks.is_empty());
+        assert!(cached.meta.blocks.iter().all(|(_,e,_)| *e != 60_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dense_phase_skips_when_no_dense_ranges_missing() {
+        // A3: no dense work when nothing dense is missing (all dense slots already present).
+        let layout = Layout { fps: 1, slot_count: 10, duration_ms: 10_000 };
+        let dir = std::env::temp_dir().join(format!("vidcraft-storyboard-v2-nodense-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+        service.buffer.reset("fedcba9876543210".to_string(), layout, Generation(1));
+        service.next_generation = 1;
+        service.phase = Phase::KeyframeScan;
+        service.path = Some("/tmp/in.mp4".to_string());
+
+        // Pre-fill all slots so dense phase has no missing ranges.
+        for slot in 0..layout.slot_count {
+            service.buffer.store(Generation(1), slot, 16, 9, frame());
+        }
+
+        service.store_generated(keyframe(Generation(1), 0));
+        service.store_generated(keyframe(Generation(1), 5_000));
+        service.store_generated(GeneratedItem::KeyframesComplete {
+            generation: Generation(1),
+            keyframes_ms: vec![0, 5_000],
+        });
+
+        assert!(service.keyframes_complete);
+        assert_eq!(service.phase, Phase::Done);
+        assert!(service.generator.is_none());
+        assert!(service.dense_ranges.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

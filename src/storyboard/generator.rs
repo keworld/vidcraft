@@ -79,6 +79,19 @@ pub struct GeneratedFrame {
     pub frame: Frame,
 }
 
+/// New storyboard generator output (Phase 3a/3b).
+#[derive(Debug, Clone)]
+pub enum GeneratedItem {
+    /// Dense slot frame (Phase B).
+    DenseFrame(GeneratedFrame),
+    /// Sparse keyframe frame with exact PTS (Phase A).
+    Keyframe { generation: Generation, pts_ms: u64, width: usize, height: usize, frame: Frame },
+    /// Keyframe scan completed.
+    KeyframesComplete { generation: Generation, keyframes_ms: Vec<u64> },
+    /// Dense batch completed (for progress accounting).
+    DenseBatchDone { generation: Generation },
+}
+
 /// Everything the generator thread needs for one media.
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
@@ -173,6 +186,304 @@ pub struct Generator {
     handle: Option<JoinHandle<()>>,
 }
 
+/// One-shot ffmpeg child runner for Phase A/B (no cursor scheduler).
+#[derive(Debug)]
+pub struct GeneratorV2 {
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl GeneratorV2 {
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.is_finished())
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GeneratorV2 {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyframeScanRequest {
+    pub generation: Generation,
+    pub path: String,
+    pub layout: Layout,
+    pub threads: usize,
+    pub start_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseBatchRequest {
+    pub generation: Generation,
+    pub path: String,
+    pub layout: Layout,
+    pub ranges: Vec<super::policy::Range>,
+    pub keyframes_ms: Vec<u64>,
+    pub threads: usize,
+}
+
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub fn spawn_keyframe_scan(
+    request: KeyframeScanRequest,
+    results: Sender<GeneratedItem>,
+) -> GeneratorV2 {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = cancel.clone();
+    let handle = thread::spawn(move || {
+        run_keyframe_scan(request, results, thread_cancel);
+    });
+    GeneratorV2 { cancel, handle: Some(handle) }
+}
+
+pub fn spawn_dense_batch(
+    request: DenseBatchRequest,
+    results: Sender<GeneratedItem>,
+) -> GeneratorV2 {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = cancel.clone();
+    let handle = thread::spawn(move || {
+        run_dense_batch(request, results, thread_cancel);
+    });
+    GeneratorV2 { cancel, handle: Some(handle) }
+}
+
+/// Pair JPEG images from stdout with showinfo PTS lines from stderr.
+///
+/// Always keeps draining stdout: ffmpeg blocks when the stdout pipe fills, and
+/// when it blocks its stderr log lines stop flushing too, so waiting for a PTS
+/// before reading the next image deadlocks. Images are queued and paired with
+/// PTS in order as the lines arrive.
+fn pump_pairs(
+    stdout: impl std::io::Read,
+    stderr: Option<std::process::ChildStderr>,
+    tx: Sender<(f64, Vec<u8>)>,
+) {
+    let (pts_tx, pts_rx) = std::sync::mpsc::channel::<f64>();
+    let pts_thread = stderr.map(|stderr| {
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(pts) = parse_showinfo_pts(&line) {
+                    if pts_tx.send(pts).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    });
+
+    let mut images = JpegReader::new(BufReader::new(stdout));
+    let mut image_queue: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut pts_queue: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+    // Pair only when both sides are available, so a PTS that arrives before its
+    // image is never dropped (that would shift every later pair).
+    let pair_all = |image_queue: &mut std::collections::VecDeque<Vec<u8>>,
+                        pts_queue: &mut std::collections::VecDeque<f64>|
+     -> bool {
+        while !pts_queue.is_empty() && !image_queue.is_empty() {
+            let pts = pts_queue.pop_front().unwrap();
+            let data = image_queue.pop_front().unwrap();
+            if tx.send((pts, data)).is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    loop {
+        while let Ok(pts) = pts_rx.try_recv() {
+            pts_queue.push_back(pts);
+        }
+        if !pair_all(&mut image_queue, &mut pts_queue) {
+            return;
+        }
+        match images.next_image() {
+            Some(data) => image_queue.push_back(data),
+            None => break,
+        }
+    }
+    // stdout ended: drain the remaining PTS lines and pair them in order.
+    while let Ok(pts) = pts_rx.recv() {
+        pts_queue.push_back(pts);
+    }
+    let _ = pair_all(&mut image_queue, &mut pts_queue);
+    if let Some(t) = pts_thread {
+        let _ = t.join();
+    }
+}
+
+fn run_keyframe_scan(request: KeyframeScanRequest, results: Sender<GeneratedItem>, cancel: Arc<AtomicBool>) {
+    let Some((display_width, display_height)) = probe_display_size(&request.path) else { return; };
+    let (width, height) = frame_size_for(display_width, display_height);
+    let args = super::command::args(super::command::StoryboardCommand::KeyframeScan {
+        path: &request.path,
+        start_ms: request.start_ms,
+        width,
+        height,
+        threads: request.threads.clamp(1, MAX_DECODE_THREADS),
+    });
+    let mut child = match spawn_ffmpeg(&args) {
+        Some(c) => c,
+        None => return,
+    };
+    let Some(stdout) = child.stdout.take() else { stop_child(&mut child); return; };
+    let stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel::<(f64, Vec<u8>)>();
+    let reader = thread::spawn(move || pump_pairs(stdout, stderr, tx));
+
+    let mut keyframes_ms: Vec<u64> = Vec::new();
+    let resume_floor_ms = request.start_ms.unwrap_or(0);
+    let mut saw_any = false;
+    while !cancel.load(Ordering::Relaxed) {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok((pts, data)) => {
+                if !pts.is_finite() || pts < 0.0 { continue; }
+                let pts_ms = (pts * 1000.0).round() as u64;
+                if resume_floor_ms > 0 && pts_ms < resume_floor_ms { continue; }
+                saw_any = true;
+                keyframes_ms.push(pts_ms);
+                let _ = results.send(GeneratedItem::Keyframe {
+                    generation: request.generation,
+                    pts_ms,
+                    width,
+                    height,
+                    frame: Frame { data },
+                });
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if reader.is_finished() { break; }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        stop_child(&mut child);
+    } else {
+        let _ = child.wait();
+    }
+    let _ = reader.join();
+    if cancel.load(Ordering::Relaxed) { return; }
+    keyframes_ms.sort_unstable();
+    keyframes_ms.dedup();
+    // If resumed scan produced nothing (e.g. watermark near EOF), keep prior keyframes by
+    // reporting completion only when we actually scanned from start or saw frames.
+    if resume_floor_ms == 0 || saw_any || keyframes_ms.is_empty() {
+        let _ = results.send(GeneratedItem::KeyframesComplete {
+            generation: request.generation,
+            keyframes_ms,
+        });
+    }
+}
+
+fn run_dense_batch(request: DenseBatchRequest, results: Sender<GeneratedItem>, cancel: Arc<AtomicBool>) {
+    if request.ranges.is_empty() { return; }
+    let Some((display_width, display_height)) = probe_display_size(&request.path) else { return; };
+    let (width, height) = frame_size_for(display_width, display_height);
+    let args = super::command::args(super::command::StoryboardCommand::DenseRanges {
+        path: &request.path,
+        ranges: &request.ranges,
+        keyframes_ms: &request.keyframes_ms,
+        width,
+        height,
+        fps: request.layout.fps,
+        threads: request.threads.clamp(1, MAX_DECODE_THREADS),
+    });
+    let mut child = match spawn_ffmpeg(&args) {
+        Some(c) => c,
+        None => return,
+    };
+    let Some(stdout) = child.stdout.take() else { stop_child(&mut child); return; };
+    let stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel::<(f64, Vec<u8>)>();
+    let reader = thread::spawn(move || pump_pairs(stdout, stderr, tx));
+
+    // Map decoded frames to slots by PTS. Ranges are consumed in order; frames
+    // before a range start are keyframe/seek lead-in and are dropped (C2), and
+    // frames past the last range end the batch.
+    let mut range_idx: usize = 0;
+    let mut last_slot: Option<usize> = None;
+    let fps = request.layout.fps.max(1) as f64;
+    let half_slot = 0.5 / fps;
+
+    while !cancel.load(Ordering::Relaxed) {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok((pts, data)) => {
+                if !pts.is_finite() || pts < 0.0 { continue; }
+                let slot_by_pts = (pts * fps).round() as i64;
+                if slot_by_pts < 0 { continue; }
+                let slot_by_pts = slot_by_pts as usize;
+                // Skip whole ranges this frame is past.
+                while range_idx < request.ranges.len()
+                    && slot_by_pts >= request.ranges[range_idx].end_slot
+                {
+                    range_idx += 1;
+                }
+                let Some(range) = request.ranges.get(range_idx).copied() else {
+                    // Past the last requested range: normal end of this batch.
+                    break;
+                };
+                if slot_by_pts < range.start_slot {
+                    // Lead-in before the requested range (preroll/seek): drop.
+                    continue;
+                }
+                // Accept a boundary frame rounded one slot early when its PTS is
+                // within half a slot of the range start (source fps rounding).
+                let chosen_slot = if slot_by_pts < range.end_slot {
+                    slot_by_pts
+                } else if slot_by_pts == range.start_slot.saturating_sub(1)
+                    && (pts - range.start_slot as f64 / fps).abs() <= half_slot + 0.001
+                {
+                    range.start_slot
+                } else {
+                    continue;
+                };
+                if let Some(last) = last_slot {
+                    if chosen_slot <= last {
+                        if std::env::var_os("PV_STORYBOARD_DEBUG").is_some() {
+                            eprintln!("DROP slot {chosen_slot} <= last {last} (pts {pts})");
+                        }
+                        continue;
+                    }
+                }
+                last_slot = Some(chosen_slot);
+                let _ = results.send(GeneratedItem::DenseFrame(GeneratedFrame {
+                    generation: request.generation,
+                    slot: chosen_slot,
+                    width,
+                    height,
+                    frame: Frame { data },
+                }));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if reader.is_finished() { break; }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        stop_child(&mut child);
+    } else {
+        let _ = child.wait();
+    }
+    let _ = reader.join();
+    if !cancel.load(Ordering::Relaxed) {
+        let _ = results.send(GeneratedItem::DenseBatchDone { generation: request.generation });
+    }
+}
+
 impl Generator {
     /// Spawn the generation thread; frames are sent through `results`.
     pub fn spawn(request: GenerateRequest, results: Sender<GeneratedFrame>) -> Self {
@@ -245,18 +556,9 @@ pub fn scale_filter(width: usize, height: usize) -> String {
 
 /// Source frame rate of the first video stream, from ffprobe.
 pub fn probe_source_fps(path: &str) -> Option<f64> {
+    let args = super::command::args(super::command::StoryboardCommand::ProbeSourceFps { path });
     let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=r_frame_rate",
-            "-of",
-            "csv=p=0",
-            path,
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -281,18 +583,9 @@ pub fn parse_frame_rate(text: &str) -> Option<f64> {
 
 /// Displayed size (SAR applied) of the first video stream, from ffprobe.
 pub fn probe_display_size(path: &str) -> Option<(f64, f64)> {
+    let args = super::command::args(super::command::StoryboardCommand::ProbeDisplaySize { path });
     let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height,sample_aspect_ratio",
-            "-of",
-            "csv=p=0",
-            path,
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -1446,6 +1739,7 @@ pub fn range_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storyboard::policy::Range;
 
     #[test]
     fn filter_matches_the_frame_size_without_padding() {
@@ -2996,6 +3290,268 @@ mod tests {
             assert!(a.is_some() && b.is_some(), "both restarts must produce a frame");
             assert_eq!(a, b, "PTS-mapped slot must carry the same image");
         }
+    }
+
+    /// Decode one slot range from a source and check the PTS pairing contract:
+    /// strictly increasing slots, all in range, and an untruncated tail.
+    fn check_dense_pairing(path: &str, duration_ms: u64, source_fps: f64) {
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: missing probe media {path}");
+            return;
+        }
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipping: ffmpeg missing");
+            return;
+        }
+        let layout = Layout::for_media(duration_ms, Some(source_fps));
+        let range = Range { start_slot: 100, end_slot: 100 + layout.fps as usize };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut gen = spawn_dense_batch(DenseBatchRequest {
+            generation: Generation(11),
+            path: path.to_string(),
+            layout,
+            ranges: vec![range],
+            keyframes_ms: Vec::new(),
+            threads: 1,
+        }, tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut slots: Vec<usize> = Vec::new();
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            while let Ok(item) = rx.try_recv() {
+                match item {
+                    GeneratedItem::DenseFrame(f) => slots.push(f.slot),
+                    GeneratedItem::DenseBatchDone { .. } => done = true,
+                    _ => {}
+                }
+            }
+            if done && gen.is_finished() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        gen.cancel();
+        assert!(done, "{path}: batch should finish");
+        assert!(slots.windows(2).all(|w| w[0] < w[1]), "{path}: slots must increase: {:?}", slots);
+        assert!(slots.iter().all(|s| *s >= range.start_slot && *s < range.end_slot), "{path}: out of range: {:?}", slots);
+        let expected = range.len_slots();
+        let delta = slots.len().abs_diff(expected);
+        // Source-fps rounding leaves a few boundary gaps; what must hold is a
+        // consistent PTS mapping and an untruncated tail (I12).
+        assert!(delta <= 4, "{path}: frame count {} vs expected {} (rounding allowed): {:?}", slots.len(), expected, slots);
+        assert_eq!(slots.last().copied(), Some(range.end_slot - 1), "{path}: tail must not be truncated: {:?}", slots);
+    }
+
+    #[test]
+    #[ignore] // real ffmpeg + prepared probe media
+    fn dense_batch_pts_mapping_is_consistent_on_23976_media() {
+        check_dense_pairing("/tmp/opencode/vc/23976_60s.mp4", 60_018, 24_000.0 / 1_001.0);
+    }
+
+    #[test]
+    #[ignore] // real ffmpeg + prepared probe media
+    fn dense_batch_pts_mapping_is_consistent_on_2997_media() {
+        check_dense_pairing("/tmp/opencode/vc/2997_30s.mp4", 30_000, 30_000.0 / 1_001.0);
+    }
+
+    #[test]
+    #[ignore] // real ffmpeg + prepared probe media (variable frame rate)
+    fn dense_batch_pts_mapping_is_consistent_on_vfr_media() {
+        check_dense_pairing("/tmp/opencode/vc/vfr_30s.mp4", 29_930, 30.0);
+    }
+
+    #[test]
+    #[ignore] // real ffmpeg + prepared probe media
+    fn dense_batch_decodes_multiple_ranges_in_one_child() {
+        let path = "/tmp/opencode/vc/gop20_40s.mp4";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: missing probe media {path}");
+            return;
+        }
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipping: ffmpeg missing");
+            return;
+        }
+        let layout = Layout { fps: 10, slot_count: 400, duration_ms: 40_000 };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut gen = spawn_dense_batch(DenseBatchRequest {
+            generation: Generation(9),
+            path: path.to_string(),
+            layout,
+            ranges: vec![
+                Range { start_slot: 100, end_slot: 105 }, // 10.0-10.5
+                Range { start_slot: 300, end_slot: 305 }, // 30.0-30.5
+            ],
+            keyframes_ms: vec![0, 20_000],
+            threads: 1,
+        }, tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut slots = Vec::new();
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            while let Ok(item) = rx.try_recv() {
+                match item {
+                    GeneratedItem::DenseFrame(f) => slots.push(f.slot),
+                    GeneratedItem::DenseBatchDone { .. } => done = true,
+                    _ => {}
+                }
+            }
+            if done && gen.is_finished() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        gen.cancel();
+        slots.sort_unstable();
+        slots.dedup();
+        assert!(done, "batch should finish");
+        let a: Vec<_> = slots.iter().copied().filter(|s| *s >= 100 && *s < 105).collect();
+        let b: Vec<_> = slots.iter().copied().filter(|s| *s >= 300 && *s < 305).collect();
+        assert!(!a.is_empty(), "missing first range: {:?}", slots);
+        assert!(!b.is_empty(), "missing second range: {:?}", slots);
+        assert!(slots.iter().all(|s| (*s >= 100 && *s < 105) || (*s >= 300 && *s < 305)), "unexpected slots: {:?}", slots);
+    }
+
+    #[test]
+    #[ignore] // real ffmpeg + prepared probe media
+    fn dense_batch_decodes_requested_slot_range() {
+        let path = "/tmp/opencode/vc/gop20_40s.mp4";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: missing probe media {path}");
+            return;
+        }
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipping: ffmpeg missing");
+            return;
+        }
+        let layout = Layout { fps: 10, slot_count: 400, duration_ms: 40_000 };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut gen = spawn_dense_batch(DenseBatchRequest {
+            generation: Generation(7),
+            path: path.to_string(),
+            layout,
+            ranges: vec![Range { start_slot: 100, end_slot: 110 }], // 10.0s..11.0s
+            keyframes_ms: vec![0, 20_000],
+            threads: 1,
+        }, tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut slots = Vec::new();
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            while let Ok(item) = rx.try_recv() {
+                match item {
+                    GeneratedItem::DenseFrame(f) => slots.push(f.slot),
+                    GeneratedItem::DenseBatchDone { .. } => done = true,
+                    _ => {}
+                }
+            }
+            if done && gen.is_finished() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        gen.cancel();
+        slots.sort_unstable();
+        slots.dedup();
+        assert!(done, "batch should finish");
+        assert!(!slots.is_empty(), "should decode some frames");
+        assert!(slots.iter().all(|s| *s >= 100 && *s < 110), "slots out of range: {:?}", slots);
+        // should cover most of requested range
+        assert!(slots.len() >= 8, "too few slots decoded: {:?}", slots);
+    }
+
+    #[test]
+    #[ignore] // real ffmpeg + prepared probe media
+    fn keyframe_scan_phase_a_produces_keyframes_for_long_gop_media() {
+        let path = "/tmp/opencode/vc/gop20_40s.mp4";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: missing probe media {path}");
+            return;
+        }
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("skipping: ffmpeg missing");
+            return;
+        }
+        let (_w, _h) = probe_display_size(path).expect("display size");
+        let layout = Layout { fps: 1, slot_count: 40, duration_ms: 40_000 };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut gen = spawn_keyframe_scan(KeyframeScanRequest {
+            generation: Generation(1),
+            path: path.to_string(),
+            layout,
+            threads: 1,
+            start_ms: None,
+        }, tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut keyframes = Vec::new();
+        let mut complete = None;
+        while std::time::Instant::now() < deadline {
+            while let Ok(item) = rx.try_recv() {
+                match item {
+                    GeneratedItem::Keyframe { pts_ms, .. } => keyframes.push(pts_ms),
+                    GeneratedItem::KeyframesComplete { keyframes_ms, .. } => { complete = Some(keyframes_ms); }
+                    _ => {}
+                }
+            }
+            if complete.is_some() && gen.is_finished() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        gen.cancel();
+        let complete = complete.expect("scan completed");
+        assert!(!complete.is_empty());
+        assert!(complete.iter().all(|v| *v <= 41_000));
+        // long GOP (~20s) should produce very few keyframes (typically 2 for 40s sample)
+        assert!(complete.len() <= 5, "expected sparse keyframes, got {:?}", complete);
+        assert!(keyframes.len() <= complete.len() + 2);
+        // size probe succeeded
+    }
+
+    fn ffprobe_keyframe_count(path: &str) -> Option<usize> {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "frame=key_frame", "-of", "csv=p=0",
+                &format!("file:{path}"),
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        Some(text.lines().filter(|line| line.trim().starts_with('1')).count())
+    }
+
+    #[test]
+    #[ignore] // real ffmpeg + prepared probe media
+    fn keyframe_scan_count_matches_ffprobe() {
+        let path = "/tmp/opencode/vc/2997_30s.mp4";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: missing probe media {path}");
+            return;
+        }
+        let Some(duration_ms) = probe_duration_ms(path) else {
+            eprintln!("skipping: ffprobe missing");
+            return;
+        };
+        let expected = ffprobe_keyframe_count(path).expect("ffprobe keyframes");
+        let layout = Layout::for_media(duration_ms, Some(30_000.0 / 1_001.0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut gen = spawn_keyframe_scan(KeyframeScanRequest {
+            generation: Generation(3),
+            path: path.to_string(),
+            layout,
+            threads: 1,
+            start_ms: None,
+        }, tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut complete = None;
+        while std::time::Instant::now() < deadline {
+            while let Ok(item) = rx.try_recv() {
+                if let GeneratedItem::KeyframesComplete { keyframes_ms, .. } = item {
+                    complete = Some(keyframes_ms);
+                }
+            }
+            if complete.is_some() && gen.is_finished() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        gen.cancel();
+        let complete = complete.expect("scan completed");
+        assert_eq!(complete.len(), expected, "keyframe count must match ffprobe");
+        let map = crate::storyboard::blocks::BlockMap::from_keyframes(&complete, layout.duration_ms);
+        assert!(!map.is_empty());
+        assert!(map.blocks().iter().any(|b| b.dense));
     }
 
     fn probe_duration_ms(path: &str) -> Option<u64> {

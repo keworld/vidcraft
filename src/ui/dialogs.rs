@@ -20,6 +20,8 @@ pub struct DialogOutcome {
     pub open_url: Option<String>,
     /// Storyboard decoder threads changed: apply now (reload the storyboard).
     pub storyboard_threads: Option<usize>,
+    /// Storyboard enabled changed: Some(new value).
+    pub storyboard_enabled: Option<bool>,
 }
 
 /// Preferences draft, edited until OK.
@@ -27,6 +29,7 @@ pub struct DialogOutcome {
 struct PreferencesDraft {
     default_speed: String,
     seek_step: i32,
+    storyboard_enabled: bool,
     storyboard_threads: i32,
     show_previews: bool,
     resume_enabled: bool,
@@ -44,6 +47,7 @@ impl PreferencesDraft {
                 settings.get_f64("playback/defaultSpeed").unwrap_or(1.0)
             ),
             seek_step: settings.get_int("playback/seekStep").unwrap_or(5) as i32,
+            storyboard_enabled: settings.get_bool("storyboard/enabled").unwrap_or(true),
             storyboard_threads: settings
                 .get_int("storyboard/threads")
                 .unwrap_or(1)
@@ -323,6 +327,7 @@ fn show_preferences(
             }
             ui.separator();
             ui.heading("Storyboard");
+            ui.checkbox(&mut draft.storyboard_enabled, "Show storyboard thumbnails");
             ui.horizontal(|ui| {
                 ui.label("Decode threads:");
                 egui::ComboBox::from_id_salt("storyboard-threads")
@@ -338,6 +343,7 @@ fn show_preferences(
                     });
                 ui.label("(applies immediately)");
             });
+            ui.label("Disabling stops storyboard decoding and frees storyboard RAM/VRAM.");
             ui.separator();
             ui.heading("File Dialog");
             ui.checkbox(
@@ -452,9 +458,15 @@ fn show_preferences(
                     settings.set("playback/seekStep", draft.seek_step);
                     let previous_threads =
                         settings.get_int("storyboard/threads").unwrap_or(1);
+                    let previous_storyboard_enabled =
+                        settings.get_bool("storyboard/enabled").unwrap_or(true);
+                    settings.set("storyboard/enabled", draft.storyboard_enabled);
                     settings.set("storyboard/threads", draft.storyboard_threads);
                     if i64::from(draft.storyboard_threads) != previous_threads {
                         outcome.storyboard_threads = Some(draft.storyboard_threads as usize);
+                    }
+                    if draft.storyboard_enabled != previous_storyboard_enabled {
+                        outcome.storyboard_enabled = Some(draft.storyboard_enabled);
                     }
                     settings.set(crate::resume::ENABLED_KEY, draft.resume_enabled);
                     if draft.clear_resume {

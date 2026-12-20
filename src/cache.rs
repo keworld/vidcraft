@@ -114,7 +114,23 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             last_used INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS previews_last_used
-            ON previews(last_used);",
+            ON previews(last_used);
+        CREATE TABLE IF NOT EXISTS storyboard_meta (
+            key TEXT PRIMARY KEY REFERENCES storyboards(key) ON DELETE CASCADE,
+            blocks TEXT NOT NULL,
+            keyframes TEXT NOT NULL,
+            keyframes_complete INTEGER NOT NULL,
+            keyframes_scanned_to_ms INTEGER NOT NULL,
+            dense_scanned_to_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS storyboard_keyframes (
+            key TEXT NOT NULL REFERENCES storyboards(key) ON DELETE CASCADE,
+            pts_ms INTEGER NOT NULL,
+            jpeg BLOB NOT NULL,
+            PRIMARY KEY (key, pts_ms)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS storyboard_keyframes_key
+            ON storyboard_keyframes(key);",
     )
     .map_err(|error| format!("create schema: {error}"))?;
     conn.pragma_update(None, "user_version", FORMAT_VERSION)

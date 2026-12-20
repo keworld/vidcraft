@@ -52,6 +52,10 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("controls/overlayPos", "-1,-1".to_string()),
         ("controls/advancedVisible", "false".to_string()),
         ("controls/showRemaining", "true".to_string()),
+        // Storyboard pipeline toggle (default on).
+        ("storyboard/enabled", "true".to_string()),
+        // Decoder threads for storyboard ffmpeg child.
+        ("storyboard/threads", "1".to_string()),
         // Kept for config compatibility: the storyboard is RAM-only and the
         // legacy on-disk thumbnail cache is gone.
         ("thumbnail/cacheMb", "500".to_string()),
@@ -279,6 +283,8 @@ mod tests {
         assert_eq!(settings.get_int("playlist/repeatMode"), Some(0));
         assert_eq!(settings.get_bool("playlist/shuffle"), Some(false));
         assert_eq!(settings.get_bool("playlist/stopAfterCurrent"), Some(false));
+        assert_eq!(settings.get_bool("storyboard/enabled"), Some(true));
+        assert_eq!(settings.get_int("storyboard/threads"), Some(1));
         assert_eq!(settings.get("interface/appearanceMode"), Some("dark"));
         assert_eq!(settings.get("interface/darkTheme"), Some("craft.artcraft"));
         assert_eq!(settings.get("interface/lightTheme"), Some("craft.pro"));

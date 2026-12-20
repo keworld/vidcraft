@@ -187,6 +187,19 @@ fn autoplay_ready(frame_ready: bool, now: Instant, deadline: Instant) -> bool {
     frame_ready || now >= deadline
 }
 
+/// When storyboard is disabled, dragging the seek thumb previews by keyframe
+/// seek (handled by caller). Returns the target time to request, if any.
+fn drag_preview_target(
+    storyboard_enabled: bool,
+    dragging: bool,
+    preview: Option<f64>,
+) -> Option<f64> {
+    if storyboard_enabled || !dragging {
+        return None;
+    }
+    preview
+}
+
 /// The P indicator belongs to a deliberate pause: not while a media switch
 /// holds its first frame, and not at the end of a file.
 fn shows_pause_indicator(pending_autoplay: bool, idle: bool, paused: bool) -> bool {
@@ -1213,22 +1226,34 @@ impl VidCraftApp {
                 let _ = self.player.play();
             }
         }
-        // Hover and scrub are pure RAM lookups: the storyboard owns all
-        // decoding, so nothing is requested from the UI thread here.
-        if let Some(preview) = output.preview {
-            // While a seek handoff covers the video, the overlay must keep the
-            // image of the committed frame: replacing it with the hover image
-            // would flash a different thumbnail just before playback resumes.
-            if self.seek_handoff.is_none() {
-                self.overlay_thumbnail = self.storyboard.lookup(ui.ctx(), preview.time);
+        // Hover and scrub are pure RAM lookups when storyboard is enabled.
+        // When disabled, do no storyboard lookup/demand and no thumbnail overlay.
+        let storyboard_enabled = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
+        if storyboard_enabled {
+            if let Some(preview) = output.preview {
+                // While a seek handoff covers the video, the overlay must keep the
+                // image of the committed frame: replacing it with the hover image
+                // would flash a different thumbnail just before playback resumes.
+                if self.seek_handoff.is_none() {
+                    self.overlay_thumbnail = self.storyboard.lookup(ui.ctx(), preview.time);
+                }
             }
-        }
-        if let Some(time) = output.cursor_time {
-            self.hover_thumbnail = self.storyboard.lookup(ui.ctx(), time);
-        }
-        if self.seek_bar.is_dragging() {
-            // Contract: dragging shows the SAME image in tooltip and overlay.
-            self.overlay_thumbnail = self.hover_thumbnail.clone();
+            if let Some(time) = output.cursor_time {
+                self.hover_thumbnail = self.storyboard.lookup(ui.ctx(), time);
+            }
+            if self.seek_bar.is_dragging() {
+                // Contract: dragging shows the SAME image in tooltip and overlay.
+                self.overlay_thumbnail = self.hover_thumbnail.clone();
+            }
+        } else {
+            self.hover_thumbnail = None;
+            if !self.seek_handoff.is_some() {
+                self.overlay_thumbnail = None;
+            }
+            // Drag preview without storyboard: keyframe seek throttled.
+            if let Some(target) = drag_preview_target(storyboard_enabled, self.seek_bar.is_dragging(), output.preview.map(|p| p.time)) {
+                self.seek_queue.request(target);
+            }
         }
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
@@ -1242,8 +1267,6 @@ impl VidCraftApp {
             } else {
                 target
             };
-            // Commit bypasses hover debounce: serve this exact slot first.
-            self.storyboard.demand_commit(target);
             self.seek_to_exact(target);
             if output.drag_released || output.wheel_released {
                 let resume = self.scrub_resume.take().unwrap_or(false);
@@ -1291,6 +1314,10 @@ impl VidCraftApp {
     /// now. The partial storyboard is checkpointed and resumed, so this does
     /// not throw away decoded slots.
     fn restart_storyboard(&mut self) {
+        if !self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
+            self.storyboard.reset();
+            return;
+        }
         let Some(path) = self.current_media_path() else {
             return;
         };
@@ -1306,6 +1333,20 @@ impl VidCraftApp {
             (duration * 1000.0).round() as u64,
             source_fps,
         );
+    }
+
+    fn apply_storyboard_enabled(&mut self, enabled: bool) {
+        self.settings.set("storyboard/enabled", enabled);
+        let _ = self.settings.save();
+        if enabled {
+            self.storyboard_pending = true;
+            self.restart_storyboard();
+        } else {
+            self.storyboard.disable();
+            self.storyboard_pending = false;
+            self.hover_thumbnail = None;
+            self.overlay_thumbnail = None;
+        }
     }
 
     /// Once per media, when the duration is known: start storyboard generation.
@@ -1607,7 +1648,7 @@ impl VidCraftApp {
             self.current_media_path().as_deref(),
         ) {
             self.storyboard.reset();
-            self.storyboard_pending = true;
+            self.storyboard_pending = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
         }
     }
 
@@ -2436,11 +2477,16 @@ impl eframe::App for VidCraftApp {
                 }
                 self.notify_info("Preferences applied");
             }
+            if let Some(enabled) = outcome.storyboard_enabled {
+                self.apply_storyboard_enabled(enabled);
+            }
             if let Some(threads) = outcome.storyboard_threads {
                 // Apply now: reload the active storyboard with the new thread
                 // count (cached slots are resumed, not decoded again).
                 self.storyboard.set_threads(threads);
-                self.restart_storyboard();
+                if self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
+                    self.restart_storyboard();
+                }
             }
             if let Some(url) = outcome.open_url {
                 self.open_paths(vec![PathBuf::from(url)], true);
@@ -2666,6 +2712,14 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_preview_target_only_when_storyboard_disabled_and_dragging() {
+        assert_eq!(drag_preview_target(true, true, Some(12.0)), None);
+        assert_eq!(drag_preview_target(false, false, Some(12.0)), None);
+        assert_eq!(drag_preview_target(false, true, None), None);
+        assert_eq!(drag_preview_target(false, true, Some(12.0)), Some(12.0));
+    }
 
     #[test]
     fn parse_geometry_accepts_stored_rects() {
