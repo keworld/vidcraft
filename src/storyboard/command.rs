@@ -52,6 +52,11 @@ fn push_common_input_head(args: &mut Vec<String>, threads: usize) {
 
 fn push_mjpeg_output(args: &mut Vec<String>) {
     args.extend([
+        // The muxer must never duplicate frames to reach CFR: with concat the
+        // segment timestamps have gaps, and vsync duplication would emit
+        // thousands of copies of the last frame (they map to wrong slots).
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
         "-an".to_string(),
         "-sn".to_string(),
         "-dn".to_string(),
@@ -150,8 +155,6 @@ pub fn args(command: StoryboardCommand<'_>) -> Vec<String> {
                 format!(
                     "scale=iw*sar:ih,setsar=1,scale={width}:{height},showinfo"
                 ),
-                "-fps_mode".into(),
-                "passthrough".into(),
                 "-map".into(),
                 "0:v:0".into(),
             ]);
@@ -283,6 +286,7 @@ mod tests {
         assert!(has_pair(&args, "-ss", "2.999"));
         assert!(has_pair(&args, "-t", "1.101"));
         assert!(has_pair(&args, "-threads", "3"));
+        assert!(has_pair(&args, "-fps_mode", "passthrough"));
         assert!(has_pair(&args, "-vf", "fps=fps=10,scale=iw*sar:ih,setsar=1,scale=160:90,showinfo"));
         assert!(!args.iter().any(|a| a == "-filter_complex"));
         assert!(!args.iter().any(|a| a.contains("start_time")));
@@ -313,6 +317,7 @@ mod tests {
         assert!(filter.contains("[2:v]fps=fps=10"));
         assert!(!filter.contains("start_time"));
         assert!(has_pair(&args, "-map", "[out]"));
+        assert!(has_pair(&args, "-fps_mode", "passthrough"));
     }
 
     #[test]

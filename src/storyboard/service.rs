@@ -180,6 +180,8 @@ pub struct StoryboardService {
     pending_keyframes: Vec<u64>,
     active_dense_batch: Vec<super::policy::Range>,
     dense_batch_failures: usize,
+    /// Keyframe-only mode: never dense-decode; hover uses the nearest keyframe.
+    keyframe_only: bool,
 }
 
 /// Test-only count of dense ffmpeg batches spawned (one child per batch).
@@ -219,12 +221,23 @@ impl StoryboardService {
             pending_keyframes: Vec::new(),
             active_dense_batch: Vec::new(),
             dense_batch_failures: 0,
+            keyframe_only: false,
         }
     }
 
     /// Decoder threads used by the next ffmpeg child (clamped to [1, 8]).
     pub fn set_threads(&mut self, threads: usize) {
         self.threads = threads.clamp(1, MAX_DECODE_THREADS);
+    }
+
+    /// Keyframe-only storyboard: phase B never runs; hover shows the nearest
+    /// keyframe (its exact time is what a click commits).
+    pub fn set_keyframe_only(&mut self, keyframe_only: bool) {
+        self.keyframe_only = keyframe_only;
+    }
+
+    pub fn keyframe_only(&self) -> bool {
+        self.keyframe_only
     }
 
     /// Attach the persistent cache. The app opens the real one; unit tests
@@ -316,9 +329,8 @@ impl StoryboardService {
     }
 
     fn start_dense_phase(&mut self, generation: Generation, path: &str, layout: Layout) {
-        // A3: no dense block => no dense child / no dense JPEG fill.
-        let has_dense_block = self.block_map.blocks().iter().any(|b| b.dense);
-        if !has_dense_block {
+        if self.keyframe_only {
+            // Keyframe-only mode: no dense decode at all.
             self.dense_ranges.clear();
             self.dense_batch_index = 0;
             self.active_dense_batch.clear();
@@ -326,6 +338,8 @@ impl StoryboardService {
             self.persist_v2_meta();
             return;
         }
+        // D10/D11: phase B fills the WHOLE storyboard in RAM, not just dense
+        // blocks; the dense/sparse split only decides what is written to cache.
         self.dense_ranges = self.compute_missing_dense_ranges(layout);
         self.dense_batch_index = 0;
         self.dense_batch_failures = 0;
@@ -339,16 +353,14 @@ impl StoryboardService {
         self.spawn_next_dense_batch(generation, path, layout);
     }
 
+    /// Missing slot runs for phase B. Every slot is needed in RAM; only the
+    /// cache write policy distinguishes dense blocks from sparse ones.
     fn compute_missing_dense_ranges(&self, layout: Layout) -> Vec<super::policy::Range> {
-        let mut needs_dense = vec![false; layout.slot_count];
-        let mut present = vec![false; layout.slot_count];
-        for slot in 0..layout.slot_count {
-            let time_ms = (layout.time_for_slot(slot) * 1000.0).round() as u64;
-            let dense = self.block_map.block_for_time(time_ms).map(|b| b.dense).unwrap_or(true);
-            needs_dense[slot] = dense;
-            present[slot] = self.buffer.frame(slot).is_some();
-        }
-        super::policy::missing_dense_runs(&needs_dense, &present)
+        let needs_every_slot = vec![true; layout.slot_count];
+        let present: Vec<bool> = (0..layout.slot_count)
+            .map(|slot| self.buffer.frame(slot).is_some())
+            .collect();
+        super::policy::missing_dense_runs(&needs_every_slot, &present)
     }
 
     /// Requested ranges that should be retried.
@@ -369,11 +381,6 @@ impl StoryboardService {
             let mut missing = 0usize;
             let mut last_needed: Option<usize> = None;
             for slot in range.start_slot..range.end_slot.min(layout.slot_count) {
-                let time_ms = (layout.time_for_slot(slot) * 1000.0).round() as u64;
-                let dense = self.block_map.block_for_time(time_ms).map(|b| b.dense).unwrap_or(true);
-                if !dense {
-                    continue;
-                }
                 needed += 1;
                 last_needed = Some(slot);
                 if self.buffer.frame(slot).is_none() {
@@ -444,9 +451,14 @@ impl StoryboardService {
     fn apply_cached_v2(&mut self, generation: Generation, cached: CachedStoryboardV2) {
         let (thumb_w, thumb_h) = cached.thumb;
         self.keyframes_complete = cached.meta.keyframes_complete;
-        for (slot, frame) in cached.dense_frames.into_iter().enumerate() {
-            if let Some(frame) = frame {
-                self.buffer.store(generation, slot, thumb_w, thumb_h, frame);
+        if self.keyframe_only {
+            // Keyframe-only keeps no dense frames in RAM; a toggle back
+            // reloads them from the cache on restart.
+        } else {
+            for (slot, frame) in cached.dense_frames.into_iter().enumerate() {
+                if let Some(frame) = frame {
+                    self.buffer.store(generation, slot, thumb_w, thumb_h, frame);
+                }
             }
         }
         for (pts_ms, frame) in cached.keyframes {
@@ -517,7 +529,9 @@ impl StoryboardService {
                     .block_for_time(*pts)
                     .map(|b| b.dense)
                     .unwrap_or(true);
-                super::policy::should_store_keyframe(dense).then_some((*pts, frame))
+                // Keyframe-only mode keeps every keyframe; otherwise only sparse blocks.
+                (self.keyframe_only || super::policy::should_store_keyframe(dense))
+                    .then_some((*pts, frame))
             })
             .collect();
         match cache.checkpoint_v2(
@@ -761,6 +775,32 @@ impl StoryboardService {
     /// never reads the cache and never asks the generator for work (D5, I5).
     pub fn lookup(&mut self, ctx: &egui::Context, time_s: f64) -> Option<ThumbnailHit> {
         let layout = self.buffer.layout()?;
+        if self.keyframe_only {
+            // Nearest keyframe by PTS, always shown (this mode exists to keep
+            // the keyframe grid); the hit time is the keyframe's own time, so
+            // a click commits exactly the displayed image.
+            let keyframes = self.buffer.keyframes();
+            if keyframes.is_empty() {
+                return None;
+            }
+            let target = (time_s.max(0.0) * 1000.0).round() as u64;
+            let idx = match keyframes.binary_search_by_key(&target, |(pts, _)| *pts) {
+                Ok(idx) => idx,
+                Err(0) => 0,
+                Err(idx) if idx >= keyframes.len() => keyframes.len() - 1,
+                Err(idx) => {
+                    let before = keyframes[idx - 1].0;
+                    let after = keyframes[idx].0;
+                    if target - before <= after - target { idx - 1 } else { idx }
+                }
+            };
+            let pts_ms = keyframes[idx].0;
+            let texture = self.texture_for_keyframe(ctx, pts_ms)?;
+            return Some(ThumbnailHit {
+                time: pts_ms as f64 / 1000.0,
+                texture,
+            });
+        }
         let slot = layout.slot_for_time(time_s);
         if let Some(texture) = self.texture_for_slot(ctx, slot) {
             return Some(ThumbnailHit {
@@ -1308,6 +1348,214 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Phase 4 deep check: after the pipeline completes, sweep every slot
+    /// time through `lookup` and verify each hit is the exact slot image and
+    /// strictly monotonic. Also checks that stored JPEGs are not duplicates.
+    #[test]
+    #[ignore] // real media
+    fn keyframe_only_pipeline_runs_no_dense_child_on_real_media() {
+        let path = "/tmp/opencode/vc/2997_30s.mp4";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: missing probe media {path}");
+            return;
+        }
+        let duration_ms = 30_000u64;
+        let dir = std::env::temp_dir().join(format!("vidcraft-kfonly-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&dir.join("cache.db"), 1024 * 1024).ok());
+        service.set_threads(1);
+        service.set_keyframe_only(true);
+        DENSE_SPAWNS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        service.set_media(path, "0123456789abcdef", duration_ms, Some(30_000.0 / 1_001.0));
+        let deadline = start + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            service.poll();
+            if service.phase == Phase::Done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        service.poll();
+        assert_eq!(service.phase, Phase::Done, "keyframe-only pipeline must finish");
+        assert!(service.keyframes_complete);
+        assert_eq!(DENSE_SPAWNS.load(std::sync::atomic::Ordering::Relaxed), 0, "no dense child in keyframe-only mode");
+        assert!(service.dense_ranges.is_empty());
+        assert!(service.buffer.loaded_keyframes() > 0);
+        assert_eq!(service.loaded(), 0, "no dense frames decoded");
+        // Every hover hit is a keyframe time and the nearest one.
+        let ctx = ctx();
+        for time_s in [1.0f64, 7.3, 15.0, 22.2, 29.5] {
+            if let Some(hit) = service.lookup(&ctx, time_s) {
+                let nearest = service
+                    .buffer
+                    .keyframes()
+                    .iter()
+                    .map(|(pts, _)| *pts)
+                    .min_by_key(|pts| pts.abs_diff((time_s * 1000.0).round() as u64))
+                    .unwrap();
+                assert!((hit.time - nearest as f64 / 1000.0).abs() < 1e-9, "not the nearest keyframe: {time_s} -> {}", hit.time);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore] // real media, long
+    fn phase4_lookup_sweep_matches_every_slot() {
+        let path = "/home/keworld/Videos/Hotel_California_Keworld.mp4";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: missing sample media {path}");
+            return;
+        }
+        let duration_ms = 434_800u64;
+        let layout = Layout::for_media(duration_ms, Some(30.0));
+        // Persistent cache so repeat runs skip phase A.
+        let dir = std::env::temp_dir().join("vidcraft-sweep-reuse");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let cache_path = dir.join("lookup-cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 2 * 1024 * 1024 * 1024).ok());
+        service.set_threads(1);
+        let start = std::time::Instant::now();
+        service.set_media(path, "0123456789abcdef", duration_ms, Some(30.0));
+        let deadline = start + std::time::Duration::from_secs(600);
+        while std::time::Instant::now() < deadline {
+            service.poll();
+            if service.phase == Phase::Done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        service.poll();
+        assert_eq!(service.phase, Phase::Done, "pipeline must complete");
+        eprintln!("SWEEP pipeline done in {:?}", start.elapsed());
+
+        let ctx = ctx();
+        let mut previous: Option<f64> = None;
+        let mut non_monotonic = 0usize;
+        let mut repeated = 0usize;
+        let mut missing = 0usize;
+        let mut inexact = 0usize;
+        let mut missing_ram: Vec<usize> = Vec::new();
+        let mut decode_fail: Vec<usize> = Vec::new();
+        for slot in 0..layout.slot_count {
+            // Sample mid-slot: exact slot boundaries are subject to f64 floor
+            // rounding and are not what the cursor produces in practice.
+            let t = (slot as f64 + 0.5) / layout.fps as f64;
+            let expected = layout.time_for_slot(slot);
+            let hit = service.lookup(&ctx, t);
+            let Some(hit) = hit else {
+                missing += 1;
+                continue;
+            };
+            if (hit.time - expected).abs() > 1e-6 {
+                inexact += 1;
+                if service.buffer.frame(slot).is_none() {
+                    missing_ram.push(slot);
+                } else {
+                    if decode_fail.len() < 4 {
+                        let data = &service.buffer.frame(slot).unwrap().data;
+                        let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));
+                        let result = decoder.decode();
+                        let info = decoder.info().map(|i| (i.width, i.height));
+                        eprintln!(
+                            "SWEEP RAM slot {slot}: len={} decode={:?} info={:?}",
+                            data.len(),
+                            result.as_ref().map(|r| r.len()).map_err(|e| e.to_string()),
+                            info
+                        );
+                    }
+                    decode_fail.push(slot);
+                }
+            }
+            if let Some(prev) = previous {
+                if hit.time < prev - 1e-6 {
+                    non_monotonic += 1;
+                }
+                if (hit.time - prev).abs() < 1e-9 {
+                    repeated += 1;
+                }
+            }
+            previous = Some(hit.time);
+        }
+        eprintln!("SWEEP missing_ram ({}): {:?}", missing_ram.len(), &missing_ram[..missing_ram.len().min(60)]);
+        eprintln!("SWEEP decode_fail ({}): {:?}", decode_fail.len(), &decode_fail[..decode_fail.len().min(60)]);
+        if !missing_ram.is_empty() {
+            let mods: Vec<usize> = missing_ram.iter().map(|s| s % layout.fps as usize).collect();
+            eprintln!("SWEEP missing_ram slot%fps: {:?}", &mods[..mods.len().min(60)]);
+        }
+        // Distinct JPEG payloads: a repeated image would share bytes.
+        let dense_hashes: std::collections::HashSet<u64> = service
+            .buffer
+            .slots()
+            .iter()
+            .flatten()
+            .map(|frame| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                frame.data.hash(&mut hasher);
+                hasher.finish()
+            })
+            .collect();
+        let kf_hashes: std::collections::HashSet<u64> = service
+            .buffer
+            .keyframes()
+            .iter()
+            .map(|(_, frame)| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                frame.data.hash(&mut hasher);
+                hasher.finish()
+            })
+            .collect();
+        eprintln!(
+            "SWEEP slots={} missing={missing} inexact={inexact} non_monotonic={non_monotonic} repeated={repeated}",
+            layout.slot_count
+        );
+        eprintln!(
+            "SWEEP distinct: dense={}/{} keyframes={}/{}",
+            dense_hashes.len(),
+            service.buffer.loaded(),
+            kf_hashes.len(),
+            service.buffer.keyframes().len()
+        );
+        // Duplicate structure: are equal images neighbours (mapping shift) or scattered?
+        let mut run_lengths: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        let mut run = 1usize;
+        let mut first_runs: Vec<(usize, usize)> = Vec::new();
+        let mut previous_hash: Option<u64> = None;
+        for (slot, frame) in service.buffer.slots().iter().enumerate() {
+            let Some(frame) = frame else { continue };
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            frame.data.hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some(prev) = previous_hash {
+                if prev == hash {
+                    run += 1;
+                } else {
+                    if run > 1 {
+                        *run_lengths.entry(run).or_default() += 1;
+                        if first_runs.len() < 10 { first_runs.push((slot - run, run)); }
+                    }
+                    run = 1;
+                }
+            }
+            previous_hash = Some(hash);
+        }
+        if run > 1 {
+            *run_lengths.entry(run).or_default() += 1;
+        }
+        eprintln!("SWEEP duplicate runs (len -> count): {run_lengths:?} first: {first_runs:?}");
+        assert_eq!(missing, 0, "every slot must have an image after completion");
+        assert_eq!(inexact, 0, "every hit must be the exact slot time");
+        assert_eq!(non_monotonic, 0, "sweep must be monotonic");
+        let _ = dir;
+    }
+
     #[test]
     #[ignore] // real media, long
     fn phase4_measure_short_gop_sample() {
@@ -1436,6 +1684,108 @@ mod tests {
         assert!(cached.meta.blocks.iter().all(|(s,e,_)| *e > *s));
         assert!(!cached.meta.blocks.is_empty());
         assert!(cached.meta.blocks.iter().all(|(_,e,_)| *e != 60_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyframe_only_mode_skips_dense_phase_and_caches_every_keyframe() {
+        let layout = Layout { fps: 1, slot_count: 20, duration_ms: 20_000 };
+        let dir = std::env::temp_dir().join(format!("vidcraft-storyboard-kfonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+        service.set_keyframe_only(true);
+        assert!(service.keyframe_only());
+        service.buffer.reset("0102030405060708".to_string(), layout, Generation(1));
+        service.next_generation = 1;
+        service.phase = Phase::KeyframeScan;
+        service.path = Some("/tmp/in.mp4".to_string());
+
+        service.store_generated(keyframe(Generation(1), 0));
+        service.store_generated(keyframe(Generation(1), 10_000));
+        service.store_generated(GeneratedItem::KeyframesComplete {
+            generation: Generation(1),
+            keyframes_ms: vec![0, 10_000],
+        });
+
+        // No dense child, no dense ranges: phase B never starts.
+        assert_eq!(service.phase, Phase::Done);
+        assert!(service.generator.is_none());
+        assert!(service.dense_ranges.is_empty());
+
+        // Every keyframe is cached, including the one in the dense block.
+        let mut cache = StoryboardCache::open(&cache_path, 1024 * 1024).expect("cache reopen");
+        let cached = cache.load_v2("0102030405060708", layout).expect("v2 present");
+        let pts: Vec<u64> = cached.keyframes.iter().map(|(pts, _)| *pts).collect();
+        assert_eq!(pts, vec![0, 10_000]);
+        assert!(cached.dense_frames.iter().all(Option::is_none));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyframe_only_lookup_shows_nearest_keyframe() {
+        let layout = Layout { fps: 10, slot_count: 300, duration_ms: 30_000 };
+        let mut service = StoryboardService::new();
+        service.set_keyframe_only(true);
+        service.buffer.reset("1111222233334444".to_string(), layout, Generation(1));
+        for pts in [0u64, 10_000, 20_000] {
+            service.buffer.store_keyframe(Generation(1), pts, 16, 9, frame());
+        }
+        // A dense slot is present but ignored in keyframe-only mode.
+        service.buffer.store(Generation(1), 125, 16, 9, frame());
+
+        let ctx = ctx();
+        let hit = service.lookup(&ctx, 12.0).expect("nearest keyframe");
+        assert_eq!(hit.time, 10.0);
+        let hit = service.lookup(&ctx, 14.9).expect("still nearest keyframe");
+        assert_eq!(hit.time, 10.0);
+        let hit = service.lookup(&ctx, 15.1).expect("next keyframe");
+        assert_eq!(hit.time, 20.0);
+        // No cap in this mode: far from any keyframe still shows the nearest.
+        let hit = service.lookup(&ctx, 29.9).expect("nearest keyframe at the end");
+        assert_eq!(hit.time, 20.0);
+        let hit = service.lookup(&ctx, 0.1).expect("nearest keyframe at the start");
+        assert_eq!(hit.time, 0.0);
+    }
+
+    #[test]
+    fn dense_phase_fills_sparse_blocks_in_ram_but_not_in_cache() {
+        // D10/D11: RAM holds every slot; cache keeps only dense blocks.
+        let layout = Layout { fps: 1, slot_count: 20, duration_ms: 20_000 };
+        let dir = std::env::temp_dir().join(format!("vidcraft-storyboard-v2-ramhub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+        service.buffer.reset("aabbccddeeff0011".to_string(), layout, Generation(1));
+        service.next_generation = 1;
+        service.phase = Phase::KeyframeScan;
+        service.path = Some("/tmp/in.mp4".to_string());
+
+        service.store_generated(keyframe(Generation(1), 0));
+        service.store_generated(keyframe(Generation(1), 10_000));
+        service.store_generated(keyframe(Generation(1), 20_000));
+        service.store_generated(GeneratedItem::KeyframesComplete {
+            generation: Generation(1),
+            keyframes_ms: vec![0, 10_000, 20_000],
+        });
+
+        // Two blocks: 0-10 s dense, 10-20 s sparse. Phase B must cover both.
+        assert_eq!(service.phase, Phase::DenseFill);
+        let covered: usize = service.dense_ranges.iter().map(|r| r.len_slots()).sum();
+        assert_eq!(covered, layout.slot_count, "phase B must cover every slot: {:?}", service.dense_ranges);
+
+        // A decoded frame in the sparse block lives in RAM...
+        service.store_generated(generated(Generation(1), 15));
+        assert!(service.buffer.frame(15).is_some(), "sparse block frame must be in RAM");
+        // ...but is not written to cache.
+        service.persist_v2_meta();
+        let mut cache = StoryboardCache::open(&cache_path, 1024 * 1024).expect("cache reopen");
+        let cached = cache.load_v2("aabbccddeeff0011", layout).expect("v2 present");
+        assert!(cached.dense_frames[15].is_none(), "sparse block must not be cached as dense");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

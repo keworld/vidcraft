@@ -389,9 +389,17 @@ pub struct SeekBarState {
     /// the hand has settled (then the thumb snaps exactly).
     last_fraction: Option<f32>,
     last_move: Option<Instant>,
+    /// Rect of the track from the last painted frame. Lets the app compute the
+    /// hovered time (and its thumbnail) before this frame is drawn.
+    track_rect: Option<Rect>,
 }
 
 impl SeekBarState {
+    /// Track rect painted on the previous frame, if any.
+    pub fn track_rect(&self) -> Option<Rect> {
+        self.track_rect
+    }
+
     /// A scrub of any source is active.
     pub fn is_scrubbing(&self) -> bool {
         self.scrub.is_some()
@@ -1073,6 +1081,7 @@ pub fn seek_bar_ui_ex(
                 egui::Sense::hover()
             },
         );
+        state.track_rect = Some(rect);
         output.track_id = Some(response.id);
 
         if enabled {
@@ -1783,6 +1792,19 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn track_rect_is_recorded_for_the_app_hover_lookup() {
+        let ctx = egui::Context::default();
+        let mut state = SeekBarState::default();
+        assert_eq!(state.track_rect(), None);
+        let _ = drive(&ctx, &mut state, Vec::new(), 100.0);
+        let rect = state.track_rect().expect("track rect recorded");
+        assert!(rect.width() > 0.0 && rect.height() > 0.0);
+        // The app turns a pointer x over this rect into the same time the bar uses.
+        let t = target_from_pointer(rect.center().x, rect, 100.0);
+        assert!((t - 50.0).abs() < 1.0, "center of the track is mid-video: {t}");
     }
 
     #[test]

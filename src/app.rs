@@ -282,6 +282,11 @@ impl VidCraftApp {
                 .unwrap_or(1)
                 .max(1) as usize,
         );
+        storyboard.set_keyframe_only(
+            settings
+                .get_bool("storyboard/keyframeOnly")
+                .unwrap_or(false),
+        );
 
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
@@ -1165,6 +1170,24 @@ impl VidCraftApp {
             })
             .unwrap_or_else(|| self.player.position());
         let show_remaining = self.ui_state.bool(ui_state::SHOW_REMAINING);
+        // Hover thumbnail for the position under the pointer, resolved before
+        // the bar paints: the image drawn this frame matches this frame's
+        // cursor (no one-frame lag) and a click commits exactly what is shown.
+        let storyboard_enabled = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
+        let hover_time = if enabled {
+            self.seek_bar.track_rect().and_then(|rect| {
+                ui.input(|input| input.pointer.hover_pos())
+                    .filter(|pos| rect.contains(*pos))
+                    .map(|pos| seek_bar::target_from_pointer(pos.x, rect, duration))
+            })
+        } else {
+            None
+        };
+        self.hover_thumbnail = if storyboard_enabled {
+            hover_time.and_then(|time| self.storyboard.lookup(ui.ctx(), time))
+        } else {
+            None
+        };
         // WYSIWYG: the hit time is exactly where a click will seek, so it is
         // always the current image.
         let tooltip_image = self
@@ -1228,7 +1251,6 @@ impl VidCraftApp {
         }
         // Hover and scrub are pure RAM lookups when storyboard is enabled.
         // When disabled, do no storyboard lookup/demand and no thumbnail overlay.
-        let storyboard_enabled = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
         if storyboard_enabled {
             if let Some(preview) = output.preview {
                 // While a seek handoff covers the video, the overlay must keep the
@@ -1237,9 +1259,6 @@ impl VidCraftApp {
                 if self.seek_handoff.is_none() {
                     self.overlay_thumbnail = self.storyboard.lookup(ui.ctx(), preview.time);
                 }
-            }
-            if let Some(time) = output.cursor_time {
-                self.hover_thumbnail = self.storyboard.lookup(ui.ctx(), time);
             }
             if self.seek_bar.is_dragging() {
                 // Contract: dragging shows the SAME image in tooltip and overlay.
@@ -2484,6 +2503,13 @@ impl eframe::App for VidCraftApp {
                 // Apply now: reload the active storyboard with the new thread
                 // count (cached slots are resumed, not decoded again).
                 self.storyboard.set_threads(threads);
+                if self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
+                    self.restart_storyboard();
+                }
+            }
+            if let Some(keyframe_only) = outcome.storyboard_keyframe_only {
+                // Keyframe-only stops (or restarts) dense decoding immediately.
+                self.storyboard.set_keyframe_only(keyframe_only);
                 if self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
                     self.restart_storyboard();
                 }
