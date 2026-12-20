@@ -405,6 +405,14 @@ impl StoryboardService {
     pub fn lookup(&mut self, ctx: &egui::Context, time_s: f64) -> Option<ThumbnailHit> {
         let _layout = self.buffer.layout()?;
         let target_ms = (time_s.max(0.0) * 1000.0).round() as u64;
+        // While the scan runs, do not chase its moving frontier: positions
+        // beyond the watermark have no known nearest keyframe yet, and the
+        // last scanned one would keep changing under a still cursor. Show no
+        // image there (the tooltip stays at the cursor time) until the scan
+        // reaches it.
+        if self.phase == Phase::Scan && !self.keyframes_complete && target_ms > self.scanned_to_ms {
+            return None;
+        }
         let pts_ms = self.buffer.nearest_keyframe(target_ms)?;
         let texture = self.texture_for_keyframe(ctx, pts_ms)?;
         Some(ThumbnailHit {
@@ -631,6 +639,31 @@ mod tests {
         let mut empty = service_with(layout, "5555666677778888");
         empty.buffer = StoryboardBuffer::new();
         assert!(empty.lookup(&ctx, 1.0).is_none());
+    }
+
+    #[test]
+    fn lookup_does_not_chase_the_moving_scan_frontier() {
+        let layout = Layout { fps: 10, slot_count: 600, duration_ms: 60_000 };
+        let mut service = service_with(layout, "9999000011112222");
+        service.phase = Phase::Scan;
+        service.buffer.store_keyframe(Generation(1), 0, 16, 9, frame());
+        service.buffer.store_keyframe(Generation(1), 5_000, 16, 9, frame());
+        service.scanned_to_ms = 5_000;
+        let ctx = ctx();
+        // Behind the frontier the answer is already stable.
+        assert_eq!(service.lookup(&ctx, 3.0).map(|hit| hit.time), Some(5.0));
+        // Ahead of it: no image while the scan is still moving (the tooltip
+        // keeps the cursor time instead of following the frontier).
+        assert!(service.lookup(&ctx, 20.0).is_none());
+        // The frontier advancing must not change the answer for a still cursor.
+        service.buffer.store_keyframe(Generation(1), 15_000, 16, 9, frame());
+        service.scanned_to_ms = 15_000;
+        assert!(service.lookup(&ctx, 20.0).is_none());
+        // Once the scan is complete the nearest keyframe is shown.
+        service.keyframes_complete = true;
+        service.phase = Phase::Done;
+        service.scanned_to_ms = layout.duration_ms;
+        assert_eq!(service.lookup(&ctx, 20.0).map(|hit| hit.time), Some(15.0));
     }
 
     #[test]
