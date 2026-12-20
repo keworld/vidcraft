@@ -282,11 +282,6 @@ impl VidCraftApp {
                 .unwrap_or(1)
                 .max(1) as usize,
         );
-        storyboard.set_keyframe_only(
-            settings
-                .get_bool("storyboard/keyframeOnly")
-                .unwrap_or(false),
-        );
 
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
@@ -2501,15 +2496,8 @@ impl eframe::App for VidCraftApp {
             }
             if let Some(threads) = outcome.storyboard_threads {
                 // Apply now: reload the active storyboard with the new thread
-                // count (cached slots are resumed, not decoded again).
+                // count (the cached keyframe grid is resumed, not rescanned).
                 self.storyboard.set_threads(threads);
-                if self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
-                    self.restart_storyboard();
-                }
-            }
-            if let Some(keyframe_only) = outcome.storyboard_keyframe_only {
-                // Keyframe-only stops (or restarts) dense decoding immediately.
-                self.storyboard.set_keyframe_only(keyframe_only);
                 if self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
                     self.restart_storyboard();
                 }

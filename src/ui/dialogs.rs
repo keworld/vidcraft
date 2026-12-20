@@ -22,8 +22,6 @@ pub struct DialogOutcome {
     pub storyboard_threads: Option<usize>,
     /// Storyboard enabled changed: Some(new value).
     pub storyboard_enabled: Option<bool>,
-    /// Keyframe-only storyboard changed: Some(new value).
-    pub storyboard_keyframe_only: Option<bool>,
 }
 
 /// Preferences draft, edited until OK.
@@ -33,7 +31,6 @@ struct PreferencesDraft {
     seek_step: i32,
     storyboard_enabled: bool,
     storyboard_threads: i32,
-    storyboard_keyframe_only: bool,
     show_previews: bool,
     resume_enabled: bool,
     clear_resume: bool,
@@ -51,9 +48,6 @@ impl PreferencesDraft {
             ),
             seek_step: settings.get_int("playback/seekStep").unwrap_or(5) as i32,
             storyboard_enabled: settings.get_bool("storyboard/enabled").unwrap_or(true),
-            storyboard_keyframe_only: settings
-                .get_bool("storyboard/keyframeOnly")
-                .unwrap_or(false),
             storyboard_threads: settings
                 .get_int("storyboard/threads")
                 .unwrap_or(1)
@@ -334,12 +328,6 @@ fn show_preferences(
             ui.separator();
             ui.heading("Storyboard");
             ui.checkbox(&mut draft.storyboard_enabled, "Show storyboard thumbnails");
-            ui.add_enabled_ui(draft.storyboard_enabled, |ui| {
-                ui.checkbox(
-                    &mut draft.storyboard_keyframe_only,
-                    "Keyframe only (no dense decode)",
-                );
-            });
             ui.horizontal(|ui| {
                 ui.label("Decode threads:");
                 egui::ComboBox::from_id_salt("storyboard-threads")
@@ -472,19 +460,13 @@ fn show_preferences(
                         settings.get_int("storyboard/threads").unwrap_or(1);
                     let previous_storyboard_enabled =
                         settings.get_bool("storyboard/enabled").unwrap_or(true);
-                    let previous_keyframe_only =
-                        settings.get_bool("storyboard/keyframeOnly").unwrap_or(false);
                     settings.set("storyboard/enabled", draft.storyboard_enabled);
                     settings.set("storyboard/threads", draft.storyboard_threads);
-                    settings.set("storyboard/keyframeOnly", draft.storyboard_keyframe_only);
                     if i64::from(draft.storyboard_threads) != previous_threads {
                         outcome.storyboard_threads = Some(draft.storyboard_threads as usize);
                     }
                     if draft.storyboard_enabled != previous_storyboard_enabled {
                         outcome.storyboard_enabled = Some(draft.storyboard_enabled);
-                    }
-                    if draft.storyboard_keyframe_only != previous_keyframe_only {
-                        outcome.storyboard_keyframe_only = Some(draft.storyboard_keyframe_only);
                     }
                     settings.set(crate::resume::ENABLED_KEY, draft.resume_enabled);
                     if draft.clear_resume {
@@ -831,13 +813,11 @@ mod tests {
         settings.set("playback/defaultSpeed", 1.5);
         settings.set("playback/seekStep", 5);
         settings.set("storyboard/threads", 4);
-        settings.set("storyboard/keyframeOnly", true);
         settings.set("fileDialog/showPreviews", false);
         let draft = PreferencesDraft::from_settings(&settings);
         assert_eq!(draft.default_speed, "1.50");
         assert_eq!(draft.seek_step, 5);
         assert_eq!(draft.storyboard_threads, 4);
-        assert!(draft.storyboard_keyframe_only);
         assert!(!draft.show_previews);
         assert!(draft.auto_scan);
         assert!(!draft.scan_recursive);

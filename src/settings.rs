@@ -56,8 +56,6 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("storyboard/enabled", "true".to_string()),
         // Decoder threads for storyboard ffmpeg child.
         ("storyboard/threads", "1".to_string()),
-        // Keyframe-only storyboard: no dense decode, hover shows the nearest keyframe.
-        ("storyboard/keyframeOnly", "false".to_string()),
         // Kept for config compatibility: the storyboard is RAM-only and the
         // legacy on-disk thumbnail cache is gone.
         ("thumbnail/cacheMb", "500".to_string()),
@@ -287,7 +285,6 @@ mod tests {
         assert_eq!(settings.get_bool("playlist/stopAfterCurrent"), Some(false));
         assert_eq!(settings.get_bool("storyboard/enabled"), Some(true));
         assert_eq!(settings.get_int("storyboard/threads"), Some(1));
-        assert_eq!(settings.get_bool("storyboard/keyframeOnly"), Some(false));
         assert_eq!(settings.get("interface/appearanceMode"), Some("dark"));
         assert_eq!(settings.get("interface/darkTheme"), Some("craft.artcraft"));
         assert_eq!(settings.get("interface/lightTheme"), Some("craft.pro"));
