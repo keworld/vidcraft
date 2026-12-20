@@ -236,6 +236,9 @@ pub fn playlist_panel(
     playlist: &mut Playlist,
     order: &mut PlaybackOrder,
     state: &mut PlaylistPanelState,
+    // Alpha of the Control Panel's overlay background, reused by the
+    // per-item remove button.
+    overlay_opacity: f32,
 ) -> Vec<PlaylistRequest> {
     let probe_started = std::time::Instant::now();
     let mut requests = Vec::new();
@@ -555,6 +558,55 @@ pub fn playlist_panel(
                                             color,
                                         );
                                     }
+                                    // Remove button: top-right, 4 px inset,
+                                    // painted over the preview. Circular
+                                    // background with the overlay panel alpha;
+                                    // hover turns it red like the title-bar x.
+                                    let remove_size = 18.0;
+                                    let remove_rect = remove_button_rect(rect, remove_size);
+                                    let remove_response = ui.interact(
+                                        remove_rect,
+                                        egui::Id::new(("playlist-remove", item.id)),
+                                        egui::Sense::click(),
+                                    );
+                                    let remove_hovered = remove_response.hovered()
+                                        || remove_response.has_focus();
+                                    let danger = ui.visuals().error_fg_color;
+                                    let background = if remove_hovered {
+                                        danger.gamma_multiply(0.25)
+                                    } else {
+                                        let [r, g, b, _] =
+                                            ui.visuals().panel_fill.to_srgba_unmultiplied();
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            r,
+                                            g,
+                                            b,
+                                            (overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                        )
+                                    };
+                                    ui.painter().circle_filled(
+                                        remove_rect.center(),
+                                        remove_size / 2.0,
+                                        background,
+                                    );
+                                    let icon_color = if remove_hovered {
+                                        danger
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    crate::ui::icons::draw_icon(
+                                        ui,
+                                        "x",
+                                        remove_rect.shrink(4.5),
+                                        icon_color,
+                                    );
+                                    if remove_response
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Remove from playlist")
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
                                     if response.clicked() {
                                         state.selected = Some(index);
                                     }
@@ -640,6 +692,15 @@ pub fn playlist_panel(
     requests
 }
 
+/// Rect of the per-item remove button: top-right corner, 4 px from the
+/// item edges. It may overlap the preview image.
+fn remove_button_rect(item: egui::Rect, size: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(item.right() - 4.0 - size, item.top() + 4.0),
+        egui::vec2(size, size),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +721,17 @@ mod tests {
     }
 
     #[test]
+    fn remove_button_sits_in_the_top_right_corner_with_a_4px_margin() {
+        let item = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(120.0, 90.0));
+        let button = remove_button_rect(item, 18.0);
+        assert_eq!(button.size(), egui::vec2(18.0, 18.0));
+        assert!((item.right() - button.right() - 4.0).abs() < f32::EPSILON);
+        assert!((button.top() - item.top() - 4.0).abs() < f32::EPSILON);
+        // Overlaps the preview area (the image starts at the item top).
+        assert!(button.intersects(item));
+    }
+
+    #[test]
     fn panel_runs_headless_and_reports_no_requests() {
         let ctx = egui::Context::default();
         let mut playlist = Playlist::new();
@@ -668,7 +740,7 @@ mod tests {
         let mut state = PlaylistPanelState::default();
         let mut requests = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            requests = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+            requests = playlist_panel(ui, &mut playlist, &mut order, &mut state, 0.85);
         });
         output.textures_delta.clear();
         assert!(requests.is_empty());
@@ -695,7 +767,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(width);
                 ui.set_height(600.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, state, 0.85);
             });
             output.textures_delta.clear();
         };
@@ -729,7 +801,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(width);
                 ui.set_height(600.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state, 0.85);
             });
             output.textures_delta.clear();
             eprintln!("width {width:5.1} -> min_width {:5.1}", state.min_width);
@@ -828,7 +900,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(400.0);
                 ui.set_height(800.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, state, 0.85);
             });
             output.textures_delta.clear();
         };
@@ -922,7 +994,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(width as f32);
                 ui.set_height(700.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state, 0.85);
             });
             output.textures_delta.clear();
             times.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -962,7 +1034,7 @@ mod tests {
             let start = Instant::now();
             let mut output = ctx.run_ui(input, |ui| {
                 ui.set_width(400.0);
-                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state);
+                let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state, 0.85);
             });
             output.textures_delta.clear();
             if frame >= 2 {

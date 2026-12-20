@@ -2171,6 +2171,9 @@ impl eframe::App for VidCraftApp {
                         &mut self.playlist,
                         &mut self.playlist_order,
                         &mut self.playlist_panel,
+                        self.settings
+                            .get_f64("controls/overlayOpacity")
+                            .unwrap_or(0.85) as f32,
                     );
                     for request in requests {
                         match request {
