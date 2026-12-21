@@ -1,5 +1,6 @@
 //! Tests for `src/app`.
 use super::*;
+use std::path::Path;
 
 #[test]
 fn fullscreen_cursor_hides_after_three_seconds_and_returns_on_move() {

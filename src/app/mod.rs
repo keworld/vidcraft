@@ -3,7 +3,7 @@
 //! the playlist dock are built from ActionMetadata / pure policy modules.
 
 use std::ffi::{c_void, CStr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,6 @@ use crate::player::renderer::Renderer;
 use crate::player::types::{EndReason, PlaybackState};
 use crate::player::Player;
 use crate::settings::Settings;
-use crate::subtitle::{
-    self, SavedChoice, SelectionInput, SubtitlePrefs, SubtitleTrack, VideoSubtitleState,
-};
 use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
 use crate::ui::context_menu::{self, ContextMenuState};
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
@@ -34,6 +31,7 @@ type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
 mod seek;
 mod storyboard;
+mod subtitle;
 
 /// What an open file dialog is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,14 +117,7 @@ pub struct VidCraftApp {
     /// Per-frame input normalization and focus/shortcut policy.
     input_flow: InputFlow,
     perf: Option<crate::perf::PerfRecorder>,
-    subtitle_prefs: SubtitlePrefs,
-    subtitle_tracks: Vec<SubtitleTrack>,
-    subtitle_video_key: Option<String>,
-    subtitle_state: VideoSubtitleState,
-    subtitle_generation: u64,
-    subtitle_refresh: bool,
-    applied_subtitle_visible: bool,
-    subtitle_margin_offset: i64,
+    subtitle: subtitle::SubtitleController,
 }
 
 /// Zoom factor per step (source `DisplayController::kZoomStep`).
@@ -272,11 +263,7 @@ impl VidCraftApp {
         // Dock width: restored at startup, saved after the drag.
         let playlist_width = settings.f64_setting("playlist/width") as f32;
         let applied_mute = checkables.mute;
-        // Subtitle style/language are global; track/delay/encoding are applied
-        // per video once mpv reports FILE_LOADED.
-        let subtitle_prefs = SubtitlePrefs::load(&settings);
-        let _ = player.configure_subtitle_defaults();
-        let _ = player.apply_subtitle_prefs(&subtitle_prefs);
+        let subtitle = subtitle::SubtitleController::new(&settings, &mut player);
         // The window starts unfullscreen unless run() restores it, so let the
         // first frame apply a persisted fullscreen preference.
         let applied_fullscreen = false;
@@ -329,14 +316,7 @@ impl VidCraftApp {
             control_panel_state: ControlPanelState::default(),
             input_flow: InputFlow::default(),
             perf: crate::perf::PerfRecorder::from_env(),
-            subtitle_prefs,
-            subtitle_tracks: Vec::new(),
-            subtitle_video_key: None,
-            subtitle_state: VideoSubtitleState::default(),
-            subtitle_generation: 0,
-            subtitle_refresh: false,
-            applied_subtitle_visible: true,
-            subtitle_margin_offset: 0,
+            subtitle,
         }
     }
 
@@ -602,7 +582,7 @@ impl VidCraftApp {
             DialogPurpose::OpenSubtitle => {
                 if let Some(path) = single {
                     self.dialog_purpose = None;
-                    self.add_external_subtitle(&path);
+                    self.subtitle.add_external(&path, &mut self.player, &mut self.checkables, &mut self.settings);
                 }
             }
             DialogPurpose::LoadPlaylist => {
@@ -727,21 +707,21 @@ impl VidCraftApp {
                 "subtitle.next" => {
                     let _ = self.player.cycle_subtitle(true);
                     let sid = self.player.subtitle_id();
-                    self.select_subtitle_track(sid);
+                    self.subtitle.select_track(sid, &mut self.player, &mut self.checkables, &mut self.settings);
                 }
                 "subtitle.previous" => {
                     let _ = self.player.cycle_subtitle(false);
                     let sid = self.player.subtitle_id();
-                    self.select_subtitle_track(sid);
+                    self.subtitle.select_track(sid, &mut self.player, &mut self.checkables, &mut self.settings);
                 }
-                "subtitle.delayMinus" => self.adjust_subtitle_delay(-100),
-                "subtitle.delayPlus" => self.adjust_subtitle_delay(100),
+                "subtitle.delayMinus" => self.subtitle.adjust_delay(-100, &mut self.player, &mut self.settings),
+                "subtitle.delayPlus" => self.subtitle.adjust_delay(100, &mut self.player, &mut self.settings),
                 "subtitle.delayReset" => {
                     let current = (self.player.subtitle_delay() * 1000.0).round() as i64;
-                    self.adjust_subtitle_delay(-current);
+                    self.subtitle.adjust_delay(-current, &mut self.player, &mut self.settings);
                 }
-                "subtitle.fontSizeUp" => self.change_subtitle_font_size(0.5),
-                "subtitle.fontSizeDown" => self.change_subtitle_font_size(-0.5),
+                "subtitle.fontSizeUp" => self.subtitle.change_font_size(0.5, &mut self.player, &mut self.settings),
+                "subtitle.fontSizeDown" => self.subtitle.change_font_size(-0.5, &mut self.player, &mut self.settings),
                 "subtitle.openFile" => self.open_dialog(DialogPurpose::OpenSubtitle, ctx),
                 "playlist.show" => self.checkables.playlist = !self.checkables.playlist,
                 "file.openFile" => self.open_dialog(DialogPurpose::OpenMedia, ctx),
@@ -835,13 +815,13 @@ impl VidCraftApp {
                 }
                 other => {
                     if other == "subtitle.off" {
-                        self.select_subtitle_track(None);
+                        self.subtitle.select_track(None, &mut self.player, &mut self.checkables, &mut self.settings);
                     } else if let Some(id) = other.strip_prefix("subtitle.sid:") {
                         if let Ok(id) = id.parse::<i64>() {
-                            self.select_subtitle_track(Some(id));
+                            self.subtitle.select_track(Some(id), &mut self.player, &mut self.checkables, &mut self.settings);
                         }
                     } else if let Some(encoding) = other.strip_prefix("subtitle.encoding:") {
-                        self.set_subtitle_encoding(encoding);
+                        self.subtitle.set_encoding(encoding, &mut self.player, &mut self.settings, &mut self.checkables, &self.playlist);
                     } else if let Some(path) = other.strip_prefix("open:") {
                         self.open_paths(vec![PathBuf::from(path)], true);
                     }
@@ -895,34 +875,8 @@ impl VidCraftApp {
             self.settings.set("mute", self.checkables.mute);
             let _ = self.settings.save();
         }
-        if self.checkables.subtitle_visible != self.applied_subtitle_visible {
-            self.applied_subtitle_visible = self.checkables.subtitle_visible;
-            let visible = self.checkables.subtitle_visible;
-            let _ = self.player.set_subtitle_visibility(visible);
-            if visible && self.player.subtitle_id().is_none() {
-                let _ = self.player.cycle_subtitle(true);
-            }
-            if visible {
-                if let Some(sid) = self.player.subtitle_id() {
-                    let key = self
-                        .subtitle_tracks
-                        .iter()
-                        .find(|track| track.id == sid)
-                        .map(SubtitleTrack::key)
-                        .unwrap_or_else(|| format!("embedded:{sid}"));
-                    self.subtitle_state.choice = SavedChoice::Track;
-                    self.subtitle_state.track_key = key;
-                } else {
-                    self.subtitle_state.choice = SavedChoice::None;
-                    self.subtitle_state.track_key.clear();
-                }
-            } else {
-                self.subtitle_state.choice = SavedChoice::Off;
-                self.subtitle_state.track_key.clear();
-            }
-            self.persist_subtitle_state();
-            self.subtitle_refresh = true;
-        }
+        self.subtitle
+            .sync_visibility(&mut self.checkables, &mut self.player, &mut self.settings);
         if self.checkables.panscan != self.applied_panscan {
             self.applied_panscan = self.checkables.panscan;
             let _ = self.player.set_panscan(self.checkables.panscan);
@@ -1052,8 +1006,8 @@ impl VidCraftApp {
         }
         let mut media = Vec::new();
         for path in dropped {
-            if subtitle::is_subtitle_extension(&path) {
-                self.add_external_subtitle(&path);
+            if crate::subtitle::is_subtitle_extension(&path) {
+                self.subtitle.add_external(&path, &mut self.player, &mut self.checkables, &mut self.settings);
             } else {
                 media.push(path);
             }
@@ -1192,190 +1146,18 @@ impl VidCraftApp {
     }
     // ----- subtitles ----------------------------------------------------------
 
-    fn current_media_path(&self) -> Option<String> {
-        self.playlist.current_item().map(|item| item.path.clone())
-    }
-
-    fn current_video_stem(&self) -> String {
-        self.current_media_path()
-            .as_deref()
-            .and_then(|path| Path::new(path).file_stem())
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    }
-
-    /// A new video is ready in mpv: restore its per-video state and resolve
-    /// the default subtitle track (spec §3.2).
+    /// A new video is ready in mpv: subtitle, seek and storyboard state all
+    /// belong to the new file.
     fn on_video_loaded(&mut self) {
-        self.subtitle_video_key = self
-            .current_media_path()
-            .as_deref()
-            .and_then(|path| subtitle::VideoKey::for_path(Path::new(path)))
-            .map(|key| key.id());
-        self.subtitle_state = self
-            .subtitle_video_key
-            .as_deref()
-            .map(|key| subtitle::load_video_state(&self.settings, key))
-            .unwrap_or_default();
-        let _ = self
-            .player
-            .set_subtitle_delay(self.subtitle_state.delay_ms as f64 / 1000.0);
-        if self.subtitle_state.encoding == "auto" {
-            let _ = self.player.set_subtitle_codepage("auto");
-        } else {
-            let _ = self.player.set_subtitle_codepage(&self.subtitle_state.encoding);
-            let _ = self.player.reload_subtitles();
-        }
-        self.subtitle_tracks = self.player.subtitle_tracks();
-        self.apply_current_subtitle_selection();
+        self.subtitle.on_video_loaded(
+            &mut self.player,
+            &self.settings,
+            &mut self.checkables,
+            &self.playlist,
+        );
         // Chapters, resume memory and pending seeks belong to the new file.
         self.seek.on_video_loaded(&self.player);
         self.storyboard.on_video_loaded(&self.settings, &self.playlist);
-    }
-
-    /// Apply the selection rules to the current track list.
-    fn apply_current_subtitle_selection(&mut self) {
-        let preferred = self.subtitle_prefs.preferred_languages();
-        let audio = self.player.audio_language();
-        let video_stem = self.current_video_stem();
-        let selected = {
-            let input = SelectionInput {
-                tracks: &self.subtitle_tracks,
-                preferred: &preferred,
-                audio_language: audio.as_deref(),
-                saved: &self.subtitle_state,
-                sdh: self.subtitle_prefs.sdh,
-                video_stem: &video_stem,
-            };
-            subtitle::select_track(&input).map(|track| track.id)
-        };
-        let _ = self.player.set_subtitle_track(selected);
-        let _ = self.player.set_subtitle_visibility(selected.is_some());
-        self.checkables.subtitle_visible = selected.is_some();
-        self.applied_subtitle_visible = selected.is_some();
-        self.refresh_subtitle_ui();
-    }
-
-    fn refresh_subtitle_ui(&mut self) {
-        self.checkables.subtitle_tracks = self
-            .subtitle_tracks
-            .iter()
-            .map(|track| (track.id, track.label()))
-            .collect();
-        let visible = self.player.subtitle_visible();
-        self.checkables.subtitle_sid = if visible {
-            self.player.subtitle_id()
-        } else {
-            None
-        };
-        self.checkables.subtitle_delay_ms = (self.player.subtitle_delay() * 1000.0).round() as i64;
-        self.checkables.subtitle_encoding = self.subtitle_state.encoding.clone();
-        self.checkables.subtitle_visible = visible;
-    }
-
-    fn persist_subtitle_state(&mut self) {
-        let Some(key) = self.subtitle_video_key.clone() else {
-            return;
-        };
-        subtitle::save_video_state(&mut self.settings, &key, &self.subtitle_state);
-        let _ = self.settings.save();
-    }
-
-    /// User picked a track (or off): remember it for this video.
-    fn select_subtitle_track(&mut self, sid: Option<i64>) {
-        let _ = self.player.set_subtitle_track(sid);
-        let visible = sid.is_some();
-        let _ = self.player.set_subtitle_visibility(visible);
-        self.checkables.subtitle_visible = visible;
-        self.applied_subtitle_visible = visible;
-        match sid {
-            Some(sid) => {
-                let key = self
-                    .subtitle_tracks
-                    .iter()
-                    .find(|track| track.id == sid)
-                    .map(SubtitleTrack::key)
-                    .unwrap_or_else(|| format!("embedded:{sid}"));
-                self.subtitle_state.choice = SavedChoice::Track;
-                self.subtitle_state.track_key = key;
-            }
-            None => {
-                self.subtitle_state.choice = SavedChoice::Off;
-                self.subtitle_state.track_key.clear();
-            }
-        }
-        self.persist_subtitle_state();
-        self.subtitle_refresh = true;
-    }
-
-    fn adjust_subtitle_delay(&mut self, delta_ms: i64) {
-        let current = (self.player.subtitle_delay() * 1000.0).round() as i64;
-        let next = current + delta_ms;
-        let _ = self.player.set_subtitle_delay(next as f64 / 1000.0);
-        self.subtitle_state.delay_ms = next;
-        self.persist_subtitle_state();
-        self.subtitle_refresh = true;
-    }
-
-    fn change_subtitle_font_size(&mut self, delta: f32) {
-        self.subtitle_prefs.font_size_percent =
-            (self.subtitle_prefs.font_size_percent + delta).clamp(2.0, 12.0);
-        self.subtitle_prefs.save(&mut self.settings);
-        let _ = self.settings.save();
-        let _ = self.player.apply_subtitle_prefs(&self.subtitle_prefs);
-    }
-
-    fn set_subtitle_encoding(&mut self, encoding: &str) {
-        self.subtitle_state.encoding = encoding.to_string();
-        let _ = self.player.set_subtitle_codepage(encoding);
-        let _ = self.player.reload_subtitles();
-        self.persist_subtitle_state();
-        self.subtitle_tracks = self.player.subtitle_tracks();
-        self.apply_current_subtitle_selection();
-    }
-
-    /// Load a subtitle file picked by the user or dropped on the window.
-    fn add_external_subtitle(&mut self, path: &Path) {
-        if let Ok(metadata) = std::fs::metadata(path) {
-            if metadata.len() > subtitle::MAX_TEXT_SUBTITLE_BYTES {
-                notify_error("Subtitle file is too large (limit 20 MB)");
-                return;
-            }
-        }
-        let encoding = if self.subtitle_state.encoding == "auto" {
-            subtitle::detect_encoding(path, &self.subtitle_prefs.fallback_encoding)
-        } else {
-            self.subtitle_state.encoding.clone()
-        };
-        let _ = self.player.set_subtitle_codepage(&encoding);
-        let text = path.to_string_lossy().into_owned();
-        let language = subtitle::language_from_filename(path);
-        let title = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        match self
-            .player
-            .add_subtitle_file(&text, title.as_deref(), language.as_deref())
-        {
-            Ok(()) => {
-                let _ = self.player.set_subtitle_visibility(true);
-                self.subtitle_tracks = self.player.subtitle_tracks();
-                if let Some(track) = self
-                    .subtitle_tracks
-                    .iter()
-                    .find(|track| track.path.as_deref() == Some(path))
-                {
-                    self.subtitle_state.choice = SavedChoice::Track;
-                    self.subtitle_state.track_key = track.key();
-                }
-                self.subtitle_state.encoding = encoding;
-                self.checkables.subtitle_visible = true;
-                self.applied_subtitle_visible = true;
-                self.persist_subtitle_state();
-                self.subtitle_refresh = true;
-            }
-            Err(status) => notify_error(status.message()),
-        }
     }
 
     /// Dispatch the media actions bound in the shortcut table. Resolution and
@@ -1523,14 +1305,11 @@ impl eframe::App for VidCraftApp {
         // A new file was loaded: apply its saved subtitle choice, delay and
         // encoding, then resolve the default track.
         let generation = self.player.file_generation();
-        if generation != self.subtitle_generation {
-            self.subtitle_generation = generation;
+        if generation != self.subtitle.generation {
+            self.subtitle.generation = generation;
             self.on_video_loaded();
         }
-        if self.subtitle_refresh {
-            self.subtitle_refresh = false;
-            self.refresh_subtitle_ui();
-        }
+        self.subtitle.pump(&self.player, &mut self.checkables);
         self.seek
             .check_resume(&self.player, &mut self.settings, &self.playlist);
         self.storyboard
@@ -1969,11 +1748,8 @@ impl eframe::App for VidCraftApp {
         } else {
             control_rect.height()
         };
-        let margin_offset = subtitle::margin_offset_for_panel(panel_height, video_height);
-        if margin_offset != self.subtitle_margin_offset {
-            self.subtitle_margin_offset = margin_offset;
-            let _ = self.player.set_subtitle_margin_offset(margin_offset);
-        }
+        self.subtitle
+            .update_margin(&mut self.player, panel_height, video_height);
 
         // Feed pointer events from egui into the gesture recognizer, after all
         // panels exist: clicks on the control panel must never toggle playback.
@@ -2074,11 +1850,12 @@ impl eframe::App for VidCraftApp {
                 if outcome.resume_history_cleared {
                     self.seek.resume_offer = None;
                 }
-                self.subtitle_prefs = SubtitlePrefs::load(&self.settings);
-                let _ = self.player.apply_subtitle_prefs(&self.subtitle_prefs);
-                if self.subtitle_state.choice == SavedChoice::None {
-                    self.apply_current_subtitle_selection();
-                }
+                self.subtitle.reload_prefs(
+                    &self.settings,
+                    &mut self.player,
+                    &mut self.checkables,
+                    &self.playlist,
+                );
                 notify_info("Preferences applied");
             }
             if let Some(enabled) = outcome.storyboard_enabled {
