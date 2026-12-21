@@ -19,28 +19,30 @@ pub const STEP: Duration = Duration::from_micros(83_333);
 /// Hold the static preview until this many keyframes exist (no flicker).
 pub const START_FRAMES: usize = 8;
 
-/// Drop ~5 % of the keyframes at each end (usually logo/black) only when at
-/// least [`START_FRAMES`] keyframes remain: the same threshold that decides
-/// when the animation may start, so trimming never takes it below it.
-pub fn trimmed(pts: &[u64]) -> &[u64] {
-    trimmed_keeping(pts, START_FRAMES)
+/// Kept index range after dropping ~5 % at each end: the trim only happens
+/// when at least `min_kept` keyframes remain (the same threshold that decides
+/// when the animation may start).
+pub fn trim_bounds(len: usize, min_kept: usize) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let cut = ((len as f64) * 0.05).floor() as usize;
+    if cut == 0 {
+        return (0, len);
+    }
+    let (start, end) = (cut, len - cut);
+    if end - start >= min_kept {
+        (start, end)
+    } else {
+        (0, len)
+    }
 }
 
-fn trimmed_keeping(pts: &[u64], min_kept: usize) -> &[u64] {
-    if pts.is_empty() {
-        return pts;
-    }
-    let cut = ((pts.len() as f64) * 0.05).floor() as usize;
-    if cut == 0 {
-        return pts;
-    }
-    let start = cut;
-    let end = pts.len().saturating_sub(cut);
-    if end.saturating_sub(start) >= min_kept {
-        &pts[start..end]
-    } else {
-        pts
-    }
+/// Drop ~5 % of the keyframes at each end (usually logo/black) only when at
+/// least [`START_FRAMES`] keyframes remain.
+pub fn trimmed(pts: &[u64]) -> &[u64] {
+    let (start, end) = trim_bounds(pts.len(), START_FRAMES);
+    &pts[start..end]
 }
 
 /// Item under the pointer this frame.
@@ -71,12 +73,13 @@ struct Active {
     uses_main: bool,
     index: usize,
     next_step_at: Instant,
+    /// Every keyframe loaded from the source so far (grows during the scan).
     pts: Vec<u64>,
+    /// Kept window inside `pts` after the 5 % trim.
+    trim_start: usize,
+    trim_end: usize,
     next_pts_index: usize,
     texture: Option<TextureHandle>,
-    shown_pts: Option<u64>,
-    /// The source scan finished: the keyframe list no longer changes.
-    source_complete: bool,
 }
 
 /// Hover-preview state machine. One instance per playlist panel.
@@ -171,10 +174,10 @@ impl HoverPreview {
                 index: item.index,
                 next_step_at: now,
                 pts: Vec::new(),
+                trim_start: 0,
+                trim_end: 0,
                 next_pts_index: 0,
                 texture: None,
-                shown_pts: None,
-                source_complete: false,
             });
         }
         let active = self.active.as_mut()?;
@@ -185,27 +188,36 @@ impl HoverPreview {
         }
         let service: &mut StoryboardService = if active.uses_main { main } else { preview };
         if now >= active.next_step_at {
-            // Refresh the source list only per step: while the scan appends it
-            // changes, afterwards it is stable (no per-frame copy).
-            if !active.source_complete {
-                let all = service.keyframe_times();
-                active.source_complete = service.keyframes_complete();
-                if all.len() >= START_FRAMES || active.source_complete {
-                    let kept = trimmed(&all);
-                    if kept != active.pts.as_slice() {
-                        active.pts = kept.to_vec();
-                    }
+            // Pull only the keyframes appended since the last step: the scan
+            // grows the list, so no per-step copy of the whole grid.
+            let count = service.keyframe_count();
+            while active.pts.len() < count {
+                match service.keyframe_pts(active.pts.len()) {
+                    Some(pts) => active.pts.push(pts),
+                    None => break,
                 }
             }
-            if active.pts.is_empty() {
+            if active.pts.len() >= START_FRAMES || service.keyframes_complete() {
+                (active.trim_start, active.trim_end) =
+                    trim_bounds(active.pts.len(), START_FRAMES);
+            }
+            if active.trim_end <= active.trim_start {
                 // Not enough keyframes yet: keep the static preview, retry soon.
                 active.next_step_at = now + Duration::from_millis(100);
             } else {
-                active.next_pts_index = (active.next_pts_index + 1) % active.pts.len();
+                if active.next_pts_index < active.trim_start
+                    || active.next_pts_index >= active.trim_end
+                {
+                    active.next_pts_index = active.trim_start;
+                } else {
+                    active.next_pts_index += 1;
+                    if active.next_pts_index >= active.trim_end {
+                        active.next_pts_index = active.trim_start;
+                    }
+                }
                 let pts = active.pts[active.next_pts_index];
                 if let Some(hit) = service.lookup(ctx, pts as f64 / 1000.0) {
                     active.texture = Some(hit.texture);
-                    active.shown_pts = Some(pts);
                 }
                 active.next_step_at = now + STEP;
             }
@@ -265,7 +277,7 @@ mod tests {
         // Leaving the item stops it and frees the preview RAM immediately.
         let _ = hover.update(&ctx, start + Duration::from_secs(30), None, true, &mut main, &mut preview);
         assert!(!hover.is_active());
-        assert!(preview.keyframe_times().is_empty());
+        assert_eq!(preview.keyframe_count(), 0);
     }
 
     #[test]
@@ -279,8 +291,10 @@ mod tests {
         assert_eq!(trimmed(&[1, 2, 3]), &[1, 2, 3]);
         assert_eq!(trimmed(&[1]), &[1]);
         assert_eq!(trimmed(&[]), &[]);
-        // The trim is skipped when it would leave fewer than START_FRAMES.
-        assert_eq!(trimmed_keeping(&pts, START_FRAMES), &pts[5..95]);
-        assert_eq!(trimmed_keeping(&pts, 95), &pts[..]);
+        // Bounds: kept window, or the whole list when too little would remain.
+        assert_eq!(trim_bounds(100, START_FRAMES), (5, 95));
+        assert_eq!(trim_bounds(100, 95), (0, 100));
+        assert_eq!(trim_bounds(3, START_FRAMES), (0, 3));
+        assert_eq!(trim_bounds(0, START_FRAMES), (0, 0));
     }
 }

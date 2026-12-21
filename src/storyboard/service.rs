@@ -361,8 +361,13 @@ impl StoryboardService {
     }
 
     /// Keyframes held in RAM (sorted by PTS).
-    pub fn keyframe_times(&self) -> Vec<u64> {
-        self.buffer.keyframes().iter().map(|(pts, _)| *pts).collect()
+    pub fn keyframe_count(&self) -> usize {
+        self.buffer.loaded_keyframes()
+    }
+
+    /// PTS of keyframe `index` (sorted order), without copying the list.
+    pub fn keyframe_pts(&self, index: usize) -> Option<u64> {
+        self.buffer.keyframes().get(index).map(|(pts, _)| *pts)
     }
 
     /// Whether the keyframe scan reached EOF.

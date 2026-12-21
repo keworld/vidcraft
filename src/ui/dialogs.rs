@@ -557,15 +557,19 @@ fn show_preferences(
 }
 
 /// Top-level menu of each action, in table order: the editor's categories.
-fn shortcut_categories() -> Vec<&'static str> {
-    let mut categories: Vec<&'static str> = Vec::new();
-    for action in actions::ACTIONS {
-        let category = action.menu_path.split('/').next().unwrap_or(action.menu_path);
-        if !categories.contains(&category) {
-            categories.push(category);
+/// Static table -> computed once, never rebuilt per frame.
+fn shortcut_categories() -> &'static [&'static str] {
+    static CATEGORIES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    CATEGORIES.get_or_init(|| {
+        let mut categories: Vec<&'static str> = Vec::new();
+        for action in actions::ACTIONS {
+            let category = action.menu_path.split('/').next().unwrap_or(action.menu_path);
+            if !categories.contains(&category) {
+                categories.push(category);
+            }
         }
-    }
-    categories
+        categories
+    })
 }
 
 /// Whether an action row matches the search text (label, id or key).
@@ -659,7 +663,7 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
 
             let categories = shortcut_categories();
             ui.horizontal_wrapped(|ui| {
-                for category in &categories {
+                for category in categories {
                     ui.selectable_value(
                         &mut state.shortcut_tab,
                         (*category).to_string(),
@@ -828,7 +832,7 @@ mod tests {
             assert!(categories.contains(&expected), "missing {expected}");
         }
         // Unique and in table order.
-        let mut unique = categories.clone();
+        let mut unique = categories.to_vec();
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), categories.len());

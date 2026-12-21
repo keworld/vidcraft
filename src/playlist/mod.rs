@@ -7,7 +7,6 @@
 pub mod io;
 pub mod order;
 
-use std::cmp::Ordering;
 use std::path::Path;
 
 use crate::library::folder_scan::natural_cmp;
@@ -52,6 +51,9 @@ pub struct Playlist {
     /// Bumped on every content change (insert/remove/move/sort): UI caches
     /// key on it instead of rebuilding per frame.
     revision: u64,
+    /// Absolute path of every item: one file appears once, and the check is
+    /// O(1) per item instead of a scan with per-item normalization.
+    paths: std::collections::HashSet<String>,
 }
 
 impl Playlist {
@@ -95,6 +97,9 @@ impl Playlist {
     /// First item pointing at `path` (compared as absolute paths).
     pub fn index_of_path(&self, path: &str) -> Option<usize> {
         let wanted = absolute_path(path);
+        if !self.paths.contains(&wanted) {
+            return None;
+        }
         self.items
             .iter()
             .position(|item| absolute_path(&item.path) == wanted)
@@ -139,7 +144,7 @@ impl Playlist {
             duration,
             ..PlaylistItem::default()
         };
-        if self.index_of_path(path).is_some() {
+        if self.paths.contains(&absolute_path(path)) {
             // One item per file: opening it again never duplicates it.
             return None;
         }
@@ -160,12 +165,15 @@ impl Playlist {
         }
         // One item per file: skip paths already in the playlist and repeated
         // paths inside this batch (m3u files and multi-file opens can repeat).
-        let mut seen: std::collections::HashSet<String> = self
-            .items
-            .iter()
-            .map(|item| absolute_path(&item.path))
+        // The playlist index makes the check O(1) per item.
+        let mut batch: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let items: Vec<PlaylistItem> = items
+            .into_iter()
+            .filter(|item| {
+                let key = absolute_path(&item.path);
+                !self.paths.contains(&key) && batch.insert(key)
+            })
             .collect();
-        let items = unique_by_path(items, &mut seen);
         if items.is_empty() {
             return false;
         }
@@ -181,6 +189,7 @@ impl Playlist {
         }
         let inserted = normalized.len();
         for (offset, item) in normalized.into_iter().enumerate() {
+            self.paths.insert(absolute_path(&item.path));
             self.items.insert(row + offset, item);
         }
         if self.current_index.is_some_and(|current| current >= row) {
@@ -197,7 +206,9 @@ impl Playlist {
             return false;
         }
         let old_current = self.current_index;
-        self.items.drain(row..row + count);
+        for item in self.items.drain(row..row + count) {
+            self.paths.remove(&absolute_path(&item.path));
+        }
         match old_current {
             None => {}
             Some(current) if current < row => {}
@@ -299,15 +310,22 @@ impl Playlist {
             return true;
         }
         let old_ids: Vec<u64> = self.items.iter().map(|item| item.id).collect();
-        let mut sorted = std::mem::take(&mut self.items);
-        sorted.sort_by(|left, right| {
-            let comparison = compare_items(left, right, mode);
+        // Stat (size/creation) is a syscall: compute each key once instead of
+        // once per comparison.
+        let mut decorated: Vec<(SortKey, PlaylistItem)> = std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|item| (SortKey::for_item(&item, mode), item))
+            .collect();
+        decorated.sort_by(|(left_key, left), (right_key, right)| {
+            let comparison =
+                left_key.cmp(right_key).then_with(|| natural_cmp(&left.title, &right.title));
             if ascending {
                 comparison
             } else {
                 comparison.reverse()
             }
         });
+        let sorted: Vec<PlaylistItem> = decorated.into_iter().map(|(_, item)| item).collect();
         let unchanged = sorted.iter().map(|item| item.id).eq(old_ids);
         self.items = sorted;
         if !unchanged {
@@ -386,13 +404,23 @@ fn unique_by_path(
     unique
 }
 
-fn compare_items(left: &PlaylistItem, right: &PlaylistItem, mode: SortMode) -> Ordering {
-    let comparison = match mode {
-        SortMode::Name => left.title.to_lowercase().cmp(&right.title.to_lowercase()),
-        SortMode::Size => file_size(&left.path).cmp(&file_size(&right.path)),
-        SortMode::Creation => file_creation(&left.path).cmp(&file_creation(&right.path)),
-    };
-    comparison.then_with(|| natural_cmp(&left.title, &right.title))
+/// Precomputed sort key: the expensive part (a lowercased title or a stat)
+/// is computed once per item, never inside the comparator.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Name(String),
+    Size(u64),
+    Creation(std::time::SystemTime),
+}
+
+impl SortKey {
+    fn for_item(item: &PlaylistItem, mode: SortMode) -> Self {
+        match mode {
+            SortMode::Name => Self::Name(item.title.to_lowercase()),
+            SortMode::Size => Self::Size(file_size(&item.path)),
+            SortMode::Creation => Self::Creation(file_creation(&item.path)),
+        }
+    }
 }
 
 fn file_size(path: &str) -> u64 {
@@ -443,6 +471,22 @@ mod tests {
     }
 
     #[test]
+    #[ignore] // manual probe: append cost of the duplicate check
+    fn probe_append_10k() {
+        let mut playlist = Playlist::new();
+        let start = std::time::Instant::now();
+        for i in 0..10_000 {
+            playlist.append_item(&format!("/tmp/v{i}.mp4"), "", None);
+        }
+        eprintln!("append 10k unique paths: {:?} (len {})", start.elapsed(), playlist.len());
+        let start = std::time::Instant::now();
+        for i in 0..10_000 {
+            assert!(playlist.append_item(&format!("/tmp/v{i}.mp4"), "", None).is_none());
+        }
+        eprintln!("append 10k duplicates: {:?}", start.elapsed());
+    }
+
+    #[test]
     fn one_item_per_file() {
         let mut playlist = Playlist::new();
         assert!(playlist.append_item("/media/a.mp4", "", None).is_some());
@@ -461,6 +505,21 @@ mod tests {
         assert!(playlist.replace_items(vec![item("/x.mp4"), item("/x.mp4")], ""));
         assert_eq!(playlist.len(), 1);
         assert_eq!(playlist.index_of_path("/x.mp4"), Some(0));
+    }
+
+    #[test]
+    fn path_index_follows_removals_and_replacement() {
+        let mut playlist = Playlist::new();
+        assert!(playlist.append_item("/m/a.mp4", "", None).is_some());
+        assert!(playlist.append_item("/m/b.mp4", "", None).is_some());
+        // Removing frees the path for a later add.
+        playlist.remove_rows(0, 1);
+        assert!(playlist.append_item("/m/a.mp4", "", None).is_some());
+        // Replacement rebuilds the index: old paths are gone, new ones block.
+        assert!(playlist.replace_items(vec![item("/m/c.mp4")], ""));
+        assert_eq!(playlist.index_of_path("/m/c.mp4"), Some(0));
+        assert!(playlist.append_item("/m/c.mp4", "", None).is_none());
+        assert!(playlist.append_item("/m/a.mp4", "", None).is_some());
     }
 
     #[test]
