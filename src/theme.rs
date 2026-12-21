@@ -42,6 +42,7 @@ impl AppearanceMode {
     }
 
     /// Preferences › Appearance cycles Auto -> Light -> Dark -> Auto.
+    #[cfg(test)]
     pub fn next(self) -> Self {
         match self {
             Self::Auto => Self::Light,

@@ -84,84 +84,12 @@ pub fn paint_groove(painter: &egui::Painter, rect: Rect, value: f32) -> Rect {
     groove
 }
 
-/// A seek request from the seek bar.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SeekRequest {
-    /// Target position in seconds.
-    pub target: f64,
-    /// Wheel requests apply at once; drags are throttled by the caller.
-    pub immediate: bool,
-}
-
 /// Target after `notches` wheel notches over the bar (positive = forward).
+#[cfg(test)]
 pub fn wheel_target(position: f64, duration: f64, step: f64, notches: i32) -> f64 {
     (position + notches as f64 * step).clamp(0.0, duration.max(0.0))
 }
 
-/// Draw the seek bar; returns a seek request when dragged, clicked or
-/// wheel-scrolled (`wheel_step` seconds per notch). The groove and handle
-/// preview the target while the pointer is used.
-pub fn seek_bar_ui(
-    ui: &mut egui::Ui,
-    position: f64,
-    duration: f64,
-    ab: Option<AbLoop>,
-    wheel_step: f64,
-) -> Option<SeekRequest> {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 26.0),
-        egui::Sense::click_and_drag(),
-    );
-    let mut value = fraction(position, duration);
-    let mut request = None;
-    if response.dragged() || response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            value = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-            request = Some(SeekRequest {
-                target: position_from_fraction(value, duration),
-                immediate: false,
-            });
-        }
-    } else if response.hovered() {
-        let notches = crate::ui::wheel::notches(ui, response.id);
-        if notches != 0 && duration > 0.0 {
-            let target = wheel_target(position, duration, wheel_step, notches);
-            value = fraction(target, duration);
-            request = Some(SeekRequest {
-                target,
-                immediate: true,
-            });
-        }
-    }
-
-    let painter = ui.painter();
-    paint_groove(painter, rect, value);
-    let handle_x = rect.min.x + rect.width() * value;
-    painter.circle_filled(Pos2::new(handle_x, rect.center().y), 6.0, Color32::WHITE);
-    if let Some(ab) = ab {
-        let (a, b) = ab_markers(ab, duration);
-        for mark in [a, b].into_iter().flatten() {
-            let x = rect.min.x + rect.width() * mark;
-            painter.line_segment(
-                [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
-                Stroke::new(2.0, Color32::YELLOW),
-            );
-        }
-    }
-    if response.hovered() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let target = position_from_fraction((pos.x - rect.min.x) / rect.width(), duration);
-            painter.text(
-                Pos2::new(pos.x, rect.min.y - 4.0),
-                egui::Align2::CENTER_BOTTOM,
-                format_time(target),
-                egui::TextStyle::Small.resolve(ui.style()),
-                Color32::WHITE,
-            );
-        }
-    }
-    request
-}
 
 // ----- spec-compliant seek bar (SB-01..SB-15) ------------------------------
 
@@ -428,6 +356,7 @@ impl SeekBarState {
     }
 
     /// Last known cursor x, kept even when the pointer leaves the window.
+    #[cfg(test)]
     pub fn cursor_x(&self) -> Option<f32> {
         self.cursor.last().map(|cursor| cursor.x)
     }

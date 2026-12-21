@@ -77,16 +77,6 @@ fn bar_style(style: &mut egui::Style) {
     style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
 }
 
-fn menu_style(style: &mut egui::Style) {
-    style.spacing.item_spacing.y = 1.0;
-    style.spacing.button_padding = Vec2::new(6.0, 2.0);
-    style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
-    style.visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
-    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-    style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-}
-
 /// How many leading menus fit in `available`, keeping room for the overflow
 /// button when some menus are left out.
 ///
@@ -160,17 +150,6 @@ pub fn menu_bar_inline(
         }
     });
     rects
-}
-
-/// Standalone horizontal menu bar (kept for non-titlebar contexts).
-pub fn menu_bar(
-    state: &mut CheckableState,
-    ui: &mut egui::Ui,
-    settings: &mut crate::settings::Settings,
-) {
-    ui.horizontal(|ui| {
-        menu_bar_inline(state, ui, settings, &mut Vec::new());
-    });
 }
 
 /// One top-level menu's rows: actions in metadata order, grouped by

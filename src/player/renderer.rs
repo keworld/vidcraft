@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use glow::HasContext as _;
 
 use crate::player::mpv::{self, mpv_opengl_fbo, mpv_render_param};
-use crate::player::types::{Status, StatusCode};
+use crate::player::types::{Status};
 
 /// `MPV_RENDER_API_TYPE_OPENGL` value (render.h).
 pub const RENDER_API_TYPE: &CStr = c"opengl";
@@ -318,7 +318,7 @@ fn ensure_offscreen(
         }
         *slot = None;
     }
-    let init_error = |message: String| Status::error(StatusCode::Init, message);
+    let init_error = |message: String| Status::error(message);
     let (allocated_width, allocated_height) = allocation_for(width, height);
     unsafe {
         let texture = gl
@@ -379,7 +379,7 @@ fn render_context(
     height: i32,
 ) -> Result<(), Status> {
     if ctx.is_null() {
-        return Err(Status::error(StatusCode::Init, "render context is null"));
+        return Err(Status::error("render context is null"));
     }
     let fbo = mpv_opengl_fbo {
         fbo: fbo.0.get() as i32,
@@ -392,7 +392,6 @@ fn render_context(
     let result = unsafe { mpv::mpv_render_context_render(ctx, params.as_mut_ptr() as *mut c_void) };
     if result < 0 {
         return Err(Status::error(
-            StatusCode::Internal,
             format!("mpv_render_context_render failed: {result}"),
         ));
     }
@@ -428,7 +427,6 @@ impl Renderer {
         };
         if result < 0 || ctx.is_null() {
             return Err(Status::error(
-                StatusCode::Init,
                 format!("mpv_render_context_create failed: {result}"),
             ));
         }
@@ -452,9 +450,6 @@ impl Renderer {
         self.update_pending.swap(false, Ordering::SeqCst)
     }
 
-    pub fn raw_context(&self) -> *mut c_void {
-        self.ctx
-    }
 }
 
 impl Drop for Renderer {

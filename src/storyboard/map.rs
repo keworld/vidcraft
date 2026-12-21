@@ -4,11 +4,6 @@
 /// 384x216. The seek-bar preview is itself a 1:5 miniature of the video
 /// surface, so this makes it sharp at its natural size.
 pub const THUMB_SCALE: usize = 5;
-/// Planning budget for one stored JPEG frame (16 KB, for a ~1080p source at
-/// 1/5 size). Measured q5 at the old 160x90 was ~2.2 KB on synthetic 1080p
-/// content; real footage compresses worse. Frames are variable-size; this is
-/// only used for RAM estimates.
-pub const FRAME_BUDGET_BYTES: usize = 16 * 1024;
 /// Density bounds. The rate is computed from the duration, never fixed.
 pub const MIN_FPS: u32 = 1;
 /// Fallback upper bound when the source frame rate is unknown. When it is
@@ -28,13 +23,9 @@ const PROBE_STEP_P10_S: f64 = 0.46;
 
 /// Thumbnails per second for a media: short videos get many, long videos few,
 /// so the slot is never wider than the measured slowest cursor step.
-/// Clamped to [`MIN_FPS`]..[`MAX_FPS`] (10/s is past what the eye resolves).
-pub fn frames_per_second(duration_ms: u64) -> u32 {
-    frames_per_second_for(duration_ms, None)
-}
-
-/// Same, capped by the source frame rate when known: a slot denser than the
-/// source only repeats the same decoded frame.
+/// Clamped to [`MIN_FPS`]..[`MAX_FPS`], and capped by the source frame rate
+/// when known: a slot denser than the source only repeats the same decoded
+/// frame.
 pub fn frames_per_second_for(duration_ms: u64, source_fps: Option<f64>) -> u32 {
     let duration_s = duration_ms.max(1) as f64 / 1000.0;
     let step = PROBE_STEP_P10_S * duration_s / PROBE_DURATION_S;
@@ -56,13 +47,8 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Dynamic density: `interval = 1000 / frames_per_second(duration)`,
-    /// integer milliseconds, and `slot_count = ceil(duration / interval)`.
-    pub fn for_duration(duration_ms: u64) -> Self {
-        Self::for_media(duration_ms, None)
-    }
-
-    /// Like [`Self::for_duration`], capped by the source frame rate.
+    /// Dynamic density (`interval = 1000 / fps`, `slot_count = ceil(duration
+    /// / interval)`), capped by the source frame rate.
     pub fn for_media(duration_ms: u64, source_fps: Option<f64>) -> Self {
         let duration_ms = duration_ms.max(1);
         let fps = frames_per_second_for(duration_ms, source_fps);
@@ -75,18 +61,6 @@ impl Layout {
         }
     }
 
-    /// Slot covering a time (clamped into the layout).
-    pub fn slot_for_time(&self, time_s: f64) -> usize {
-        let slot = (time_s.max(0.0) * self.fps as f64).floor() as usize;
-        slot.min(self.slot_count - 1)
-    }
-
-    /// Start time of a slot: exactly the time the generated frame belongs to,
-    /// so seeking there shows the very frame the thumbnail came from.
-    pub fn time_for_slot(&self, slot: usize) -> f64 {
-        let slot = slot.min(self.slot_count - 1);
-        slot as f64 / self.fps as f64
-    }
 }
 
 /// Thumbnail pixel size for a video's displayed size: one fifth of it,
@@ -119,18 +93,18 @@ mod tests {
     #[test]
     fn layout_density_follows_the_duration() {
         // Calibration point: 35 min -> 3 frames/s (the probe-backed choice).
-        assert_eq!(frames_per_second(35 * 60 * 1000), 3);
-        let probe = Layout::for_duration(35 * 60 * 1000);
+        assert_eq!(frames_per_second_for(35 * 60 * 1000, None), 3);
+        let probe = Layout::for_media(35 * 60 * 1000, None);
         assert_eq!(probe.fps, 3);
         assert_eq!(probe.slot_count, 6300);
         // Short videos are dense (capped at the source frame rate)...
-        assert_eq!(frames_per_second(2 * 60 * 1000), MAX_FPS);
-        let short = Layout::for_duration(2 * 60 * 1000);
+        assert_eq!(frames_per_second_for(2 * 60 * 1000, None), MAX_FPS);
+        let short = Layout::for_media(2 * 60 * 1000, None);
         assert_eq!(short.fps, MAX_FPS);
         assert_eq!(short.slot_count, 3600);
         // ...long videos are sparse, down to the floor.
-        assert_eq!(frames_per_second(2 * 60 * 60 * 1000), MIN_FPS);
-        let movie = Layout::for_duration(2 * 60 * 60 * 1000);
+        assert_eq!(frames_per_second_for(2 * 60 * 60 * 1000, None), MIN_FPS);
+        let movie = Layout::for_media(2 * 60 * 60 * 1000, None);
         assert_eq!(movie.fps, MIN_FPS);
         assert_eq!(movie.slot_count, 7200);
         // The source frame rate is the ceiling (no repeated frames).
@@ -147,36 +121,13 @@ mod tests {
         );
         // Never outside the bounds.
         for minutes in [1, 5, 10, 35, 60, 120, 240] {
-            let fps = frames_per_second(minutes * 60 * 1000);
+            let fps = frames_per_second_for(minutes * 60 * 1000, None);
             assert!((MIN_FPS..=MAX_FPS).contains(&fps), "{minutes} min -> {fps}");
         }
         // Degenerate durations still give one usable slot.
-        let tiny = Layout::for_duration(0);
+        let tiny = Layout::for_media(0, None);
         assert_eq!(tiny.slot_count, 1);
         assert_eq!(tiny.fps, MAX_FPS);
-    }
-
-    #[test]
-    fn time_and_slot_roundtrip_within_a_slot() {
-        let layout = Layout::for_duration(100_000);
-        for time in [0.0, 1.0, 49.9, 99.9, 100.0, 500.0] {
-            let slot = layout.slot_for_time(time);
-            assert!(slot < layout.slot_count);
-            let representative = layout.time_for_slot(slot);
-            assert_eq!(layout.slot_for_time(representative), slot);
-        }
-        // Clamped at both ends.
-        assert_eq!(layout.slot_for_time(-5.0), 0);
-        assert_eq!(layout.slot_for_time(1000.0), layout.slot_count - 1);
-    }
-
-    #[test]
-    fn one_hour_fits_the_500_mb_budget() {
-        let hour = Layout::for_duration(60 * 60 * 1000);
-        // One hour gets 2 frames/s from the duration model.
-        assert_eq!(hour.slot_count, 7200);
-        let bytes = hour.slot_count * FRAME_BUDGET_BYTES;
-        assert!(bytes <= 500 * 1024 * 1024, "1h = {bytes} bytes");
     }
 
     #[test]

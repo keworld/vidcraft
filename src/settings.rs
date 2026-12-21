@@ -8,7 +8,6 @@
 
 // The full settings API (set/get_bool/get_f64/save/empty) is part of the
 // port design and is consumed by later phases; it is unreachable in Phase 0.
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,6 +15,14 @@ use std::path::{Path, PathBuf};
 
 /// Schema version (port of pv::app_settings::kSchemaVersion).
 pub const SCHEMA_VERSION: i64 = 1;
+
+/// Default registered for `key`, if any.
+fn registered_default(key: &str) -> Option<String> {
+    default_values()
+        .into_iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value)
+}
 
 /// Key under which the schema version is persisted.
 pub const SCHEMA_VERSION_KEY: &str = "schemaVersion";
@@ -36,6 +43,8 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         // forward their files to it.
         ("multiInstance", "true".to_string()),
         ("autoScanFolder", "true".to_string()),
+        ("fileDialog/showPreviews", "true".to_string()),
+        ("playlist/width", "260".to_string()),
         ("scanRecursive", "false".to_string()),
         ("playlist/repeatMode", "0".to_string()),
         ("playlist/shuffle", "false".to_string()),
@@ -97,6 +106,7 @@ impl Settings {
     }
 
     /// Create an empty store (no defaults).
+    #[cfg(test)]
     pub fn empty() -> Self {
         Self::default()
     }
@@ -152,12 +162,35 @@ impl Settings {
         self.get(key)?.trim().parse().ok()
     }
 
+    /// Bool value, falling back to the default registered for `key` (never a
+    /// literal repeated at the call site).
+    pub fn bool_setting(&self, key: &str) -> bool {
+        self.get_bool(key)
+            .or_else(|| registered_default(key)?.trim().parse().ok())
+            .unwrap_or(false)
+    }
+
+    /// Integer value, falling back to the registered default.
+    pub fn int_setting(&self, key: &str) -> i64 {
+        self.get_int(key)
+            .or_else(|| registered_default(key)?.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Float value, falling back to the registered default.
+    pub fn f64_setting(&self, key: &str) -> f64 {
+        self.get_f64(key)
+            .or_else(|| registered_default(key)?.trim().parse().ok())
+            .unwrap_or(0.0)
+    }
+
     /// The persisted schema version, if recorded.
     pub fn schema_version(&self) -> Option<i64> {
         self.get_int(SCHEMA_VERSION_KEY)
     }
 
     /// Reset the store to defaults.
+    #[cfg(test)]
     pub fn reset(&mut self) {
         *self = Self::with_defaults();
     }
@@ -270,6 +303,22 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_accessors_read_registered_defaults() {
+        let empty = Settings::empty();
+        assert!(empty.bool_setting("storyboard/enabled"));
+        assert_eq!(empty.int_setting("storyboard/threads"), 1);
+        assert!((empty.f64_setting("controls/overlayOpacity") - 0.85).abs() < f64::EPSILON);
+        assert_eq!(empty.f64_setting("playlist/width"), 260.0);
+        // Unknown keys fall back safely instead of panicking.
+        assert!(!empty.bool_setting("nope/missing"));
+        assert_eq!(empty.int_setting("nope/missing"), 0);
+        // A stored value wins over the default.
+        let mut stored = Settings::with_defaults();
+        stored.set("storyboard/threads", 4);
+        assert_eq!(stored.int_setting("storyboard/threads"), 4);
+    }
 
     #[test]
     fn defaults_cover_app_settings_keys() {

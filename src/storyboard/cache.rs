@@ -10,12 +10,13 @@
 //! request, PTS values are validated, JPEG markers are checked, and frame
 //! lengths are capped before anything is read into memory.
 
+#[cfg(test)]
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::generator::Frame;
+use super::types::Frame;
 use super::map::Layout;
 
 /// User decision (2026-12-17): 2 GiB of stored storyboards, oldest evicted
@@ -50,7 +51,6 @@ pub struct StoredMeta {
 
 /// One storyboard read back from the cache.
 pub struct CachedStoryboard {
-    pub layout: Layout,
     /// Pixel size of the stored JPEG frames.
     pub thumb: (usize, usize),
     /// Keyframe JPEGs sorted by PTS.
@@ -76,6 +76,7 @@ impl StoryboardCache {
     }
 
     /// Open (creating if needed) a cache at `path` with a byte budget.
+    #[cfg(test)]
     pub fn open(path: &Path, budget_bytes: i64) -> Result<Self, String> {
         let conn = crate::cache::open(path)?;
         Ok(Self {
@@ -142,7 +143,6 @@ impl StoryboardCache {
         };
         let _ = self.touch(key);
         Some(CachedStoryboard {
-            layout,
             thumb: (thumb_w as usize, thumb_h as usize),
             keyframes,
             meta,
@@ -184,6 +184,7 @@ impl StoryboardCache {
     }
 
     /// Whether `key` is currently pinned (diagnostics/tests).
+    #[cfg(test)]
     pub fn is_pinned(&self, key: &str) -> bool {
         self.conn
             .query_row("SELECT 1 FROM storyboard_pins WHERE key = ?1", [key], |row| {

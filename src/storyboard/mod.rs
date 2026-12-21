@@ -7,3 +7,4 @@ pub mod generator;
 pub mod map;
 pub mod preview;
 pub mod service;
+pub mod types;

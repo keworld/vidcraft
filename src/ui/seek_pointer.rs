@@ -68,10 +68,12 @@ impl SeekCursorTracker {
         self.last
     }
 
+    #[cfg(test)]
     pub fn last(&self) -> Option<SeekCursor> {
         self.last
     }
 
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.last = None;
     }
@@ -102,6 +104,7 @@ pub fn locate(geometry: TrackGeometry, cursor_x: f32, duration: f64) -> SeekLoca
 }
 
 /// Target time of a cursor x, clamped to the media.
+#[cfg(test)]
 pub fn time_at(geometry: TrackGeometry, cursor_x: f32, duration: f64) -> f64 {
     locate(geometry, cursor_x, duration).target
 }

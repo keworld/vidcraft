@@ -24,8 +24,8 @@ use crate::player::mpv::{
 use crate::player::types::{
     validate_ab_loop, validate_aspect, validate_pan, validate_rotation, validate_seek_absolute,
     validate_seek_relative, validate_speed, validate_volume, validate_zoom,
-    EndReason as EndReasonT, LoopMode as LoopModeT, PlaybackState as PlaybackStateT,
-    Status as StatusT, StatusCode,
+    EndReason as EndReasonT, PlaybackState as PlaybackStateT,
+    Status as StatusT,
 };
 use crate::subtitle::{self, SubtitlePrefs, SubtitleSource, SubtitleTrack};
 
@@ -128,6 +128,8 @@ impl Player {
         }
     }
 
+    #[cfg(test)]
+    #[cfg(test)]
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
@@ -141,7 +143,6 @@ impl Player {
             Ok(())
         } else {
             Err(StatusT::error(
-                StatusCode::Init,
                 "backend not initialized",
             ))
         }
@@ -156,14 +157,13 @@ impl Player {
         }
         let handle = mpv::create();
         if handle.is_null() {
-            return Err(StatusT::error(StatusCode::Init, "mpv handle not initialized"));
+            return Err(StatusT::error("mpv handle not initialized"));
         }
         // Options must be set before mpv_initialize.
         for (name, value) in backend_options::options_for(headless) {
             if mpv::set_option_string(handle, name, value) < 0 {
                 mpv::destroy(handle);
                 return Err(StatusT::error(
-                    StatusCode::Init,
                     format!("setting mpv option '{name}' failed"),
                 ));
             }
@@ -183,7 +183,6 @@ impl Player {
             mpv::destroy(handle);
             let message = mpv::error_string(rc).unwrap_or_else(|| "unknown".to_string());
             return Err(StatusT::error(
-                StatusCode::Init,
                 format!("mpv_initialize failed: {message}"),
             ));
         }
@@ -208,7 +207,6 @@ impl Player {
             if mpv::observe_property(handle, self.next_userdata, name, format) < 0 {
                 mpv::destroy(handle);
                 return Err(StatusT::error(
-                    StatusCode::Init,
                     format!("observing mpv property '{name}' failed"),
                 ));
             }
@@ -220,7 +218,6 @@ impl Player {
             if mpv::request_event(handle, event, 1) < 0 {
                 mpv::destroy(handle);
                 return Err(StatusT::error(
-                    StatusCode::Init,
                     "requesting mpv event failed",
                 ));
             }
@@ -307,25 +304,24 @@ impl Player {
     pub fn load(&mut self, path: &str, audio_url: &str) -> Result<(), StatusT> {
         if !self.initialized {
             return Err(StatusT::error(
-                StatusCode::Init,
                 "backend not initialized; call initialize() first",
             ));
         }
         let args = build_load_args(path, audio_url);
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         if mpv::command(self.handle, &arg_refs) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+            return Err(StatusT::error("mpv command failed"));
         }
         Ok(())
     }
 
     pub fn play(&mut self) -> Result<(), StatusT> {
         if !self.initialized {
-            return Err(StatusT::error(StatusCode::Init, "backend not initialized"));
+            return Err(StatusT::error("backend not initialized"));
         }
         let rc = mpv::set_property_flag(self.handle, "pause", 0);
         if rc < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'pause' failed"));
+            return Err(StatusT::error("setting mpv property 'pause' failed"));
         }
         if !self.idle {
             self.state = PlaybackStateT::Playing;
@@ -335,11 +331,11 @@ impl Player {
 
     pub fn pause(&mut self) -> Result<(), StatusT> {
         if !self.initialized {
-            return Err(StatusT::error(StatusCode::Init, "backend not initialized"));
+            return Err(StatusT::error("backend not initialized"));
         }
         let rc = mpv::set_property_flag(self.handle, "pause", 1);
         if rc < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'pause' failed"));
+            return Err(StatusT::error("setting mpv property 'pause' failed"));
         }
         if !self.idle {
             self.state = PlaybackStateT::Paused;
@@ -349,7 +345,7 @@ impl Player {
 
     pub fn toggle_play_pause(&mut self) -> Result<(), StatusT> {
         if !self.initialized {
-            return Err(StatusT::error(StatusCode::Init, "backend not initialized"));
+            return Err(StatusT::error("backend not initialized"));
         }
         // Use the model state (synchronous) rather than the mpv pause flag so
         // Play works immediately after Stop, before the end-file event lands
@@ -359,7 +355,7 @@ impl Player {
         }
         let mut paused = 0;
         if mpv::get_property_flag(self.handle, "pause", &mut paused) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "getting mpv property 'pause' failed"));
+            return Err(StatusT::error("getting mpv property 'pause' failed"));
         }
         if should_pause(paused) {
             self.pause()
@@ -370,11 +366,11 @@ impl Player {
 
     pub fn stop(&mut self) -> Result<(), StatusT> {
         if !self.initialized {
-            return Err(StatusT::error(StatusCode::Init, "backend not initialized"));
+            return Err(StatusT::error("backend not initialized"));
         }
         let arg_refs: Vec<&str> = vec!["stop"];
         if mpv::command(self.handle, &arg_refs) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+            return Err(StatusT::error("mpv command failed"));
         }
         Ok(())
     }
@@ -385,7 +381,7 @@ impl Player {
         let args = ["seek".to_string(), format!("{seconds:.3}"), mode.to_string()];
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         if mpv::command(self.handle, &arg_refs) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+            return Err(StatusT::error("mpv command failed"));
         }
         // Cleared by MPV_EVENT_PLAYBACK_RESTART once the new frame is ready.
         self.seeking = true;
@@ -398,7 +394,7 @@ impl Player {
         let args = ["seek".to_string(), format!("{seconds:.3}"), mode.to_string()];
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         if mpv::command(self.handle, &arg_refs) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+            return Err(StatusT::error("mpv command failed"));
         }
         self.seeking = true;
         Ok(())
@@ -412,7 +408,7 @@ impl Player {
         }
         let delta = delta.to_string();
         if mpv::command(self.handle, &["add", "chapter", &delta]) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+            return Err(StatusT::error("mpv command failed"));
         }
         Ok(())
     }
@@ -422,7 +418,7 @@ impl Player {
         self.ensure_initialized()?;
         let command = if forward { "frame-step" } else { "frame-back-step" };
         if mpv::command(self.handle, &[command]) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+            return Err(StatusT::error("mpv command failed"));
         }
         Ok(())
     }
@@ -432,7 +428,7 @@ impl Player {
         validate_volume(volume)?;
         let value = volume as f64;
         if mpv::set_property_double(self.handle, "volume", value) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'volume' failed"));
+            return Err(StatusT::error("setting mpv property 'volume' failed"));
         }
         self.volume = volume;
         Ok(())
@@ -442,60 +438,41 @@ impl Player {
         self.ensure_initialized()?;
         let flag = if muted { 1 } else { 0 };
         if mpv::set_property_flag(self.handle, "mute", flag) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'mute' failed"));
+            return Err(StatusT::error("setting mpv property 'mute' failed"));
         }
         self.mute = muted;
         Ok(())
     }
 
-    pub fn toggle_mute(&mut self) -> Result<(), StatusT> {
-        self.ensure_initialized()?;
-        let arg_refs: Vec<&str> = vec!["cycle", "mute"];
-        if mpv::command(self.handle, &arg_refs) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
-        }
-        Ok(())
-    }
 
     pub fn set_speed(&mut self, speed: f64) -> Result<(), StatusT> {
         self.ensure_initialized()?;
         validate_speed(speed)?;
         if mpv::set_property_double(self.handle, "speed", speed) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'speed' failed"));
+            return Err(StatusT::error("setting mpv property 'speed' failed"));
         }
         self.speed = speed;
         Ok(())
     }
 
-    pub fn set_loop_file(&mut self, mode: LoopModeT) -> Result<(), StatusT> {
-        self.ensure_initialized()?;
-        if mpv::set_property_string(self.handle, "loop-playlist", "no") < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'loop-playlist' failed"));
-        }
-        let value = if mode == LoopModeT::One { "inf" } else { "no" };
-        if mpv::set_property_string(self.handle, "loop-file", value) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'loop-file' failed"));
-        }
-        Ok(())
-    }
 
     pub fn set_ab_loop(&mut self, a: f64, b: f64, clear: bool) -> Result<(), StatusT> {
         self.ensure_initialized()?;
         if clear {
             if mpv::set_property_string(self.handle, "ab-loop-a", "no") < 0 {
-                return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'ab-loop-a' failed"));
+                return Err(StatusT::error("setting mpv property 'ab-loop-a' failed"));
             }
             if mpv::set_property_string(self.handle, "ab-loop-b", "no") < 0 {
-                return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'ab-loop-b' failed"));
+                return Err(StatusT::error("setting mpv property 'ab-loop-b' failed"));
             }
             return Ok(());
         }
         validate_ab_loop(a, b)?;
         if mpv::set_property_double(self.handle, "ab-loop-a", a) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'ab-loop-a' failed"));
+            return Err(StatusT::error("setting mpv property 'ab-loop-a' failed"));
         }
         if mpv::set_property_double(self.handle, "ab-loop-b", b) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'ab-loop-b' failed"));
+            return Err(StatusT::error("setting mpv property 'ab-loop-b' failed"));
         }
         Ok(())
     }
@@ -505,7 +482,7 @@ impl Player {
         validate_zoom(zoom)?;
         let value = zoom - 1.0;
         if mpv::set_property_double(self.handle, "video-zoom", value) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'video-zoom' failed"));
+            return Err(StatusT::error("setting mpv property 'video-zoom' failed"));
         }
         Ok(())
     }
@@ -514,10 +491,10 @@ impl Player {
         self.ensure_initialized()?;
         validate_pan(x, y)?;
         if mpv::set_property_double(self.handle, "video-pan-x", x) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'video-pan-x' failed"));
+            return Err(StatusT::error("setting mpv property 'video-pan-x' failed"));
         }
         if mpv::set_property_double(self.handle, "video-pan-y", y) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'video-pan-y' failed"));
+            return Err(StatusT::error("setting mpv property 'video-pan-y' failed"));
         }
         Ok(())
     }
@@ -526,7 +503,7 @@ impl Player {
         self.ensure_initialized()?;
         let value = if enabled { 1.0 } else { 0.0 };
         if mpv::set_property_double(self.handle, "panscan", value) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'panscan' failed"));
+            return Err(StatusT::error("setting mpv property 'panscan' failed"));
         }
         Ok(())
     }
@@ -536,7 +513,7 @@ impl Player {
         validate_aspect(aspect)?;
         let value = if aspect == "auto" { "no".to_string() } else { aspect.to_string() };
         if mpv::set_property_string(self.handle, "video-aspect-override", &value) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'video-aspect-override' failed"));
+            return Err(StatusT::error("setting mpv property 'video-aspect-override' failed"));
         }
         Ok(())
     }
@@ -545,19 +522,11 @@ impl Player {
         self.ensure_initialized()?;
         validate_rotation(degrees)?;
         if mpv::set_property_int64(self.handle, "video-rotate", degrees as i64) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'video-rotate' failed"));
+            return Err(StatusT::error("setting mpv property 'video-rotate' failed"));
         }
         Ok(())
     }
 
-    pub fn set_osd(&mut self, enabled: bool) -> Result<(), StatusT> {
-        self.ensure_initialized()?;
-        let value = if enabled { "1" } else { "0" };
-        if mpv::set_property_string(self.handle, "osd-level", value) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "setting mpv property 'osd-level' failed"));
-        }
-        Ok(())
-    }
 
     // ----- subtitles ---------------------------------------------------------
 
@@ -738,11 +707,6 @@ impl Player {
         self.set_int("sub-margin-y-offset", offset)
     }
 
-    pub fn adjust_subtitle_delay(&mut self, delta: f64) -> Result<(), StatusT> {
-        self.ensure_initialized()?;
-        let value = format!("{delta}");
-        self.run_command(&["add", "sub-delay", &value])
-    }
 
     pub fn set_subtitle_codepage(&mut self, codepage: &str) -> Result<(), StatusT> {
         self.ensure_initialized()?;
@@ -805,7 +769,7 @@ impl Player {
 
     fn run_command(&mut self, args: &[&str]) -> Result<(), StatusT> {
         if mpv::command(self.handle, args) < 0 {
-            return Err(StatusT::error(StatusCode::Internal, "mpv command failed"));
+            return Err(StatusT::error("mpv command failed"));
         }
         Ok(())
     }
@@ -813,7 +777,6 @@ impl Player {
     fn set_string(&mut self, name: &str, value: &str) -> Result<(), StatusT> {
         if mpv::set_property_string(self.handle, name, value) < 0 {
             return Err(StatusT::error(
-                StatusCode::Internal,
                 format!("setting mpv property '{name}' failed"),
             ));
         }
@@ -823,7 +786,6 @@ impl Player {
     fn set_double(&mut self, name: &str, value: f64) -> Result<(), StatusT> {
         if mpv::set_property_double(self.handle, name, value) < 0 {
             return Err(StatusT::error(
-                StatusCode::Internal,
                 format!("setting mpv property '{name}' failed"),
             ));
         }
@@ -833,7 +795,6 @@ impl Player {
     fn set_int(&mut self, name: &str, value: i64) -> Result<(), StatusT> {
         if mpv::set_property_int64(self.handle, name, value) < 0 {
             return Err(StatusT::error(
-                StatusCode::Internal,
                 format!("setting mpv property '{name}' failed"),
             ));
         }
@@ -843,7 +804,6 @@ impl Player {
     fn set_flag(&mut self, name: &str, value: bool) -> Result<(), StatusT> {
         if mpv::set_property_flag(self.handle, name, i32::from(value)) < 0 {
             return Err(StatusT::error(
-                StatusCode::Internal,
                 format!("setting mpv property '{name}' failed"),
             ));
         }
@@ -878,17 +838,11 @@ impl Player {
         self.volume
     }
 
-    pub fn mute(&self) -> bool {
-        self.mute
-    }
 
     pub fn speed(&self) -> f64 {
         self.speed
     }
 
-    pub fn media_title(&self) -> String {
-        self.title.clone()
-    }
 
     pub fn idle_active(&self) -> bool {
         self.idle
@@ -903,6 +857,7 @@ impl Player {
     /// Re-read `time-pos` from mpv (cheap property read). The event handler
     /// throttles position updates to 250 ms, which is too coarse to detect
     /// that a seek finished; the seek queue calls this before deciding.
+    #[cfg(test)]
     pub fn refresh_position(&mut self) {
         if self.handle.is_null() || !self.initialized {
             return;

@@ -6,10 +6,6 @@
 //! `PV_DEBUG_ICONS`), run the fatal libmpv init check (stderr message +
 //! non-zero exit on failure), load/reset settings, and start the egui app.
 
-// Phase 1: the Player facade command surface (play/pause/seek/...) is
-// consumed by later phases (UI wiring in Phase 2+); targeted unit tests
-// cover it now. Re-evaluate before G-final.
-#![allow(dead_code)]
 
 mod actions;
 mod cache;
@@ -19,7 +15,6 @@ mod jobs;
 mod library;
 mod playlist;
 mod app;
-mod notify;
 mod perf;
 mod player;
 mod keymap;
@@ -97,7 +92,7 @@ fn main() {
     let mut settings = settings::load();
     // One-window mode (multiInstance off): forward paths to the running
     // instance and exit. Best effort: IPC failure never blocks startup.
-    let multi_instance = settings.get_bool("multiInstance").unwrap_or(true);
+    let multi_instance = settings.bool_setting("multiInstance");
     // Forward absolute paths: the running instance resolves them in its own
     // working directory.
     let initial_paths: Vec<std::path::PathBuf> = cli

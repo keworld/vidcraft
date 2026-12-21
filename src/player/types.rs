@@ -2,58 +2,24 @@
 //!
 //! Pure logic, no Qt, no libmpv, stdlib only — unit-testable headless.
 
-/// Status code (port of pv::Status::Code).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusCode {
-    Ok = 0,
-    Invalid = 1,
-    NotFound = 2,
-    Io = 3,
-    Init = 4,
-    NotSupported = 5,
-    Internal = 6,
-    Cancelled = 7,
-}
-
-/// Status (port of pv::Status): lightweight error/result code + message.
+/// Status (port of pv::Status): a message for errors and results.
 #[derive(Debug, Clone)]
 pub struct Status {
-    code: StatusCode,
     message: String,
 }
 
 impl Status {
-    /// Successful status.
-    pub fn ok() -> Self {
-        Self {
-            code: StatusCode::Ok,
-            message: String::new(),
-        }
-    }
-
     /// Error status with a message.
-    pub fn error(code: StatusCode, message: impl Into<String>) -> Self {
+    pub fn error(message: impl Into<String>) -> Self {
         Self {
-            code,
             message: message.into(),
         }
-    }
-
-    pub fn is_ok(&self) -> bool {
-        self.code == StatusCode::Ok
-    }
-
-    pub fn code(&self) -> StatusCode {
-        self.code
     }
 
     pub fn message(&self) -> &str {
         &self.message
     }
 }
-
-/// PlayerError is an alias of Status (port of the backend Status contract).
-pub type PlayerError = Status;
 
 /// PlaybackState (port of pv::PlaybackState).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,16 +30,6 @@ pub enum PlaybackState {
     Stopped,
 }
 
-impl PlaybackState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            PlaybackState::Idle => "Idle",
-            PlaybackState::Playing => "Playing",
-            PlaybackState::Paused => "Paused",
-            PlaybackState::Stopped => "Stopped",
-        }
-    }
-}
 
 /// EndReason (port of pv::EndReason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,51 +41,9 @@ pub enum EndReason {
     Unknown,
 }
 
-impl EndReason {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EndReason::Eof => "Eof",
-            EndReason::Stop => "Stop",
-            EndReason::Quit => "Quit",
-            EndReason::Error => "Error",
-            EndReason::Unknown => "Unknown",
-        }
-    }
-}
-
-/// LoopMode (port of pv::LoopMode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopMode {
-    Off,
-    One,
-    All,
-}
-
-impl LoopMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            LoopMode::Off => "Off",
-            LoopMode::One => "One",
-            LoopMode::All => "All",
-        }
-    }
-}
-
-/// Minimal track info exposed by the backend (port of pv::TrackInfo).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TrackInfo {
-    pub id: i64,
-    pub kind: String,
-    pub codec: String,
-    pub width: i32,
-    pub height: i32,
-    pub fps: f64,
-    pub is_default: bool,
-    pub is_active: bool,
-}
 
 fn invalid(message: &str) -> Status {
-    Status::error(StatusCode::Invalid, message)
+    Status::error(message)
 }
 
 /// volume must be between 0 and 100.
@@ -214,19 +128,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_codes_match_source() {
-        assert!(Status::ok().is_ok());
-        assert_eq!(
-            Status::error(StatusCode::Invalid, "x").code(),
-            StatusCode::Invalid
-        );
-        assert_eq!(Status::error(StatusCode::Invalid, "x").message(), "x");
-    }
-
-    #[test]
-    fn player_error_alias() {
-        let err: PlayerError = Status::error(StatusCode::Init, "no");
-        assert!(!err.is_ok());
+    fn status_carries_its_message() {
+        assert_eq!(Status::error("x").message(), "x");
     }
 
     #[test]

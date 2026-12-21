@@ -25,6 +25,7 @@ pub struct PlaylistItem {
 }
 
 impl PlaylistItem {
+    #[cfg(test)]
     pub fn new(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),
@@ -112,10 +113,6 @@ impl Playlist {
     /// The current index in the source's `-1 = none` convention.
     pub fn current_index_i32(&self) -> i32 {
         self.current_index.map_or(-1, |index| index as i32)
-    }
-
-    pub fn current_id(&self) -> u64 {
-        self.current_id
     }
 
     pub fn current_item(&self) -> Option<&PlaylistItem> {
@@ -539,17 +536,17 @@ mod tests {
             playlist.append_item(&format!("/m/{index}.mp4"), "", None);
         }
         playlist.set_current_index(Some(2));
-        let current_id = playlist.current_id();
+        let current_id = playlist.current_id;
         playlist.insert_items(0, vec![item("/m/new.mp4")]);
         assert_eq!(playlist.current_index(), Some(3));
         playlist.remove_rows(0, 1);
         assert_eq!(playlist.current_index(), Some(2));
-        assert_eq!(playlist.current_id(), current_id);
+        assert_eq!(playlist.current_id, current_id);
         playlist.remove_rows(2, 1);
         assert_eq!(playlist.current_index(), Some(2));
         playlist.remove_rows(0, playlist.len());
         assert_eq!(playlist.current_index(), None);
-        assert_eq!(playlist.current_id(), 0);
+        assert_eq!(playlist.current_id, 0);
     }
 
     #[test]
@@ -559,7 +556,7 @@ mod tests {
             playlist.append_item(&format!("/m/{index}.mp4"), "", None);
         }
         playlist.set_current_index(Some(1));
-        let current_id = playlist.current_id();
+        let current_id = playlist.current_id;
         assert!(playlist.move_rows(3, 1, 0));
         assert_eq!(playlist.index_of_id(current_id), Some(2));
         // Dropping onto itself is rejected.
@@ -573,11 +570,11 @@ mod tests {
         playlist.append_item("/m/a.mp4", "a", None);
         playlist.append_item("/m/c.mp4", "c", None);
         playlist.set_current_index(Some(0));
-        let current_id = playlist.current_id();
+        let current_id = playlist.current_id;
         assert!(playlist.sort_items(SortMode::Name, true));
         let titles: Vec<&str> = playlist.items().iter().map(|item| item.title.as_str()).collect();
         assert_eq!(titles, ["a", "b", "c"]);
-        assert_eq!(playlist.current_id(), current_id);
+        assert_eq!(playlist.current_id, current_id);
         assert_eq!(playlist.current_index(), Some(1));
     }
 

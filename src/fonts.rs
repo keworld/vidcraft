@@ -64,6 +64,7 @@ pub fn semibold(size: f32) -> egui::FontId {
 }
 
 /// FontId helper matching PhotoCraft's `theme::medium()`.
+#[cfg(test)]
 pub fn medium(size: f32) -> egui::FontId {
     egui::FontId::new(size, FontFamily::Name(MEDIUM.into()))
 }

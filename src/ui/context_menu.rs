@@ -160,13 +160,13 @@ fn control_rows(
 ) {
     placement_submenu(ui, settings, ui_state, close);
     ui.separator();
-    let advanced = settings.get_bool("controls/advancedVisible").unwrap_or(false);
+    let advanced = settings.bool_setting("controls/advancedVisible");
     if chrome::context_row(ui, "Advanced controls", Some(advanced), false).clicked() {
         settings.set("controls/advancedVisible", !advanced);
         let _ = settings.save();
         *close = true;
     }
-    let autohide = settings.get_bool("controls/autohide").unwrap_or(true);
+    let autohide = settings.bool_setting("controls/autohide");
     if chrome::context_row(ui, "Autohide panel", Some(autohide), false).clicked() {
         settings.set("controls/autohide", !autohide);
         let _ = settings.save();

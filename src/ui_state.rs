@@ -224,12 +224,13 @@ impl UiState {
         Self { values }
     }
 
-    pub fn value(&self, id: &str) -> Option<&UiValue> {
-        self.values.get(id)
-    }
-
     pub fn bool(&self, id: &str) -> bool {
         self.values.get(id).is_some_and(UiValue::as_bool)
+    }
+
+    #[cfg(test)]
+    pub fn point(&self, id: &str) -> (i32, i32) {
+        self.values.get(id).map_or((-1, -1), UiValue::as_point)
     }
 
     pub fn int(&self, id: &str) -> i64 {
@@ -242,10 +243,6 @@ impl UiState {
 
     pub fn text(&self, id: &str) -> &str {
         self.values.get(id).map_or("", UiValue::as_text)
-    }
-
-    pub fn point(&self, id: &str) -> (i32, i32) {
-        self.values.get(id).map_or((-1, -1), UiValue::as_point)
     }
 
     /// Set a value (converted to the item's type). Returns whether it changed.
@@ -323,6 +320,7 @@ pub fn set_toolbar_preference(settings: &mut Settings, toolbar_id: &str, visible
 
 /// Effective toolbar visibility: master switch && per-toolbar preference &&
 /// not minimal && not fullscreen.
+#[cfg(test)]
 pub fn effective_toolbar_visible(state: &UiState, settings: &Settings, toolbar_id: &str) -> bool {
     state.effective_visible(TOOLBARS_VISIBLE) && toolbar_preference(settings, toolbar_id)
 }

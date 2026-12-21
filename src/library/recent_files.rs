@@ -51,10 +51,6 @@ impl RecentFiles {
         self.paths.is_empty()
     }
 
-    pub fn path_at(&self, row: usize) -> Option<&str> {
-        self.paths.get(row).map(String::as_str)
-    }
-
     /// Remember `path` as the most recent entry. Returns whether the list
     /// changed (expiring URLs and empty paths are ignored).
     pub fn add(&mut self, path: &str) -> bool {

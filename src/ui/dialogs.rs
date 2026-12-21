@@ -45,11 +45,11 @@ impl PreferencesDraft {
         Self {
             default_speed: format!(
                 "{:.2}",
-                settings.get_f64("playback/defaultSpeed").unwrap_or(1.0)
+                settings.f64_setting("playback/defaultSpeed")
             ),
-            seek_step: settings.get_int("playback/seekStep").unwrap_or(5) as i32,
-            multi_instance: settings.get_bool("multiInstance").unwrap_or(true),
-            storyboard_enabled: settings.get_bool("storyboard/enabled").unwrap_or(true),
+            seek_step: settings.int_setting("playback/seekStep") as i32,
+            multi_instance: settings.bool_setting("multiInstance"),
+            storyboard_enabled: settings.bool_setting("storyboard/enabled"),
             storyboard_threads: settings
                 .get_int("storyboard/threads")
                 .unwrap_or(1)
@@ -62,8 +62,8 @@ impl PreferencesDraft {
                 .get_bool(crate::resume::ENABLED_KEY)
                 .unwrap_or(true),
             clear_resume: false,
-            auto_scan: settings.get_bool("autoScanFolder").unwrap_or(true),
-            scan_recursive: settings.get_bool("scanRecursive").unwrap_or(false),
+            auto_scan: settings.bool_setting("autoScanFolder"),
+            scan_recursive: settings.bool_setting("scanRecursive"),
             subtitle: SubtitlePrefs::load(settings),
         }
     }
@@ -516,9 +516,9 @@ fn show_preferences(
                     settings.set("playback/defaultSpeed", speed);
                     settings.set("playback/seekStep", draft.seek_step);
                     let previous_threads =
-                        settings.get_int("storyboard/threads").unwrap_or(1);
+                        settings.int_setting("storyboard/threads");
                     let previous_storyboard_enabled =
-                        settings.get_bool("storyboard/enabled").unwrap_or(true);
+                        settings.bool_setting("storyboard/enabled");
                     settings.set("storyboard/enabled", draft.storyboard_enabled);
                     settings.set("storyboard/threads", draft.storyboard_threads);
                     if i64::from(draft.storyboard_threads) != previous_threads {

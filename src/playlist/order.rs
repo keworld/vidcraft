@@ -34,9 +34,6 @@ impl RepeatMode {
 pub enum PlaybackEndReason {
     EndOfFile,
     Manual,
-    Stop,
-    Quit,
-    Error,
 }
 
 /// Small deterministic RNG (xorshift64*) so shuffle order is reproducible
@@ -138,12 +135,6 @@ impl PlaybackOrder {
             return None;
         }
         self.synchronize_size(item_count);
-        if matches!(
-            reason,
-            PlaybackEndReason::Stop | PlaybackEndReason::Quit | PlaybackEndReason::Error
-        ) {
-            return None;
-        }
         if reason == PlaybackEndReason::EndOfFile && self.stop_after_current {
             return None;
         }
@@ -253,15 +244,6 @@ impl PlaybackOrder {
         self.has_history = true;
     }
 
-    pub fn reset(&mut self) {
-        self.shuffle_bag.clear();
-        self.history.clear();
-        self.known_item_count = -1;
-        self.shuffle_cycle_started = false;
-        self.shuffle_cycle_exhausted = false;
-        self.history_cursor = 0;
-        self.has_history = false;
-    }
 
     fn synchronize_size(&mut self, item_count: i32) {
         if self.known_item_count == item_count {
@@ -317,7 +299,6 @@ mod tests {
         assert_eq!(order.next(1, 3, PlaybackEndReason::Manual), Some(2));
         order.set_stop_after_current(true);
         assert_eq!(order.next(2, 3, PlaybackEndReason::EndOfFile), None);
-        assert_eq!(order.next(2, 3, PlaybackEndReason::Stop), None);
     }
 
     #[test]

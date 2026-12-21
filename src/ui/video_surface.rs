@@ -111,11 +111,6 @@ impl ClickGestureRecognizer {
         }
     }
 
-    pub fn cancel(&mut self) {
-        self.press_pos = None;
-        self.last_pos = None;
-        self.dragging = false;
-    }
 }
 
 impl Default for ClickGestureRecognizer {

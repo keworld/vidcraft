@@ -4,11 +4,14 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Pos2, Rect, Vec2};
+use egui::{Color32, Pos2, Rect};
+#[cfg(test)]
+use egui::Vec2;
 
 /// How far from the bottom edge the cursor reveals a hidden panel.
 pub const REVEAL_BAND: f32 = 20.0;
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
     BottomLeft,
@@ -64,6 +67,7 @@ pub fn panel_background(base: Color32, mode: PlacementMode, opacity: f32) -> Col
 }
 
 /// Compute the overlay rect inside `screen` with `padding` and an offset.
+#[cfg(test)]
 pub fn overlay_rect(
     screen: Rect,
     panel_size: Vec2,
@@ -262,6 +266,10 @@ mod tests {
         assert_eq!(tr.min, Pos2::new(688.0, 12.0));
         let center = overlay_rect(screen(), size, Placement::Center, 0.0, Vec2::ZERO);
         assert_eq!(center.center(), screen().center());
+        let br = overlay_rect(screen(), size, Placement::BottomRight, 12.0, Vec2::ZERO);
+        assert_eq!(br.min, Pos2::new(688.0, 488.0));
+        let tl = overlay_rect(screen(), size, Placement::TopLeft, 12.0, Vec2::ZERO);
+        assert_eq!(tl.min, Pos2::new(12.0, 12.0));
     }
 
     #[test]

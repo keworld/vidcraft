@@ -370,16 +370,6 @@ impl Default for VideoSubtitleState {
     }
 }
 
-impl VideoSubtitleState {
-    pub fn encode_choice(&self) -> &str {
-        match self.choice {
-            SavedChoice::None => "none",
-            SavedChoice::Off => "off",
-            SavedChoice::Track => &self.track_key,
-        }
-    }
-}
-
 pub fn decode_choice(text: &str) -> (SavedChoice, String) {
     match text.trim() {
         "" | "none" => (SavedChoice::None, String::new()),

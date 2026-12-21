@@ -11,8 +11,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use egui::TextureHandle;
 
 use super::cache::{StoredMeta, StoryboardCache};
-use super::generator::{Frame, GeneratedItem, KeyframeScanner, MAX_DECODE_THREADS};
+use super::generator::{GeneratedItem, KeyframeScanner, MAX_DECODE_THREADS};
 use super::map::Layout;
+use super::types::{Frame, Generation};
 
 /// How many scan results are consumed per poll (the UI never stalls on a
 /// burst).
@@ -22,10 +23,6 @@ const CHECKPOINT_FRAMES: usize = 64;
 /// GPU textures kept alive (LRU). The JPEG bytes stay in RAM; only the
 /// uploaded textures are bounded.
 const TEXTURE_WINDOW: usize = 128;
-
-/// Identifies one storyboard generation; stale results are ignored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Generation(pub u64);
 
 /// RAM hub of one media: the keyframe grid sorted by PTS.
 struct StoryboardBuffer {
@@ -375,11 +372,6 @@ impl StoryboardService {
         self.keyframes_complete
     }
 
-    /// Slot layout of the active media.
-    pub fn layout(&self) -> Option<Layout> {
-        self.buffer.layout()
-    }
-
     /// Whether the active storyboard belongs to `path`.
     pub fn is_current_media(&self, path: &str) -> bool {
         self.path.as_deref() == Some(path)
@@ -568,6 +560,7 @@ impl StoryboardService {
     }
 
     /// Keyframes held in RAM.
+    #[cfg(test)]
     pub fn loaded(&self) -> usize {
         self.buffer.loaded_keyframes()
     }
@@ -889,7 +882,6 @@ mod tests {
         }).unwrap();
         service.result_tx.send(GeneratedItem::KeyframesComplete {
             generation: Generation(1),
-            keyframes_ms: vec![5_000],
         }).unwrap();
         service.poll();
         assert!(service.keyframes_complete);

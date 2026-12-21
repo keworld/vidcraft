@@ -12,7 +12,6 @@ use crate::input_flow::{self, InputFacts, InputFlow};
 use crate::jobs::{JobRequest, JobResult, Jobs};
 use crate::library::folder_scan::ScanError;
 use crate::library::recent_files::{self, RecentFiles};
-use crate::notify::{NotificationCenter, Severity};
 use crate::playlist::order::{PlaybackEndReason, PlaybackOrder, RepeatMode};
 use crate::playlist::{Playlist, PlaylistItem};
 use crate::player::renderer::Renderer;
@@ -98,7 +97,6 @@ pub struct VidCraftApp {
     /// Paths forwarded by later launches in one-instance mode (empty = focus).
     forwarded_paths: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     checkables: CheckableState,
-    notifications: NotificationCenter,
     gl: Option<Arc<glow::Context>>,
     proc_address: Option<ProcAddress>,
     gesture: ClickGestureRecognizer,
@@ -140,8 +138,6 @@ pub struct VidCraftApp {
     hover_preview_image: Option<crate::storyboard::preview::HoverImage>,
     /// Fullscreen cursor auto-hide state.
     cursor_autohide: CursorAutohide,
-    /// A preload for the current file is waiting for its duration.
-    preload_pending: bool,
     /// Waiting for the exact seek before handing the screen back to the video.
     seek_handoff: Option<SeekHandoff>,
     /// Seek requested while nothing was loaded (after the video ended): it is
@@ -343,7 +339,7 @@ impl VidCraftApp {
                 .map(|width| width as f32),
         );
         // Dock width: restored at startup, saved after the drag.
-        let playlist_width = settings.get_f64("playlist/width").unwrap_or(260.0) as f32;
+        let playlist_width = settings.f64_setting("playlist/width") as f32;
         // Persistent storyboard cache (2 GiB SQLite, LRU): reopening a video
         // restores its thumbnails instead of decoding them again. Failures
         // only disable the cache, never playback.
@@ -376,7 +372,6 @@ impl VidCraftApp {
             startup_paths: Vec::new(),
             forwarded_paths: None,
             checkables,
-            notifications: NotificationCenter::new(),
             gl: None,
             proc_address: None,
             gesture: ClickGestureRecognizer::new(),
@@ -406,7 +401,6 @@ impl VidCraftApp {
             hover_preview: crate::storyboard::preview::HoverPreview::new(),
             hover_preview_image: None,
             cursor_autohide: CursorAutohide::default(),
-            preload_pending: false,
             seek_handoff: None,
             pending_seek_after_load: None,
             ab_loop: None,
@@ -489,13 +483,11 @@ impl VidCraftApp {
     }
 
     fn notify_error(&mut self, message: impl Into<String>) {
-        self.notifications
-            .push(message.into(), Severity::Error, Instant::now());
+        eprintln!("vidcraft: {}", message.into());
     }
 
     fn notify_info(&mut self, message: impl Into<String>) {
-        self.notifications
-            .push(message.into(), Severity::Info, Instant::now());
+        eprintln!("vidcraft: {}", message.into());
     }
 
     // ----- playlist playback --------------------------------------------------
@@ -635,7 +627,7 @@ impl VidCraftApp {
     }
 
     fn start_scan(&mut self, folder: String, replace: bool) {
-        let recursive = self.settings.get_bool("scanRecursive").unwrap_or(false);
+        let recursive = self.settings.bool_setting("scanRecursive");
         self.jobs.spawn(JobRequest::ScanFolder {
             folder,
             recursive,
@@ -685,7 +677,7 @@ impl VidCraftApp {
         config.default_pos = Some(ctx.content_rect().center() - size / 2.0);
         // Optional poster preview of the selected file (Dolphin's cached
         // video thumbnails, decoded locally).
-        if self.settings.get_bool("fileDialog/showPreviews").unwrap_or(true) {
+        if self.settings.bool_setting("fileDialog/showPreviews") {
             self.file_dialog.set_right_panel_width(260.0);
         } else {
             self.file_dialog.clear_right_panel_width();
@@ -980,7 +972,7 @@ impl VidCraftApp {
     }
 
     fn step_volume(&mut self, direction: i32) {
-        let step = self.settings.get_int("audio/volumeStep").unwrap_or(5) as i32;
+        let step = self.settings.int_setting("audio/volumeStep") as i32;
         let volume = (self.player.volume() + direction * step).clamp(0, 100);
         let _ = self.player.set_volume(volume);
         self.settings.set("volume", volume);
@@ -1222,7 +1214,7 @@ impl VidCraftApp {
             }
         }
         if !media.is_empty() {
-            if self.settings.get_bool("multiInstance").unwrap_or(true) {
+            if self.settings.bool_setting("multiInstance") {
                 self.open_paths(media, true);
             } else {
                 // One-window mode: keep what is playing and switch to the
@@ -1303,7 +1295,7 @@ impl VidCraftApp {
         // Hover thumbnail for the position under the pointer, resolved before
         // the bar paints: the image drawn this frame matches this frame's
         // cursor (no one-frame lag) and a click commits exactly what is shown.
-        let storyboard_enabled = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
+        let storyboard_enabled = self.settings.bool_setting("storyboard/enabled");
         let hover_time = if enabled {
             self.seek_bar.track_rect().and_then(|rect| {
                 ui.input(|input| input.pointer.hover_pos())
@@ -1463,7 +1455,7 @@ impl VidCraftApp {
     /// now. The partial storyboard is checkpointed and resumed, so this does
     /// not throw away decoded slots.
     fn restart_storyboard(&mut self) {
-        if !self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
+        if !self.settings.bool_setting("storyboard/enabled") {
             self.storyboard.reset();
             return;
         }
@@ -1532,7 +1524,7 @@ impl VidCraftApp {
     /// rest from the spec defaults (single source: SeekBarConfig).
     fn seek_config(&self) -> seek_bar::SeekBarConfig {
         seek_bar::SeekBarConfig {
-            wheel_step: self.settings.get_f64("playback/seekStep").unwrap_or(5.0),
+            wheel_step: self.settings.f64_setting("playback/seekStep"),
             drag_throttle: Duration::from_millis(
                 self.settings
                     .get_int("playback/seekThrottleMs")
@@ -1799,7 +1791,7 @@ impl VidCraftApp {
             self.current_media_path().as_deref(),
         ) {
             self.storyboard.reset();
-            self.storyboard_pending = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
+            self.storyboard_pending = self.settings.bool_setting("storyboard/enabled");
         }
     }
 
@@ -2107,11 +2099,8 @@ impl eframe::App for VidCraftApp {
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
         // request_repaint from their threads); autohide schedules its own
-        // deadline. Notifications are kept in the model but never displayed.
+        // deadline.
         self.sync_ui_state();
-        self.notifications.expire(now);
-        self.notifications
-            .set_hidden(self.checkables.minimal_mode || self.checkables.fullscreen);
 
         if let Some(renderer) = &self.renderer {
             if renderer.take_update() {
@@ -2174,7 +2163,7 @@ impl eframe::App for VidCraftApp {
         // Fullscreen transiently forces autohide; the stored preference is
         // never written and applies again on exit.
         let autohide = control_panel::effective_autohide(
-            self.settings.get_bool("controls/autohide").unwrap_or(true),
+            self.settings.bool_setting("controls/autohide"),
             self.checkables.fullscreen,
         );
         let hide_timeout = Duration::from_millis(
@@ -2322,7 +2311,7 @@ impl eframe::App for VidCraftApp {
         } else {
             None
         };
-        let storyboard_enabled = self.settings.get_bool("storyboard/enabled").unwrap_or(true);
+        let storyboard_enabled = self.settings.bool_setting("storyboard/enabled");
         self.hover_preview_image = self.hover_preview.update(
             ui.ctx(),
             now,
@@ -2652,7 +2641,7 @@ impl eframe::App for VidCraftApp {
         if !self.checkables.fullscreen {
             let outcome = dialogs::show(ui.ctx(), &mut self.dialogs, &mut self.settings);
             if outcome.preferences_applied {
-                let speed = self.settings.get_f64("playback/defaultSpeed").unwrap_or(1.0);
+                let speed = self.settings.f64_setting("playback/defaultSpeed");
                 let _ = self.player.set_speed(speed);
                 if outcome.resume_history_cleared {
                     self.resume_offer = None;
@@ -2671,7 +2660,7 @@ impl eframe::App for VidCraftApp {
                 // Apply now: reload the active storyboard with the new thread
                 // count (the cached keyframe grid is resumed, not rescanned).
                 self.storyboard.set_threads(threads);
-                if self.settings.get_bool("storyboard/enabled").unwrap_or(true) {
+                if self.settings.bool_setting("storyboard/enabled") {
                     self.restart_storyboard();
                 }
             }

@@ -46,11 +46,6 @@ pub fn set_wakeup_callback(handle: *mut c_void) {
     mpv::set_wakeup_callback(handle, Some(wakeup_callback));
 }
 
-/// Whether a wakeup has been requested since the last check.
-pub fn wakeup_pending() -> bool {
-    WAKEUP_PENDING.load(Ordering::SeqCst)
-}
-
 /// Clear the wakeup flag (call before draining, as the Qt port does).
 pub fn take_wakeup_pending() -> bool {
     WAKEUP_PENDING.swap(false, Ordering::SeqCst)

@@ -29,10 +29,6 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 /// Path of the unified database.
-pub fn default_path() -> Option<PathBuf> {
-    Some(default_dir()?.join(FILE_NAME))
-}
-
 /// Open the app's cache database, migrating the old per-feature layout first.
 /// `None` (with a log line) when it cannot be opened: playback must never
 /// depend on the cache.

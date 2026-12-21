@@ -12,15 +12,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use super::map::frame_size_for;
-use super::service::Generation;
-
-/// One decoded frame (already cropped to the video aspect), stored as a
-/// complete JPEG image: ~4-10x smaller than raw pixels in RAM. It is only
-/// decoded to RGBA when a texture is uploaded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
-    pub data: Vec<u8>,
-}
+use super::types::{Frame, Generation};
 
 /// Splits an ffmpeg MJPEG stream into complete JPEG images (SOI..EOI).
 struct JpegReader<R: std::io::BufRead> {
@@ -78,10 +70,8 @@ pub enum GeneratedItem {
         frame: Frame,
     },
     /// The scan reached EOF (or its resume watermark produced nothing).
-    KeyframesComplete {
-        generation: Generation,
-        keyframes_ms: Vec<u64>,
-    },
+    /// Every keyframe already arrived as its own `Keyframe` item.
+    KeyframesComplete { generation: Generation },
 }
 
 /// Upper bound for the configurable decoder threads (Preferences).
@@ -280,7 +270,6 @@ fn run_keyframe_scan(
     let _ = saw_any;
     let _ = results.send(GeneratedItem::KeyframesComplete {
         generation: request.generation,
-        keyframes_ms,
     });
 }
 
@@ -456,8 +445,8 @@ mod tests {
             while let Ok(item) = rx.try_recv() {
                 match item {
                     GeneratedItem::Keyframe { pts_ms, .. } => keyframes.push(pts_ms),
-                    GeneratedItem::KeyframesComplete { keyframes_ms, .. } => {
-                        complete = Some(keyframes_ms)
+                    GeneratedItem::KeyframesComplete { .. } => {
+                        complete = Some(keyframes.clone())
                     }
                 }
             }
@@ -508,21 +497,23 @@ mod tests {
             tx,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut complete = None;
+        let mut keyframes = Vec::new();
+        let mut complete = false;
         while std::time::Instant::now() < deadline {
             while let Ok(item) = rx.try_recv() {
-                if let GeneratedItem::KeyframesComplete { keyframes_ms, .. } = item {
-                    complete = Some(keyframes_ms);
+                match item {
+                    GeneratedItem::Keyframe { pts_ms, .. } => keyframes.push(pts_ms),
+                    GeneratedItem::KeyframesComplete { .. } => complete = true,
                 }
             }
-            if complete.is_some() && gen.is_finished() {
+            if complete && gen.is_finished() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         gen.cancel();
-        let complete = complete.expect("scan completed");
-        assert_eq!(complete.len(), expected, "keyframe count must match ffprobe");
+        assert!(complete, "scan completed");
+        assert_eq!(keyframes.len(), expected, "keyframe count must match ffprobe");
         let layout = Layout::for_media(30_000, Some(30_000.0 / 1_001.0));
         assert!(layout.slot_count > 0);
     }

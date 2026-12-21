@@ -40,6 +40,7 @@ pub fn trim_bounds(len: usize, min_kept: usize) -> (usize, usize) {
 
 /// Drop ~5 % of the keyframes at each end (usually logo/black) only when at
 /// least [`START_FRAMES`] keyframes remain.
+#[cfg(test)]
 pub fn trimmed(pts: &[u64]) -> &[u64] {
     let (start, end) = trim_bounds(pts.len(), START_FRAMES);
     &pts[start..end]
@@ -100,6 +101,7 @@ impl HoverPreview {
     }
 
     /// Whether any preview is running (or about to).
+    #[cfg(test)]
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
