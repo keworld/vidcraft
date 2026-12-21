@@ -1,0 +1,20 @@
+//! Tests for `src/ui/dialogs/preferences`.
+use super::*;
+
+#[test]
+fn preferences_draft_reads_settings() {
+    let mut settings = Settings::with_defaults();
+    settings.set("playback/defaultSpeed", 1.5);
+    settings.set("playback/seekStep", 5);
+    settings.set("storyboard/threads", 4);
+    settings.set("multiInstance", false);
+    settings.set("fileDialog/showPreviews", false);
+    let draft = PreferencesDraft::from_settings(&settings);
+    assert_eq!(draft.default_speed, "1.50");
+    assert_eq!(draft.seek_step, 5);
+    assert_eq!(draft.storyboard_threads, 4);
+    assert!(!draft.multi_instance);
+    assert!(!draft.show_previews);
+    assert!(draft.auto_scan);
+    assert!(!draft.scan_recursive);
+}

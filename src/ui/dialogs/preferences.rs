@@ -1,0 +1,344 @@
+//! Preferences dialog: draft, tabs, per-tab editors and the apply logic.
+
+use crate::settings::Settings;
+use crate::subtitle::SubtitlePrefs;
+
+use super::{centered, DialogOutcome, DialogsState};
+
+/// Preferences draft, edited until OK.
+#[derive(Debug, Clone)]
+pub(super) struct PreferencesDraft {
+    default_speed: String,
+    seek_step: i32,
+    multi_instance: bool,
+    storyboard_enabled: bool,
+    storyboard_threads: i32,
+    show_previews: bool,
+    resume_enabled: bool,
+    clear_resume: bool,
+    auto_scan: bool,
+    scan_recursive: bool,
+    subtitle: SubtitlePrefs,
+}
+
+impl PreferencesDraft {
+    pub(super) fn from_settings(settings: &Settings) -> Self {
+        Self {
+            default_speed: format!(
+                "{:.2}",
+                settings.f64_setting("playback/defaultSpeed")
+            ),
+            seek_step: settings.int_setting("playback/seekStep") as i32,
+            multi_instance: settings.bool_setting("multiInstance"),
+            storyboard_enabled: settings.bool_setting("storyboard/enabled"),
+            storyboard_threads: settings
+                .get_int("storyboard/threads")
+                .unwrap_or(1)
+                .clamp(1, crate::storyboard::generator::MAX_DECODE_THREADS as i64)
+                as i32,
+            show_previews: settings
+                .get_bool("fileDialog/showPreviews")
+                .unwrap_or(true),
+            resume_enabled: settings
+                .get_bool(crate::resume::ENABLED_KEY)
+                .unwrap_or(true),
+            clear_resume: false,
+            auto_scan: settings.bool_setting("autoScanFolder"),
+            scan_recursive: settings.bool_setting("scanRecursive"),
+            subtitle: SubtitlePrefs::load(settings),
+        }
+    }
+}
+
+/// Tabs of the Preferences dialog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PreferencesTab {
+    #[default]
+    Application,
+    Playback,
+    Storyboard,
+    FileFolder,
+    Subtitle,
+    Others,
+}
+
+/// One `#RRGGBB` row: text field plus an sRGB colour picker.
+fn hex_color_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(90.0)
+                .hint_text(hint),
+        );
+        let mut rgb = crate::subtitle::parse_hex_rgb(value)
+            .map(|(r, g, b)| [r, g, b])
+            .unwrap_or([0, 0, 0]);
+        if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
+            *value = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        }
+    });
+    ui.end_row();
+}
+
+pub(super) fn show_preferences(
+    ctx: &egui::Context,
+    state: &mut DialogsState,
+    settings: &mut Settings,
+    outcome: &mut DialogOutcome,
+) {
+    if !state.preferences_open {
+        return;
+    }
+    let mut open = true;
+    let mut draft = state
+        .preferences
+        .take()
+        .unwrap_or_else(|| PreferencesDraft::from_settings(settings));
+    let (mut apply, mut cancel) = (false, false);
+    let window_id = egui::Id::new(("preferences-dialog", state.preferences_window));
+    centered(egui::Window::new("Preferences").id(window_id), ctx)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            // The settings can be taller than the window on small screens:
+            // scroll them, keeping OK/Cancel fixed below.
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (PreferencesTab::Application, "Application"),
+                    (PreferencesTab::Playback, "Playback"),
+                    (PreferencesTab::Storyboard, "Storyboard"),
+                    (PreferencesTab::FileFolder, "File & Folder"),
+                    (PreferencesTab::Subtitle, "Subtitle"),
+                    (PreferencesTab::Others, "Others"),
+                ] {
+                    ui.selectable_value(&mut state.preferences_tab, tab, label);
+                }
+            });
+            ui.separator();
+            let max_height = (ctx.content_rect().height() - 170.0).max(200.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+            match state.preferences_tab {
+            PreferencesTab::Application => {
+            ui.checkbox(
+                &mut draft.multi_instance,
+                "Allow multiple windows (multi instance)",
+            );
+            if !draft.multi_instance {
+                ui.label(
+                    "One window: opening another video adds it to the playlist and plays it here.",
+                );
+            }
+            ui.label("Applies on the next launch.");
+            }
+            PreferencesTab::Playback => {
+            egui::Grid::new("preferences-playback")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Default speed:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.default_speed)
+                            .desired_width(90.0)
+                            .hint_text("e.g. 1.00"),
+                    );
+                    ui.end_row();
+                    ui.label("Seek step:");
+                    ui.add(egui::DragValue::new(&mut draft.seek_step).range(1..=600).suffix(" s"));
+                    ui.end_row();
+                });
+            ui.checkbox(&mut draft.resume_enabled, "Remember playback position");
+            if ui.button("Clear resume history").clicked() {
+                draft.clear_resume = true;
+            }
+            if draft.clear_resume {
+                ui.label("Resume history will be cleared when you press OK.");
+            }
+            }
+            PreferencesTab::Storyboard => {
+            ui.checkbox(&mut draft.storyboard_enabled, "Show storyboard thumbnails");
+            ui.horizontal(|ui| {
+                ui.label("Decode threads:");
+                egui::ComboBox::from_id_salt("storyboard-threads")
+                    .selected_text(draft.storyboard_threads.to_string())
+                    .show_ui(ui, |ui| {
+                        for threads in 1..=crate::storyboard::generator::MAX_DECODE_THREADS {
+                            ui.selectable_value(
+                                &mut draft.storyboard_threads,
+                                threads as i32,
+                                threads.to_string(),
+                            );
+                        }
+                    });
+                ui.label("(applies immediately)");
+            });
+            ui.label("Disabling stops storyboard decoding and frees storyboard RAM/VRAM.");
+            }
+            PreferencesTab::FileFolder => {
+            ui.checkbox(
+                &mut draft.show_previews,
+                "Show video previews in the open dialog",
+            );
+            ui.separator();
+            ui.heading("Folder Scan");
+            ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
+            ui.checkbox(&mut draft.scan_recursive, "Recursive folder scan");
+            }
+            PreferencesTab::Subtitle => {
+            egui::Grid::new("preferences-subtitle")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Preferred languages:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.subtitle.languages)
+                            .desired_width(150.0)
+                            .hint_text("vi,en"),
+                    );
+                    ui.end_row();
+                    ui.label("Font:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.subtitle.font)
+                            .desired_width(150.0)
+                            .hint_text("system default"),
+                    );
+                    ui.end_row();
+                    ui.label("Font size:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.font_size_percent)
+                            .range(2.0..=12.0)
+                            .suffix(" %"),
+                    );
+                    ui.end_row();
+                    hex_color_row(ui, "Text color:", &mut draft.subtitle.text_color, "#FFFFFF");
+                    ui.label("Outline:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.outline_px)
+                            .range(0.0..=6.0)
+                            .suffix(" px"),
+                    );
+                    ui.end_row();
+                    hex_color_row(ui, "Outline color:", &mut draft.subtitle.outline_color, "#000000");
+                    ui.label("Background opacity:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.background_opacity)
+                            .range(0..=100)
+                            .suffix(" %"),
+                    );
+                    ui.end_row();
+                    ui.label("Bottom margin:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.subtitle.bottom_margin_percent)
+                            .range(0.0..=40.0)
+                            .suffix(" %"),
+                    );
+                    ui.end_row();
+                    ui.label("Encoding fallback:");
+                    egui::ComboBox::from_id_salt("subtitle-encoding")
+                        .selected_text(crate::subtitle::encoding_label(
+                            &draft.subtitle.fallback_encoding,
+                        ))
+                        .show_ui(ui, |ui| {
+                            for (id, label) in crate::subtitle::ENCODINGS
+                                .iter()
+                                .filter(|(id, _)| *id != "auto")
+                            {
+                                ui.selectable_value(
+                                    &mut draft.subtitle.fallback_encoding,
+                                    (*id).to_string(),
+                                    *label,
+                                );
+                            }
+                        });
+                    ui.end_row();
+                });
+            ui.checkbox(&mut draft.subtitle.sdh, "Prefer SDH/CC tracks");
+            ui.checkbox(
+                &mut draft.subtitle.override_ass_style,
+                "Override ASS/SSA style",
+            );
+            }
+            PreferencesTab::Others => {
+                ui.label(
+                    egui::RichText::new("No other settings yet.")
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+            }
+            if let Some(error) = &state.preferences_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    apply = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if apply {
+        match draft.default_speed.trim().parse::<f64>() {
+            Ok(speed) if speed > 0.0 && speed <= 4.0 => {
+                if crate::subtitle::parse_hex_rgb(&draft.subtitle.text_color).is_none() {
+                    state.preferences_error =
+                        Some("Subtitle text color must be #RRGGBB.".to_string());
+                    state.preferences = Some(draft);
+                } else if crate::subtitle::parse_hex_rgb(&draft.subtitle.outline_color).is_none() {
+                    state.preferences_error =
+                        Some("Subtitle outline color must be #RRGGBB.".to_string());
+                    state.preferences = Some(draft);
+                } else {
+                    settings.set("multiInstance", draft.multi_instance);
+                    settings.set("playback/defaultSpeed", speed);
+                    settings.set("playback/seekStep", draft.seek_step);
+                    let previous_threads =
+                        settings.int_setting("storyboard/threads");
+                    let previous_storyboard_enabled =
+                        settings.bool_setting("storyboard/enabled");
+                    settings.set("storyboard/enabled", draft.storyboard_enabled);
+                    settings.set("storyboard/threads", draft.storyboard_threads);
+                    if i64::from(draft.storyboard_threads) != previous_threads {
+                        outcome.storyboard_threads = Some(draft.storyboard_threads as usize);
+                    }
+                    if draft.storyboard_enabled != previous_storyboard_enabled {
+                        outcome.storyboard_enabled = Some(draft.storyboard_enabled);
+                    }
+                    settings.set(crate::resume::ENABLED_KEY, draft.resume_enabled);
+                    if draft.clear_resume {
+                        crate::resume::clear_all(settings);
+                        outcome.resume_history_cleared = true;
+                    }
+                    settings.set("fileDialog/showPreviews", draft.show_previews);
+                    settings.set("autoScanFolder", draft.auto_scan);
+                    settings.set("scanRecursive", draft.scan_recursive);
+                    draft.subtitle.save(settings);
+                    let _ = settings.save();
+                    state.preferences_open = false;
+                    state.preferences_error = None;
+                    outcome.preferences_applied = true;
+                }
+            }
+            _ => {
+                state.preferences_error =
+                    Some("Default speed must be a number between 0.25 and 4.0.".to_string());
+                state.preferences = Some(draft);
+            }
+        }
+    } else if cancel || !open {
+        state.preferences_open = false;
+        state.preferences_error = None;
+    } else {
+        state.preferences = Some(draft);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/ui/dialogs/preferences.rs"]
+mod tests;
