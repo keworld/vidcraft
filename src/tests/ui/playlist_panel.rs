@@ -1,4 +1,9 @@
 //! Tests for `src/ui/playlist_panel`.
+use super::grid::{
+    image_height, remove_button_rect, CAPTION_HEIGHT, CELL_ZOOM_STEP, DEFAULT_CELL_WIDTH,
+    IMAGE_ASPECT, MAX_CELL_WIDTH,
+    MIN_CELL_WIDTH, PREVIEW_PERSIST_DELAY,
+};
 use super::*;
 
 #[test]
