@@ -191,6 +191,9 @@ pub struct StoryboardService {
     /// Decoder threads for the ffmpeg child (Preferences; 1 = default).
     threads: usize,
     phase: Phase,
+    /// This instance owns the playing media: its cache entry is pinned so
+    /// eviction can never remove it while it is in use.
+    pin_active_media: bool,
 }
 
 impl Default for StoryboardService {
@@ -218,6 +221,7 @@ impl StoryboardService {
             path: None,
             threads: 1,
             phase: Phase::Idle,
+            pin_active_media: false,
         }
     }
 
@@ -229,6 +233,13 @@ impl StoryboardService {
     /// leave it off (they must not touch the user's cache).
     pub fn set_cache(&mut self, cache: Option<StoryboardCache>) {
         self.cache = cache;
+    }
+
+    /// Mark this instance as the playing media's: its cache entry stays
+    /// pinned (never evicted) until the media closes. Only the main instance
+    /// should set this; preview instances must stay evictable.
+    pub fn set_pins_active_media(&mut self, pins: bool) {
+        self.pin_active_media = pins;
     }
 
     /// (Re)start the keyframe grid for a media. The previous scan is
@@ -269,6 +280,15 @@ impl StoryboardService {
     pub fn set_media_layout(&mut self, path: &str, media_key: &str, layout: Layout) {
         self.drain_results(usize::MAX);
         self.checkpoint();
+        if self.pin_active_media {
+            if let Some(cache) = self.cache.as_ref() {
+                if let Some(old) = self.buffer.media_key() {
+                    if old != media_key {
+                        cache.unpin(old);
+                    }
+                }
+            }
+        }
         self.scanner = None;
         self.pending_keyframes.clear();
         self.keyframes_complete = false;
@@ -278,6 +298,11 @@ impl StoryboardService {
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = Generation(self.next_generation);
         self.buffer.reset(media_key.to_string(), layout, generation);
+        if self.pin_active_media {
+            if let Some(cache) = self.cache.as_ref() {
+                cache.pin(media_key);
+            }
+        }
         self.textures.clear();
         self.texture_order.clear();
         while self.results.try_recv().is_ok() {}
@@ -353,16 +378,6 @@ impl StoryboardService {
     /// Whether the active storyboard belongs to `path`.
     pub fn is_current_media(&self, path: &str) -> bool {
         self.path.as_deref() == Some(path)
-    }
-
-    /// Keep the active media the most recently used cache entry.
-    pub fn mark_cache_used(&mut self) {
-        let Some(cache) = self.cache.as_mut() else {
-            return;
-        };
-        if let Some(key) = self.buffer.media_key() {
-            cache.mark_used(key);
-        }
     }
 
     fn start_scan(&mut self, generation: Generation, path: &str) {
@@ -561,6 +576,13 @@ impl StoryboardService {
     /// changes or the feature is turned off.
     pub fn reset(&mut self) {
         self.scanner = None; // Drop cancels + joins the thread.
+        if self.pin_active_media {
+            if let Some(cache) = self.cache.as_ref() {
+                if let Some(key) = self.buffer.media_key() {
+                    cache.unpin(key);
+                }
+            }
+        }
         self.pending_keyframes.clear();
         self.buffer = StoryboardBuffer::new();
         self.textures.clear();
@@ -586,6 +608,13 @@ impl Drop for StoryboardService {
         // latest progress is persisted on shutdown.
         self.drain_results(usize::MAX);
         self.checkpoint();
+        if self.pin_active_media {
+            if let Some(cache) = self.cache.as_ref() {
+                if let Some(key) = self.buffer.media_key() {
+                    cache.unpin(key);
+                }
+            }
+        }
     }
 }
 
@@ -750,6 +779,29 @@ mod tests {
         service.phase = Phase::Done;
         service.scanned_to_ms = layout.duration_ms;
         assert_eq!(service.lookup(&ctx, 20.0).map(|hit| hit.time), Some(15.0));
+    }
+
+    #[test]
+    fn active_media_is_pinned_in_the_cache_until_reset() {
+        let dir = std::env::temp_dir().join(format!("vidcraft-storyboard-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("cache.db");
+        let mut service = StoryboardService::new();
+        service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+        service.set_pins_active_media(true);
+        // No real media needed: the scan child fails its probe and exits.
+        service.set_media("/nonexistent/movie.mp4", "0123456789abcdef", 1_000, Some(30.0));
+        {
+            let cache = StoryboardCache::open(&cache_path, 1024 * 1024).expect("cache reopen");
+            assert!(cache.is_pinned("0123456789abcdef"), "active media must be pinned");
+        }
+        service.reset();
+        {
+            let cache = StoryboardCache::open(&cache_path, 1024 * 1024).expect("cache reopen");
+            assert!(!cache.is_pinned("0123456789abcdef"), "reset must unpin");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

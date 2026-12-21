@@ -138,9 +138,6 @@ pub struct VidCraftApp {
     hover_preview: crate::storyboard::preview::HoverPreview,
     /// Image produced by the hover preview, drawn on the next frame.
     hover_preview_image: Option<crate::storyboard::preview::HoverImage>,
-    /// The playing media is touched in the cache LRU periodically so previews
-    /// of other files can never evict it as "oldest".
-    last_storyboard_touch: Instant,
     /// Fullscreen cursor auto-hide state.
     cursor_autohide: CursorAutohide,
     /// A preload for the current file is waiting for its duration.
@@ -357,6 +354,9 @@ impl VidCraftApp {
             .unwrap_or(1)
             .max(1) as usize;
         storyboard.set_threads(storyboard_threads);
+        // The playing media's cache entry is pinned: eviction can never
+        // remove it while it is in use.
+        storyboard.set_pins_active_media(true);
 
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
@@ -405,7 +405,6 @@ impl VidCraftApp {
             storyboard_pending: false,
             hover_preview: crate::storyboard::preview::HoverPreview::new(),
             hover_preview_image: None,
-            last_storyboard_touch: Instant::now(),
             cursor_autohide: CursorAutohide::default(),
             preload_pending: false,
             seek_handoff: None,
@@ -2050,14 +2049,6 @@ impl eframe::App for VidCraftApp {
         let poll_started = Instant::now();
         self.storyboard.poll();
         self.preview_storyboard.poll();
-        // Keep the playing media the newest LRU entry: previews of other
-        // files must never evict it as "oldest last used".
-        if now.saturating_duration_since(self.last_storyboard_touch)
-            >= std::time::Duration::from_secs(60)
-        {
-            self.last_storyboard_touch = now;
-            self.storyboard.mark_cache_used();
-        }
         let poll_us = poll_started.elapsed().as_micros();
         let mut events_time = events_start.elapsed();
         if std::env::var_os("PV_PLAYLIST_PROBE").is_some() {

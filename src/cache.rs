@@ -130,7 +130,12 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             PRIMARY KEY (key, pts_ms)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS storyboard_keyframes_key
-            ON storyboard_keyframes(key);",
+            ON storyboard_keyframes(key);
+        -- Storyboards in use right now: eviction never removes a pinned key.
+        CREATE TABLE IF NOT EXISTS storyboard_pins (
+            key TEXT PRIMARY KEY,
+            pinned_at INTEGER NOT NULL
+        );",
     )
     .map_err(|error| format!("create schema: {error}"))?;
     conn.pragma_update(None, "user_version", FORMAT_VERSION)

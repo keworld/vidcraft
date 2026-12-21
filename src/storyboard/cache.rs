@@ -24,6 +24,9 @@ pub const DEFAULT_BUDGET_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 /// A thumbnail is a fifth of the video, so even 8K stays far below this.
 /// Anything larger is corrupt and is never read.
 const MAX_FRAME_BYTES: i64 = 1024 * 1024;
+/// Pins left behind by a crashed instance stop protecting their entry after
+/// a week (a running instance re-pins whenever it opens a media).
+const PIN_LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Layout fields stored next to the keyframes, compared on every load.
 struct StoredMetadata {
@@ -162,12 +165,34 @@ impl StoryboardCache {
         })
     }
 
-    /// Refresh the LRU stamp: the active media must never age into the
-    /// eviction victim while the user browses other previews.
-    pub fn mark_used(&self, key: &str) {
+    /// Pin the storyboard in use right now: eviction never removes it, no
+    /// matter how many other previews are written meanwhile.
+    pub fn pin(&self, key: &str) {
         if is_valid_key(key) {
-            let _ = self.touch(key);
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO storyboard_pins (key, pinned_at) VALUES (?1, ?2)",
+                params![key, now_ms()],
+            );
         }
+    }
+
+    /// The active storyboard ended (media closed): allow eviction again.
+    pub fn unpin(&self, key: &str) {
+        if is_valid_key(key) {
+            let _ = self.conn.execute("DELETE FROM storyboard_pins WHERE key = ?1", [key]);
+        }
+    }
+
+    /// Whether `key` is currently pinned (diagnostics/tests).
+    pub fn is_pinned(&self, key: &str) -> bool {
+        self.conn
+            .query_row("SELECT 1 FROM storyboard_pins WHERE key = ?1", [key], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     fn metadata(&self, key: &str) -> Result<Option<StoredMetadata>, String> {
@@ -351,12 +376,19 @@ impl StoryboardCache {
     /// Delete the least recently used storyboards until the stored JPEG
     /// bytes fit the budget.
     fn evict(&mut self) -> Result<(), String> {
+        // Pins of crashed instances expire after a week; a live instance
+        // re-pins its active storyboard every time it opens a media.
+        let _ = self.conn.execute(
+            "DELETE FROM storyboard_pins WHERE pinned_at < ?1",
+            [now_ms() - PIN_LIFETIME_MS],
+        );
         let mut total = self.total_bytes()?;
         while total > self.budget_bytes {
             let victim = self
                 .conn
                 .query_row(
                     "SELECT key, bytes FROM storyboards
+                     WHERE key NOT IN (SELECT key FROM storyboard_pins)
                      ORDER BY last_used ASC, key ASC LIMIT 1",
                     [],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
@@ -594,6 +626,37 @@ mod tests {
             .unwrap();
         assert!(cache.load("bbbbbbbbbbbbbbbb", layout).is_some());
         assert!(cache.load("aaaaaaaaaaaaaaaa", layout).is_none(), "oldest evicted");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn pinned_storyboard_is_never_evicted() {
+        let path = temp_db("pin");
+        // Room for one 6-byte frame only.
+        let mut cache = StoryboardCache::open(&path, 8).unwrap();
+        let layout = layout(10);
+        let a = frame(1);
+        cache
+            .checkpoint("aaaaaaaaaaaaaaaa", layout, (64, 36), &[(0, &a)], &meta(vec![0], true, 1000))
+            .unwrap();
+        cache.pin("aaaaaaaaaaaaaaaa");
+        assert!(cache.is_pinned("aaaaaaaaaaaaaaaa"));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = frame(2);
+        cache
+            .checkpoint("bbbbbbbbbbbbbbbb", layout, (64, 36), &[(0, &b)], &meta(vec![0], true, 1000))
+            .unwrap();
+        // The pinned (oldest) entry survives; the new one is the only victim.
+        assert!(cache.load("aaaaaaaaaaaaaaaa", layout).is_some(), "pinned entry must survive");
+        assert!(cache.load("bbbbbbbbbbbbbbbb", layout).is_none());
+        // Once unpinned it is evictable again.
+        cache.unpin("aaaaaaaaaaaaaaaa");
+        assert!(!cache.is_pinned("aaaaaaaaaaaaaaaa"));
+        let c = frame(3);
+        cache
+            .checkpoint("cccccccccccccccc", layout, (64, 36), &[(0, &c)], &meta(vec![0], true, 1000))
+            .unwrap();
+        assert!(cache.load("aaaaaaaaaaaaaaaa", layout).is_none(), "unpinned oldest is evicted");
         cleanup(&path);
     }
 
