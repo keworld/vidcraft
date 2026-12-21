@@ -1,4 +1,10 @@
 //! Tests for `src/storyboard/service`.
+use crate::storyboard::cache::StoredMeta;
+use crate::storyboard::types::Frame;
+
+use super::buffer::StoryboardBuffer;
+use super::persist::{cleanup_paths, legacy_cache_paths};
+use super::textures::{jpeg_to_rgba, TEXTURE_WINDOW};
 use super::*;
 
 /// 16x9 solid red JPEG (q5), generated once with ffmpeg.

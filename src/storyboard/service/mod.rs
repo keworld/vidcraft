@@ -4,158 +4,33 @@
 //! Flow: `cache -> RAM -> GUI` and `scanner -> RAM`. The GUI never reads the
 //! cache, and the service never decodes dense slots: every image shown is a
 //! keyframe JPEG with its own PTS.
+//!
+//! Split by responsibility: [`buffer`] (RAM keyframe grid), [`textures`]
+//! (bounded GPU texture window and JPEG decode) and [`persist`] (cache
+//! checkpoint/restore); this module owns the scan lifecycle and the lookup.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use egui::TextureHandle;
-
-use super::cache::{StoredMeta, StoryboardCache};
+use super::cache::StoryboardCache;
 use super::generator::{GeneratedItem, KeyframeScanner, MAX_DECODE_THREADS};
 use super::map::Layout;
-use super::types::{Frame, Generation};
+use super::types::Generation;
+
+mod buffer;
+mod persist;
+mod textures;
+
+use buffer::StoryboardBuffer;
+use textures::TextureWindow;
+
+pub use persist::cleanup_legacy_cache;
+pub use textures::ThumbnailHit;
 
 /// How many scan results are consumed per poll (the UI never stalls on a
 /// burst).
 const RESULT_BUDGET: usize = 64;
 /// Checkpoint after this many new keyframes (resume safety).
 const CHECKPOINT_FRAMES: usize = 64;
-/// GPU textures kept alive (LRU). The JPEG bytes stay in RAM; only the
-/// uploaded textures are bounded.
-const TEXTURE_WINDOW: usize = 128;
-
-/// RAM hub of one media: the keyframe grid sorted by PTS.
-struct StoryboardBuffer {
-    media_key: Option<String>,
-    layout: Option<Layout>,
-    generation: Generation,
-    frame_size: Option<(usize, usize)>,
-    keyframes: Vec<(u64, Frame)>,
-}
-
-impl Default for StoryboardBuffer {
-    fn default() -> Self {
-        Self {
-            media_key: None,
-            layout: None,
-            generation: Generation(0),
-            frame_size: None,
-            keyframes: Vec::new(),
-        }
-    }
-}
-
-impl StoryboardBuffer {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    /// Start a new media/generation, dropping every frame.
-    fn reset(&mut self, media_key: String, layout: Layout, generation: Generation) {
-        self.media_key = Some(media_key);
-        self.layout = Some(layout);
-        self.generation = generation;
-        self.frame_size = None;
-        self.keyframes.clear();
-    }
-
-    fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    fn media_key(&self) -> Option<&str> {
-        self.media_key.as_deref()
-    }
-
-    fn layout(&self) -> Option<Layout> {
-        self.layout
-    }
-
-    /// Frame pixel size of this media (all its frames share it).
-    fn frame_size(&self) -> Option<(usize, usize)> {
-        self.frame_size
-    }
-
-    /// Store one keyframe JPEG (PTS ms). Sorted and unique by PTS; `false`
-    /// when the generation is stale or the PTS already exists.
-    fn store_keyframe(
-        &mut self,
-        generation: Generation,
-        pts_ms: u64,
-        width: usize,
-        height: usize,
-        frame: Frame,
-    ) -> bool {
-        if generation != self.generation {
-            return false;
-        }
-        match self.keyframes.binary_search_by_key(&pts_ms, |(pts, _)| *pts) {
-            Ok(_) => false,
-            Err(index) => {
-                self.keyframes.insert(index, (pts_ms, frame));
-                self.frame_size = Some((width, height));
-                true
-            }
-        }
-    }
-
-    fn keyframes(&self) -> &[(u64, Frame)] {
-        &self.keyframes
-    }
-
-    fn loaded_keyframes(&self) -> usize {
-        self.keyframes.len()
-    }
-
-    fn frame_at(&self, pts_ms: u64) -> Option<&Frame> {
-        let index = self
-            .keyframes
-            .binary_search_by_key(&pts_ms, |(pts, _)| *pts)
-            .ok()?;
-        Some(&self.keyframes[index].1)
-    }
-
-    fn last_pts(&self) -> Option<u64> {
-        self.keyframes.last().map(|(pts, _)| *pts)
-    }
-
-    /// Keyframe PTS nearest to `time_ms` (tie prefers the earlier one).
-    fn nearest_keyframe(&self, time_ms: u64) -> Option<u64> {
-        if self.keyframes.is_empty() {
-            return None;
-        }
-        let index = match self
-            .keyframes
-            .binary_search_by_key(&time_ms, |(pts, _)| *pts)
-        {
-            Ok(index) => index,
-            Err(0) => 0,
-            Err(index) if index >= self.keyframes.len() => self.keyframes.len() - 1,
-            Err(index) => {
-                let before = self.keyframes[index - 1].0;
-                let after = self.keyframes[index].0;
-                if time_ms - before <= after - time_ms {
-                    index - 1
-                } else {
-                    index
-                }
-            }
-        };
-        Some(self.keyframes[index].0)
-    }
-}
-
-/// One hover hit: the exact time of the shown keyframe and its texture.
-#[derive(Clone)]
-pub struct ThumbnailHit {
-    pub time: f64,
-    pub texture: TextureHandle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum TextureKey {
-    Keyframe(u64),
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -174,8 +49,7 @@ pub struct StoryboardService {
     results: Receiver<GeneratedItem>,
     result_tx: Sender<GeneratedItem>,
     next_generation: u64,
-    textures: HashMap<TextureKey, TextureHandle>,
-    texture_order: VecDeque<TextureKey>,
+    textures: TextureWindow,
     cache: Option<StoryboardCache>,
     /// Keyframes stored since the last cache checkpoint (resume safety).
     pending_keyframes: Vec<u64>,
@@ -208,8 +82,7 @@ impl StoryboardService {
             results,
             result_tx,
             next_generation: 0,
-            textures: HashMap::new(),
-            texture_order: VecDeque::new(),
+            textures: TextureWindow::new(),
             cache: None,
             pending_keyframes: Vec::new(),
             keyframes_complete: false,
@@ -301,24 +174,13 @@ impl StoryboardService {
             }
         }
         self.textures.clear();
-        self.texture_order.clear();
         while self.results.try_recv().is_ok() {}
 
-        if let Some(cached) = self
-            .cache
-            .as_mut()
-            .and_then(|cache| cache.load(media_key, layout))
+        if let Some(restored) =
+            persist::restore(&mut self.cache, &mut self.buffer, media_key, layout, generation)
         {
-            let (thumb_w, thumb_h) = cached.thumb;
-            for (pts_ms, frame) in cached.keyframes {
-                self.buffer
-                    .store_keyframe(generation, pts_ms, thumb_w, thumb_h, frame);
-            }
-            self.keyframes_complete = cached.meta.keyframes_complete;
-            self.scanned_to_ms = cached
-                .meta
-                .keyframes_scanned_to_ms
-                .max(self.buffer.last_pts().unwrap_or(0));
+            self.keyframes_complete = restored.complete;
+            self.scanned_to_ms = restored.scanned_to_ms;
             if self.keyframes_complete {
                 // The whole grid is in RAM: no child at all.
                 self.phase = Phase::Done;
@@ -459,106 +321,6 @@ impl StoryboardService {
         }
     }
 
-    /// Persist the keyframes stored since the last checkpoint plus the
-    /// metadata/watermark.
-    fn checkpoint(&mut self) {
-        if self.pending_keyframes.is_empty() && !self.dirty {
-            return;
-        }
-        let Some(cache) = self.cache.as_mut() else {
-            self.pending_keyframes.clear();
-            return;
-        };
-        let (Some(layout), Some(key), Some(thumb)) = (
-            self.buffer.layout(),
-            self.buffer.media_key(),
-            self.buffer.frame_size(),
-        ) else {
-            return;
-        };
-        let meta = StoredMeta {
-            keyframes: self.buffer.keyframes().iter().map(|(pts, _)| *pts).collect(),
-            keyframes_complete: self.keyframes_complete,
-            keyframes_scanned_to_ms: self.scanned_to_ms,
-        };
-        let pending: Vec<(u64, &Frame)> = self
-            .pending_keyframes
-            .iter()
-            .filter_map(|pts| self.buffer.frame_at(*pts).map(|frame| (*pts, frame)))
-            .collect();
-        match cache.checkpoint(key, layout, thumb, &pending, &meta) {
-            Ok(()) => {
-                self.pending_keyframes.clear();
-                self.dirty = false;
-            }
-            Err(error) => {
-                eprintln!("vidcraft: storyboard cache checkpoint failed: {error}");
-                self.pending_keyframes.clear();
-            }
-        }
-    }
-
-    /// Hover lookup: the keyframe nearest to `time_s`, as a RAM hit plus an
-    /// on-demand texture upload. Never decodes and never reads the cache.
-    pub fn lookup(&mut self, ctx: &egui::Context, time_s: f64) -> Option<ThumbnailHit> {
-        let _layout = self.buffer.layout()?;
-        let target_ms = (time_s.max(0.0) * 1000.0).round() as u64;
-        // While the scan runs, do not chase its moving frontier: positions
-        // beyond the watermark have no known nearest keyframe yet, and the
-        // last scanned one would keep changing under a still cursor. Show no
-        // image there (the tooltip stays at the cursor time) until the scan
-        // reaches it.
-        if self.phase == Phase::Scan && !self.keyframes_complete && target_ms > self.scanned_to_ms {
-            return None;
-        }
-        let pts_ms = self.buffer.nearest_keyframe(target_ms)?;
-        let texture = self.texture_for_keyframe(ctx, pts_ms)?;
-        Some(ThumbnailHit {
-            time: pts_ms as f64 / 1000.0,
-            texture,
-        })
-    }
-
-    fn texture_for_keyframe(
-        &mut self,
-        ctx: &egui::Context,
-        pts_ms: u64,
-    ) -> Option<TextureHandle> {
-        let key = TextureKey::Keyframe(pts_ms);
-        if let Some(texture) = self.textures.get(&key) {
-            let texture = texture.clone();
-            self.touch(key);
-            return Some(texture);
-        }
-        let data = &self.buffer.frame_at(pts_ms)?.data;
-        let (width, height, rgba) = jpeg_to_rgba(data)?;
-        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-        let texture = ctx.load_texture(
-            format!("storyboard-kf-{pts_ms}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        );
-        self.insert_texture(key, texture.clone());
-        Some(texture)
-    }
-
-    fn insert_texture(&mut self, key: TextureKey, texture: TextureHandle) {
-        self.textures.insert(key, texture);
-        self.texture_order.push_back(key);
-        while self.texture_order.len() > TEXTURE_WINDOW {
-            if let Some(oldest) = self.texture_order.pop_front() {
-                self.textures.remove(&oldest);
-            }
-        }
-    }
-
-    fn touch(&mut self, key: TextureKey) {
-        if let Some(index) = self.texture_order.iter().position(|entry| *entry == key) {
-            self.texture_order.remove(index);
-        }
-        self.texture_order.push_back(key);
-    }
-
     /// Identity of the media the current storyboard belongs to, if any.
     pub fn media_key(&self) -> Option<&str> {
         self.buffer.media_key()
@@ -578,7 +340,6 @@ impl StoryboardService {
         self.pending_keyframes.clear();
         self.buffer = StoryboardBuffer::new();
         self.textures.clear();
-        self.texture_order.clear();
         self.keyframes_complete = false;
         self.scanned_to_ms = 0;
         self.dirty = false;
@@ -610,61 +371,6 @@ impl Drop for StoryboardService {
     }
 }
 
-/// Decode a stored JPEG frame to RGBA for the GPU. Returns the frame size.
-pub fn jpeg_to_rgba(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));
-    let rgb = decoder.decode().ok()?;
-    let info = decoder.info()?;
-    let (width, height) = (info.width as usize, info.height as usize);
-    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for pixel in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-    }
-    Some((width, height, rgba))
-}
-
-/// Directories the legacy thumbnail pipeline could have created (exact
-/// allowlist: nothing else is ever deleted).
-pub fn legacy_cache_paths(
-    xdg_cache: Option<&std::path::Path>,
-    home: Option<&std::path::Path>,
-    temp: &std::path::Path,
-) -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(dir) = xdg_cache {
-        paths.push(dir.join("VidCraft").join("thumbnails"));
-    }
-    if let Some(dir) = home {
-        paths.push(dir.join(".cache").join("VidCraft").join("thumbnails"));
-    }
-    paths.push(temp.join("VidCraft-thumbnails"));
-    paths.dedup();
-    paths
-}
-
-/// Delete the given legacy cache directories; returns those actually removed.
-pub fn cleanup_paths(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
-    let mut removed = Vec::new();
-    for path in paths {
-        if path.is_dir() && std::fs::remove_dir_all(path).is_ok() {
-            removed.push(path.clone());
-        }
-    }
-    removed
-}
-
-/// One-time removal of the legacy on-disk thumbnail cache at startup.
-pub fn cleanup_legacy_cache() {
-    let xdg = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from);
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let temp = std::env::temp_dir();
-    let paths = legacy_cache_paths(xdg.as_deref(), home.as_deref(), &temp);
-    let _ = cleanup_paths(&paths);
-}
-
 #[cfg(test)]
-#[path = "../tests/storyboard/service.rs"]
+#[path = "../../tests/storyboard/service.rs"]
 mod tests;
