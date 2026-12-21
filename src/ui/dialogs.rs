@@ -69,10 +69,23 @@ impl PreferencesDraft {
     }
 }
 
+/// Tabs of the Preferences dialog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PreferencesTab {
+    #[default]
+    Application,
+    Playback,
+    Storyboard,
+    FileFolder,
+    Subtitle,
+    Others,
+}
+
 /// Dialog state kept by the app.
 #[derive(Debug, Default)]
 pub struct DialogsState {
     pub preferences_open: bool,
+    preferences_tab: PreferencesTab,
     preferences: Option<PreferencesDraft>,
     preferences_error: Option<String>,
     pub shortcuts_open: bool,
@@ -84,6 +97,8 @@ pub struct DialogsState {
     open_url_error: Option<String>,
     /// Search text of the Keyboard Shortcuts editor.
     shortcut_filter: String,
+    /// Category tab shown in the Keyboard Shortcuts editor.
+    shortcut_tab: String,
     customize_toolbar_open: bool,
     about_open: bool,
     /// Window id generations, bumped on every opening. egui remembers a
@@ -116,6 +131,13 @@ pub fn open_preferences(state: &mut DialogsState, settings: &Settings) {
 }
 
 pub fn open_shortcuts(state: &mut DialogsState) {
+    if state.shortcut_tab.is_empty() {
+        state.shortcut_tab = shortcut_categories()
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .to_string();
+    }
     state.shortcuts_open = true;
     state.recording = None;
     state.shortcuts_error = None;
@@ -300,11 +322,25 @@ fn show_preferences(
         .show(ctx, |ui| {
             // The settings can be taller than the window on small screens:
             // scroll them, keeping OK/Cancel fixed below.
-            let max_height = (ctx.content_rect().height() - 140.0).max(200.0);
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (PreferencesTab::Application, "Application"),
+                    (PreferencesTab::Playback, "Playback"),
+                    (PreferencesTab::Storyboard, "Storyboard"),
+                    (PreferencesTab::FileFolder, "File & Folder"),
+                    (PreferencesTab::Subtitle, "Subtitle"),
+                    (PreferencesTab::Others, "Others"),
+                ] {
+                    ui.selectable_value(&mut state.preferences_tab, tab, label);
+                }
+            });
+            ui.separator();
+            let max_height = (ctx.content_rect().height() - 170.0).max(200.0);
             egui::ScrollArea::vertical()
                 .max_height(max_height)
                 .show(ui, |ui| {
-            ui.heading("Application");
+            match state.preferences_tab {
+            PreferencesTab::Application => {
             ui.checkbox(
                 &mut draft.multi_instance,
                 "Allow multiple windows (multi instance)",
@@ -315,8 +351,8 @@ fn show_preferences(
                 );
             }
             ui.label("Applies on the next launch.");
-            ui.separator();
-            ui.heading("Playback");
+            }
+            PreferencesTab::Playback => {
             egui::Grid::new("preferences-playback")
                 .num_columns(2)
                 .spacing([12.0, 6.0])
@@ -339,8 +375,8 @@ fn show_preferences(
             if draft.clear_resume {
                 ui.label("Resume history will be cleared when you press OK.");
             }
-            ui.separator();
-            ui.heading("Storyboard");
+            }
+            PreferencesTab::Storyboard => {
             ui.checkbox(&mut draft.storyboard_enabled, "Show storyboard thumbnails");
             ui.horizontal(|ui| {
                 ui.label("Decode threads:");
@@ -358,8 +394,8 @@ fn show_preferences(
                 ui.label("(applies immediately)");
             });
             ui.label("Disabling stops storyboard decoding and frees storyboard RAM/VRAM.");
-            ui.separator();
-            ui.heading("File Dialog");
+            }
+            PreferencesTab::FileFolder => {
             ui.checkbox(
                 &mut draft.show_previews,
                 "Show video previews in the open dialog",
@@ -368,8 +404,8 @@ fn show_preferences(
             ui.heading("Folder Scan");
             ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
             ui.checkbox(&mut draft.scan_recursive, "Recursive folder scan");
-            ui.separator();
-            ui.heading("Subtitle");
+            }
+            PreferencesTab::Subtitle => {
             egui::Grid::new("preferences-subtitle")
                 .num_columns(2)
                 .spacing([12.0, 6.0])
@@ -442,6 +478,14 @@ fn show_preferences(
                 &mut draft.subtitle.override_ass_style,
                 "Override ASS/SSA style",
             );
+            }
+            PreferencesTab::Others => {
+                ui.label(
+                    egui::RichText::new("No other settings yet.")
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+            }
             if let Some(error) = &state.preferences_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
@@ -613,114 +657,114 @@ fn show_shortcuts(ctx: &egui::Context, state: &mut DialogsState, settings: &mut 
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
 
-            let max_height = (ctx.content_rect().height() - 260.0).max(200.0);
+            let categories = shortcut_categories();
+            ui.horizontal_wrapped(|ui| {
+                for category in &categories {
+                    ui.selectable_value(
+                        &mut state.shortcut_tab,
+                        (*category).to_string(),
+                        *category,
+                    );
+                }
+            });
+            ui.separator();
+            let max_height = (ctx.content_rect().height() - 290.0).max(200.0);
             egui::ScrollArea::vertical()
                 .max_height(max_height)
                 // Fill the window width: otherwise the scrollbar sits at the
                 // content's right edge, in the middle of the dialog.
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for category in shortcut_categories() {
-                        let rows: Vec<&actions::Action> = actions::ACTIONS
-                            .iter()
-                            .filter(|action| {
-                                action.menu_path.split('/').next() == Some(category)
-                            })
-                            .filter(|action| {
-                                action_matches(
-                                    action,
-                                    keymap::effective_spec(settings, action),
-                                    &state.shortcut_filter,
-                                )
-                            })
-                            .collect();
-                        if rows.is_empty() {
-                            continue;
-                        }
-                        egui::CollapsingHeader::new(format!("{category} ({})", rows.len()))
-                            .id_salt(("shortcut-category", category))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                // Three equal, roomy columns across the
-                                // dialog (the grid otherwise shrinks each
-                                // column to its content).
-                                let spacing = 24.0;
-                                let column =
-                                    ((ui.available_width() - 2.0 * spacing) / 3.0).max(80.0);
-                                egui::Grid::new(("shortcuts-grid", category))
-                                    .num_columns(3)
-                                    .striped(true)
-                                    .spacing([spacing, 4.0])
-                                    .min_col_width(column)
-                                    .max_col_width(column)
-                                    .show(ui, |ui| {
-                                        for action in rows {
-                                            let key = format!("shortcuts/{}", action.id);
-                                            let overridden = settings.get(&key).is_some();
-                                            // Owned: the toggle checkbox below
-                                            // mutates the settings.
-                                            let spec = keymap::effective_spec(settings, action)
-                                                .to_string();
-                                            ui.add(
-                                                egui::Label::new(action.label).truncate(),
-                                            );
-                                            ui.vertical(|ui| {
-                                                ui.monospace(if spec.is_empty() {
-                                                    "–".to_string()
-                                                } else {
-                                                    spec.clone()
-                                                });
-                                                if overridden {
-                                                    ui.small(format!(
-                                                        "default: {}",
-                                                        action.shortcut.unwrap_or("none")
-                                                    ));
-                                                }
-                                                // Checkable actions can have a
-                                                // toggle shortcut: it flips the
-                                                // state instead of setting it.
-                                                if action.checkable {
-                                                    let mut toggle = keymap::toggle_enabled(
-                                                        settings, action.id,
-                                                    );
-                                                    if ui
-                                                        .checkbox(&mut toggle, "toggle")
-                                                        .on_hover_text(
-                                                            "The shortcut flips the state \
-                                                             instead of turning it on",
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        keymap::set_toggle(
-                                                            settings, action.id, toggle,
-                                                        );
-                                                    }
-                                                }
+                    let category = state.shortcut_tab.as_str();
+                    let rows: Vec<&actions::Action> = actions::ACTIONS
+                        .iter()
+                        .filter(|action| action.menu_path.split('/').next() == Some(category))
+                        .filter(|action| {
+                            action_matches(
+                                action,
+                                keymap::effective_spec(settings, action),
+                                &state.shortcut_filter,
+                            )
+                        })
+                        .collect();
+                            // Three equal, roomy columns across the
+                            // dialog (the grid otherwise shrinks each
+                            // column to its content).
+                            let spacing = 24.0;
+                            let column =
+                                ((ui.available_width() - 2.0 * spacing) / 3.0).max(80.0);
+                            egui::Grid::new(("shortcuts-grid", category))
+                                .num_columns(3)
+                                .striped(true)
+                                .spacing([spacing, 4.0])
+                                .min_col_width(column)
+                                .max_col_width(column)
+                                .show(ui, |ui| {
+                                    for action in rows {
+                                        let key = format!("shortcuts/{}", action.id);
+                                        let overridden = settings.get(&key).is_some();
+                                        // Owned: the toggle checkbox below
+                                        // mutates the settings.
+                                        let spec = keymap::effective_spec(settings, action)
+                                            .to_string();
+                                        ui.add(
+                                            egui::Label::new(action.label).truncate(),
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.monospace(if spec.is_empty() {
+                                                "–".to_string()
+                                            } else {
+                                                spec.clone()
                                             });
-                                            // Buttons hug the right edge of
-                                            // the last column.
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(
-                                                    egui::Align::Center,
-                                                ),
-                                                |ui| {
-                                                    if overridden
-                                                        && ui.small_button("Reset").clicked()
-                                                    {
-                                                        reset = Some(key.clone());
-                                                    }
-                                                    if ui.small_button("Record").clicked() {
-                                                        state.recording =
-                                                            Some(action.id.to_string());
-                                                        state.shortcuts_error = None;
-                                                    }
-                                                },
-                                            );
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
-                    }
+                                            if overridden {
+                                                ui.small(format!(
+                                                    "default: {}",
+                                                    action.shortcut.unwrap_or("none")
+                                                ));
+                                            }
+                                            // Checkable actions can have a
+                                            // toggle shortcut: it flips the
+                                            // state instead of setting it.
+                                            if action.checkable {
+                                                let mut toggle = keymap::toggle_enabled(
+                                                    settings, action.id,
+                                                );
+                                                if ui
+                                                    .checkbox(&mut toggle, "toggle")
+                                                    .on_hover_text(
+                                                        "The shortcut flips the state \
+                                                         instead of turning it on",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    keymap::set_toggle(
+                                                        settings, action.id, toggle,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        // Buttons hug the right edge of
+                                        // the last column.
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(
+                                                egui::Align::Center,
+                                            ),
+                                            |ui| {
+                                                if overridden
+                                                    && ui.small_button("Reset").clicked()
+                                                {
+                                                    reset = Some(key.clone());
+                                                }
+                                                if ui.small_button("Record").clicked() {
+                                                    state.recording =
+                                                        Some(action.id.to_string());
+                                                    state.shortcuts_error = None;
+                                                }
+                                            },
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
                 });
 
             let conflicts = keymap::conflicts(&keymap::bindings(settings));
