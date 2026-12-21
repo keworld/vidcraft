@@ -18,7 +18,6 @@ use crate::player::renderer::Renderer;
 use crate::player::types::{EndReason, PlaybackState};
 use crate::player::Player;
 use crate::settings::Settings;
-use crate::storyboard::service::{StoryboardService, ThumbnailHit as StoryboardHit};
 use crate::subtitle::{
     self, SavedChoice, SelectionInput, SubtitlePrefs, SubtitleTrack, VideoSubtitleState,
 };
@@ -34,6 +33,7 @@ use crate::ui_state::{self, UiState, UiValue};
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
 mod seek;
+mod storyboard;
 
 /// What an open file dialog is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,21 +85,7 @@ pub struct VidCraftApp {
     /// Playlist dock width, persisted after the user stops dragging it.
     playlist_width: f32,
     playlist_width_changed_at: Option<Instant>,
-    /// Last decoded thumbnail (tooltip and full-video overlay share it).
-    hover_thumbnail: Option<StoryboardHit>,
-    /// Thumbnail painted over the whole video surface while scrubbing.
-    overlay_thumbnail: Option<StoryboardHit>,
-    /// RAM storyboard of the current media (hover is a lookup only).
-    storyboard: StoryboardService,
-    /// Storyboard generation waits for the duration once the file is loaded.
-    storyboard_pending: bool,
-    /// Spare storyboard instance for playlist hover previews (one media at a
-    /// time, released on mouse leave).
-    preview_storyboard: StoryboardService,
-    /// Hover preview state machine (one slideshow at a time).
-    hover_preview: crate::storyboard::preview::HoverPreview,
-    /// Image produced by the hover preview, drawn on the next frame.
-    hover_preview_image: Option<crate::storyboard::preview::HoverImage>,
+    storyboard: storyboard::StoryboardController,
     /// Fullscreen cursor auto-hide state.
     cursor_autohide: CursorAutohide,
     zoom: f64,
@@ -285,20 +271,6 @@ impl VidCraftApp {
         );
         // Dock width: restored at startup, saved after the drag.
         let playlist_width = settings.f64_setting("playlist/width") as f32;
-        // Persistent storyboard cache (2 GiB SQLite, LRU): reopening a video
-        // restores its thumbnails instead of decoding them again. Failures
-        // only disable the cache, never playback.
-        let mut storyboard = StoryboardService::new();
-        storyboard.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
-        let storyboard_threads = settings
-            .get_int("storyboard/threads")
-            .unwrap_or(1)
-            .max(1) as usize;
-        storyboard.set_threads(storyboard_threads);
-        // The playing media's cache entry is pinned: eviction can never
-        // remove it while it is in use.
-        storyboard.set_pins_active_media(true);
-
         let applied_mute = checkables.mute;
         // Subtitle style/language are global; track/delay/encoding are applied
         // per video once mpv reports FILE_LOADED.
@@ -310,6 +282,7 @@ impl VidCraftApp {
         let applied_fullscreen = false;
         let applied_panscan = checkables.panscan;
         let applied_always_on_top = checkables.always_on_top;
+        let storyboard = storyboard::StoryboardController::new(&settings);
         Self {
             renderer: None,
             player,
@@ -327,18 +300,7 @@ impl VidCraftApp {
             pending_autoplay: None,
             playlist_width,
             playlist_width_changed_at: None,
-            hover_thumbnail: None,
-            overlay_thumbnail: None,
             storyboard,
-            preview_storyboard: {
-                let mut preview = StoryboardService::new();
-                preview.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
-                preview.set_threads(storyboard_threads);
-                preview
-            },
-            storyboard_pending: false,
-            hover_preview: crate::storyboard::preview::HoverPreview::new(),
-            hover_preview_image: None,
             cursor_autohide: CursorAutohide::default(),
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
@@ -1154,9 +1116,9 @@ impl VidCraftApp {
             &mut self.input_flow,
             self.control_panel_state.last_panel_rect(),
             self.last_video_rect,
-            &mut self.storyboard,
-            &mut self.hover_thumbnail,
-            &mut self.overlay_thumbnail,
+            &mut self.storyboard.service,
+            &mut self.storyboard.hover_thumbnail,
+            &mut self.storyboard.overlay_thumbnail,
         );
         if let Some(index) = reload {
             self.play_playlist_index(index);
@@ -1194,75 +1156,6 @@ impl VidCraftApp {
         }
     }
 
-
-    /// Re-open the current media so a new storyboard setting takes effect
-    /// now. The partial storyboard is checkpointed and resumed, so this does
-    /// not throw away decoded slots.
-    fn restart_storyboard(&mut self) {
-        if !self.settings.bool_setting("storyboard/enabled") {
-            self.storyboard.reset();
-            return;
-        }
-        let Some(path) = self.current_media_path() else {
-            return;
-        };
-        let duration = self.player.duration();
-        if duration <= 0.0 {
-            return;
-        }
-        let key = crate::file_id::key_for(Path::new(&path));
-        let source_fps = crate::storyboard::generator::probe_source_fps(&path);
-        self.storyboard.set_media(
-            &path,
-            &key,
-            (duration * 1000.0).round() as u64,
-            source_fps,
-        );
-    }
-
-    fn apply_storyboard_enabled(&mut self, enabled: bool) {
-        self.settings.set("storyboard/enabled", enabled);
-        let _ = self.settings.save();
-        if enabled {
-            self.storyboard_pending = true;
-            self.restart_storyboard();
-        } else {
-            self.storyboard.disable();
-            self.storyboard_pending = false;
-            self.hover_thumbnail = None;
-            self.overlay_thumbnail = None;
-        }
-    }
-
-    /// Once per media, when the duration is known: start storyboard generation.
-    fn pump_storyboard(&mut self) {
-        if !self.storyboard_pending {
-            return;
-        }
-        // Start the storyboard once the new video actually plays: an ffprobe
-        // spawn and a cache load must not compete with the switch.
-        if self.pending_autoplay.is_some() {
-            return;
-        }
-        let duration = self.player.duration();
-        if duration <= 0.0 {
-            return;
-        }
-        let Some(path) = self.current_media_path() else {
-            return;
-        };
-        let key = crate::file_id::key_for(Path::new(&path));
-        // One ffprobe at media load: the layout is never denser than the
-        // source frame rate (denser slots would repeat the same frame).
-        let source_fps = crate::storyboard::generator::probe_source_fps(&path);
-        self.storyboard.set_media(
-            &path,
-            &key,
-            (duration * 1000.0).round() as u64,
-            source_fps,
-        );
-        self.storyboard_pending = false;
-    }
 
     /// Play/pause that also works after the video ended: with nothing loaded
     /// it reloads the current entry and plays it from the start.
@@ -1337,19 +1230,7 @@ impl VidCraftApp {
         self.apply_current_subtitle_selection();
         // Chapters, resume memory and pending seeks belong to the new file.
         self.seek.on_video_loaded(&self.player);
-        self.hover_thumbnail = None;
-        self.overlay_thumbnail = None;
-        // New media: drop the old storyboard and start generating once the
-        // duration is known. Replaying the same file (EOF -> play, seek to
-        // start, repeat one) reloads it through mpv but must NOT decode every
-        // thumbnail again: the RAM storyboard for that file is still valid.
-        if !storyboard_reusable(
-            self.storyboard.media_key(),
-            self.current_media_path().as_deref(),
-        ) {
-            self.storyboard.reset();
-            self.storyboard_pending = self.settings.bool_setting("storyboard/enabled");
-        }
+        self.storyboard.on_video_loaded(&self.settings, &self.playlist);
     }
 
     /// Apply the selection rules to the current track list.
@@ -1599,7 +1480,6 @@ impl eframe::App for VidCraftApp {
         // Storyboard frames arrive from ffmpeg; upload a bounded number.
         let poll_started = Instant::now();
         self.storyboard.poll();
-        self.preview_storyboard.poll();
         let poll_us = poll_started.elapsed().as_micros();
         let mut events_time = events_start.elapsed();
         if std::env::var_os("PV_PLAYLIST_PROBE").is_some() {
@@ -1653,7 +1533,8 @@ impl eframe::App for VidCraftApp {
         }
         self.seek
             .check_resume(&self.player, &mut self.settings, &self.playlist);
-        self.pump_storyboard();
+        self.storyboard
+            .pump(self.pending_autoplay.is_some(), &self.player, &self.playlist);
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
         // request_repaint from their threads); autohide schedules its own
@@ -1813,7 +1694,7 @@ impl eframe::App for VidCraftApp {
                 // Never wider than the video floor allows.
                 .max_size(plan.playlist_width.max)
                 .resizable(true);
-            self.playlist_panel.hover_image = self.hover_preview_image.take();
+            self.playlist_panel.hover_image = self.storyboard.hover_image.take();
             let shown = panel.show(ui, |ui| {
                     let requests = playlist_panel::playlist_panel(
                         ui,
@@ -1870,14 +1751,8 @@ impl eframe::App for VidCraftApp {
             None
         };
         let storyboard_enabled = self.settings.bool_setting("storyboard/enabled");
-        self.hover_preview_image = self.hover_preview.update(
-            ui.ctx(),
-            now,
-            hovered.as_ref(),
-            storyboard_enabled,
-            &mut self.storyboard,
-            &mut self.preview_storyboard,
-        );
+        self.storyboard
+            .update_hover(ui.ctx(), now, hovered.as_ref(), storyboard_enabled);
 
         // The panel background for this frame: opaque when stacked, the
         // configured alpha when overlaying. Shared with the center indicator.
@@ -1925,14 +1800,9 @@ impl eframe::App for VidCraftApp {
         let mut video_input = None;
         // While scrubbing (and until the exact frame is ready) the thumbnail
         // takes the video's place, covering exactly the same rect.
-        let overlay_texture = if self.seek.seek_bar.is_scrubbing() || self.seek.seek_handoff.is_some() {
-            self.overlay_thumbnail
-                .as_ref()
-                .map(|hit| hit.texture.clone())
-                .or_else(|| self.hover_thumbnail.as_ref().map(|hit| hit.texture.clone()))
-        } else {
-            None
-        };
+        let overlay_texture = self
+            .storyboard
+            .overlay_texture(self.seek.seek_bar.is_scrubbing(), self.seek.seek_handoff.is_some());
         let central = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.tokens.canvas))
             .show(ui, |ui| {
@@ -2212,15 +2082,22 @@ impl eframe::App for VidCraftApp {
                 notify_info("Preferences applied");
             }
             if let Some(enabled) = outcome.storyboard_enabled {
-                self.apply_storyboard_enabled(enabled);
+                self.storyboard.apply_enabled(
+                    enabled,
+                    &mut self.settings,
+                    &self.player,
+                    &self.playlist,
+                );
             }
             if let Some(threads) = outcome.storyboard_threads {
                 // Apply now: reload the active storyboard with the new thread
                 // count (the cached keyframe grid is resumed, not rescanned).
-                self.storyboard.set_threads(threads);
-                if self.settings.bool_setting("storyboard/enabled") {
-                    self.restart_storyboard();
-                }
+                self.storyboard.set_threads(
+                    threads,
+                    &self.settings,
+                    &self.player,
+                    &self.playlist,
+                );
             }
             if let Some(url) = outcome.open_url {
                 self.open_paths(vec![PathBuf::from(url)], true);
@@ -2251,7 +2128,7 @@ impl eframe::App for VidCraftApp {
             // hover_thumbnail is deliberately kept: the tooltip is drawn
             // before the hover update next frame, so clearing it here blinks
             // the thumbnail off for one frame when playback starts.
-            self.overlay_thumbnail = None;
+            self.storyboard.overlay_thumbnail = None;
         }
         self.sync_checkable_effects(ui.ctx());
         self.handle_end_of_file();
@@ -2322,16 +2199,6 @@ pub(crate) fn notify_error(message: impl Into<String>) {
 
 pub(crate) fn notify_info(message: impl Into<String>) {
     eprintln!("vidcraft: {}", message.into());
-}
-
-/// Whether a (re)loaded file is the media the storyboard already belongs to.
-/// Replaying the same file keeps the decoded thumbnails; a different file
-/// (or none) forces a fresh storyboard.
-fn storyboard_reusable(storyboard_key: Option<&str>, media_path: Option<&str>) -> bool {
-    match (storyboard_key, media_path) {
-        (Some(key), Some(path)) => key == crate::file_id::key_for(Path::new(path)),
-        _ => false,
-    }
 }
 
 /// A panel-edge drag: the video area changed while the pointer is down.
