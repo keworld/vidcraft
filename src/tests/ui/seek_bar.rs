@@ -1,4 +1,9 @@
 //! Tests for `src/ui/seek_bar`.
+use std::time::{Duration, Instant};
+
+use egui::{Color32, Pos2, Rect, Vec2};
+
+use super::tooltip::{golden_radius, show_seek_tooltip, tooltip_image_rect, tooltip_rect, SeekTooltip};
 use super::*;
 
 #[test]
