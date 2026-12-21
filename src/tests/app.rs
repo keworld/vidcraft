@@ -5,12 +5,12 @@ use std::path::Path;
 #[test]
 fn fullscreen_cursor_hides_after_three_seconds_and_returns_on_move() {
     let base = Instant::now();
-    let mut state = CursorAutohide::default();
+    let mut state = chrome::CursorAutohide::default();
     let pos = egui::pos2(100.0, 100.0);
     // First frame: no change, a repaint is scheduled for the hide.
     let (change, repaint) = state.update(base, Some(pos), true);
     assert_eq!(change, None);
-    assert_eq!(repaint, Some(CursorAutohide::IDLE));
+    assert_eq!(repaint, Some(chrome::CursorAutohide::IDLE));
     // Still for 2 s: still visible.
     let (change, _) = state.update(base + Duration::from_secs(2), Some(pos), true);
     assert_eq!(change, None);
@@ -27,7 +27,7 @@ fn fullscreen_cursor_hides_after_three_seconds_and_returns_on_move() {
         true,
     );
     assert_eq!(change, Some(true));
-    assert_eq!(repaint, Some(CursorAutohide::IDLE));
+    assert_eq!(repaint, Some(chrome::CursorAutohide::IDLE));
     let (change, _) = state.update(
         base + Duration::from_secs(13),
         Some(pos + egui::vec2(5.0, 0.0)),
@@ -39,7 +39,7 @@ fn fullscreen_cursor_hides_after_three_seconds_and_returns_on_move() {
 #[test]
 fn leaving_fullscreen_restores_the_cursor() {
     let base = Instant::now();
-    let mut state = CursorAutohide::default();
+    let mut state = chrome::CursorAutohide::default();
     let pos = egui::pos2(10.0, 10.0);
     let _ = state.update(base, Some(pos), true);
     let _ = state.update(base + Duration::from_secs(4), Some(pos), true);
@@ -63,13 +63,13 @@ fn drag_preview_target_only_when_storyboard_disabled_and_dragging() {
 #[test]
 fn parse_geometry_accepts_stored_rects() {
     assert_eq!(
-        parse_geometry("10,20,800,600"),
+        chrome::parse_geometry("10,20,800,600"),
         Some((egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0)))
     );
-    assert_eq!(parse_geometry(""), None);
-    assert_eq!(parse_geometry("1,2,3"), None);
-    assert_eq!(parse_geometry("1,2,0,4"), None);
-    assert_eq!(parse_geometry("a,b,c,d"), None);
+    assert_eq!(chrome::parse_geometry(""), None);
+    assert_eq!(chrome::parse_geometry("1,2,3"), None);
+    assert_eq!(chrome::parse_geometry("1,2,0,4"), None);
+    assert_eq!(chrome::parse_geometry("a,b,c,d"), None);
 }
 
 #[test]
@@ -133,22 +133,22 @@ fn the_playlist_width_is_persisted_after_the_drag() {
 #[test]
 fn a_finished_file_dialog_never_keeps_its_purpose() {
     use egui_file_dialog::DialogState;
-    assert!(file_dialog_finished(&DialogState::Closed));
+    assert!(chrome::file_dialog_finished(&DialogState::Closed));
     // Escape sets Cancelled, not Closed.
-    assert!(file_dialog_finished(&DialogState::Cancelled));
-    assert!(!file_dialog_finished(&DialogState::Open));
-    assert!(!file_dialog_finished(&DialogState::Picked(
+    assert!(chrome::file_dialog_finished(&DialogState::Cancelled));
+    assert!(!chrome::file_dialog_finished(&DialogState::Open));
+    assert!(!chrome::file_dialog_finished(&DialogState::Picked(
         std::path::PathBuf::from("/media/a.mp4")
     )));
 }
 
 #[test]
 fn resizing_needs_a_width_change_while_pressed() {
-    assert!(is_resizing(true, Some(900.0), 850.0));
-    assert!(!is_resizing(false, Some(900.0), 850.0));
+    assert!(video::is_resizing(true, Some(900.0), 850.0));
+    assert!(!video::is_resizing(false, Some(900.0), 850.0));
     // Sub-pixel jitter is not a resize.
-    assert!(!is_resizing(true, Some(900.0), 900.2));
-    assert!(!is_resizing(true, None, 900.0));
+    assert!(!video::is_resizing(true, Some(900.0), 900.2));
+    assert!(!video::is_resizing(true, None, 900.0));
 }
 
 #[test]

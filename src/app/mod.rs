@@ -15,43 +15,23 @@ use crate::player::renderer::Renderer;
 use crate::player::types::{EndReason, PlaybackState};
 use crate::player::Player;
 use crate::settings::Settings;
-use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
-use crate::ui::context_menu::{self, ContextMenuState};
+
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
-use crate::ui::dialogs::{self, DialogsState};
-use crate::ui::title_bar::TitleBarState;
-use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
+use crate::ui::dialogs;
+use crate::ui::video_surface::{ClickGestureRecognizer, Gesture};
 use crate::ui_state::{self, UiState, UiValue};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
 mod seek;
 mod playlist;
+mod chrome;
+mod frame;
 mod storyboard;
 mod subtitle;
+mod video;
 
-/// What an open file dialog is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DialogPurpose {
-    OpenMedia,
-    OpenFolder,
-    AddFiles,
-    SavePlaylist,
-    LoadPlaylist,
-    OpenSubtitle,
-}
-
-/// Pointer/event data captured from the video surface. It is processed after
-/// every panel is drawn so the control-panel rect is exact when filtering
-/// events (a click on the panel must never reach the video gestures).
-struct VideoInput {
-    rect: egui::Rect,
-    events: Vec<egui::Event>,
-    ctrl: bool,
-    pointer: Option<egui::Pos2>,
-    layer: egui::LayerId,
-    response: egui::Response,
-}
+use chrome::DialogPurpose;
 
 /// Plain composition-root struct. `renderer` is declared before `player` so
 /// the render context is freed before the mpv handle (render.h requirement).
@@ -75,31 +55,12 @@ pub struct VidCraftApp {
     /// released when a frame is ready (or the deadline passes).
     pending_autoplay: Option<Instant>,
     storyboard: storyboard::StoryboardController,
-    /// Fullscreen cursor auto-hide state.
-    cursor_autohide: CursorAutohide,
     zoom: f64,
-    title_bar_state: TitleBarState,
-    applied_theme: Option<(ThemeId, bool)>,
-    tokens: Tokens,
     playlist: playlist::PlaylistController,
-    file_dialog: egui_file_dialog::FileDialog,
-    /// Bumped on every file-dialog opening: a fresh egui window id makes it
-    /// reopen centered instead of at the last dragged position.
-    file_dialog_generation: u64,
-    /// Poster preview of the file selected in the file dialog.
-    file_preview: crate::ui::file_preview::FilePreview,
-    dialog_purpose: Option<DialogPurpose>,
-    applied_fullscreen: bool,
-    applied_panscan: bool,
-    applied_mute: bool,
-    applied_always_on_top: bool,
+    chrome: chrome::WindowChrome,
     ui_state: UiState,
-    dialogs: DialogsState,
     last_ui_persist: Instant,
-    last_window_rect: Option<egui::Rect>,
-    window_maximized: bool,
     pause_at_startup: bool,
-    context_menu: Option<ContextMenuState>,
     control_panel_state: ControlPanelState,
     /// Per-frame input normalization and focus/shortcut policy.
     input_flow: InputFlow,
@@ -114,68 +75,6 @@ const AUTOPLAY_WAIT: Duration = Duration::from_millis(1000);
 /// The held first frame is released when a frame is ready or time is up.
 fn autoplay_ready(frame_ready: bool, now: Instant, deadline: Instant) -> bool {
     frame_ready || now >= deadline
-}
-
-/// Cursor auto-hide in fullscreen: the pointer disappears after 3 s without
-/// movement and comes back on the next move.
-#[derive(Debug, Default)]
-struct CursorAutohide {
-    last_pos: Option<egui::Pos2>,
-    last_move: Option<Instant>,
-    hidden: bool,
-}
-
-impl CursorAutohide {
-    const IDLE: Duration = Duration::from_secs(3);
-
-    /// Feed one frame. Returns `Some(visible)` when the cursor visibility must
-    /// change, and how long until `update` must run again (so the hide fires
-    /// without any input event).
-    fn update(
-        &mut self,
-        now: Instant,
-        pointer: Option<egui::Pos2>,
-        fullscreen: bool,
-    ) -> (Option<bool>, Option<Duration>) {
-        if !fullscreen {
-            self.last_pos = pointer;
-            self.last_move = None;
-            if self.hidden {
-                self.hidden = false;
-                return (Some(true), None);
-            }
-            return (None, None);
-        }
-        if pointer != self.last_pos {
-            self.last_pos = pointer;
-            self.last_move = Some(now);
-            let shown = if self.hidden {
-                self.hidden = false;
-                Some(true)
-            } else {
-                None
-            };
-            // Schedule the hide even if nothing else repaints.
-            return (shown, Some(Self::IDLE));
-        }
-        let last_move = match self.last_move {
-            Some(last) => last,
-            None => {
-                self.last_move = Some(now);
-                now
-            }
-        };
-        let elapsed = now.saturating_duration_since(last_move);
-        if !self.hidden && elapsed >= Self::IDLE {
-            self.hidden = true;
-            return (Some(false), None);
-        }
-        if self.hidden {
-            (None, None)
-        } else {
-            (None, Some(Self::IDLE.saturating_sub(elapsed)))
-        }
-    }
 }
 
 /// The P indicator belongs to a deliberate pause: not while a media switch
@@ -209,30 +108,10 @@ impl VidCraftApp {
             RepeatMode::from_i32(ui_state.int(ui_state::REPEAT_MODE) as i32)
                 .unwrap_or(RepeatMode::Off);
         checkables.shuffle = ui_state.bool(ui_state::SHUFFLE);
-        let file_dialog = egui_file_dialog::FileDialog::with_file_system(
-            // Only labelled data/video mounts - never the system drive.
-            crate::ui::file_devices::VidCraftFileSystem::shared(),
-        )
-            .title("VidCraft")
-            .add_file_filter_extensions(
-                "Media",
-                crate::library::media_types::EXTENSIONS.to_vec(),
-            )
-            .default_file_filter("Media")
-            .add_file_filter_extensions("Playlist", vec!["m3u", "m3u8"])
-            .add_file_filter_extensions("Subtitle", crate::subtitle::EXTENSIONS.to_vec())
-            .add_save_extension("Playlist", "m3u8")
-            .default_save_extension("Playlist");
-
-        let applied_mute = checkables.mute;
         let subtitle = subtitle::SubtitleController::new(&settings, &mut player);
-        // The window starts unfullscreen unless run() restores it, so let the
-        // first frame apply a persisted fullscreen preference.
-        let applied_fullscreen = false;
-        let applied_panscan = checkables.panscan;
-        let applied_always_on_top = checkables.always_on_top;
         let storyboard = storyboard::StoryboardController::new(&settings);
         let playlist = playlist::PlaylistController::new(&settings, &ui_state);
+        let chrome = chrome::WindowChrome::new(&checkables);
         Self {
             renderer: None,
             player,
@@ -247,27 +126,12 @@ impl VidCraftApp {
             pause_indicator: Default::default(),
             pending_autoplay: None,
             storyboard,
-            cursor_autohide: CursorAutohide::default(),
             zoom: 1.0,
-            title_bar_state: TitleBarState::default(),
-            applied_theme: None,
-            tokens: theme::tokens_for(ThemeId::ProMedium),
             playlist,
-            file_dialog,
-            file_dialog_generation: 0,
-            file_preview: Default::default(),
-            dialog_purpose: None,
-            applied_fullscreen,
-            applied_panscan,
-            applied_mute,
-            applied_always_on_top,
+            chrome,
             ui_state,
-            dialogs: DialogsState::default(),
             last_ui_persist: Instant::now(),
-            last_window_rect: None,
-            window_maximized: false,
             pause_at_startup: false,
-            context_menu: None,
             control_panel_state: ControlPanelState::default(),
             input_flow: InputFlow::default(),
             perf: crate::perf::PerfRecorder::from_env(),
@@ -424,120 +288,44 @@ impl VidCraftApp {
 
     // ----- files, folders and jobs --------------------------------------------
 
-    /// Leave fullscreen before showing a dialog: fullscreen may only show the
-    /// video, the control panel and the right-click menu. Stored preferences
-    /// are untouched and apply again when fullscreen is re-entered.
-    fn leave_fullscreen_for_dialog(&mut self, ctx: &egui::Context) {
-        if self.checkables.fullscreen {
-            self.checkables.fullscreen = false;
-            self.applied_fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
-    }
-
     fn open_dialog(&mut self, purpose: DialogPurpose, ctx: &egui::Context) {
-        self.leave_fullscreen_for_dialog(ctx);
-        self.dialog_purpose = Some(purpose);
-        // Fresh window id per opening: it always reopens centered, never at
-        // the position it was dragged to last time.
-        self.file_dialog_generation = self.file_dialog_generation.wrapping_add(1);
-        self.file_dialog.config_mut().id = Some(egui::Id::new((
-            "file-dialog",
-            self.file_dialog_generation,
-        )));
-        match purpose {
-            DialogPurpose::OpenMedia | DialogPurpose::LoadPlaylist | DialogPurpose::OpenSubtitle => {
-                self.file_dialog.pick_file()
-            }
-            DialogPurpose::OpenFolder => self.file_dialog.pick_directory(),
-            DialogPurpose::AddFiles => self.file_dialog.pick_multiple(),
-            DialogPurpose::SavePlaylist => self.file_dialog.save_file(),
-        }
+        self.chrome.open_dialog(purpose, ctx, &mut self.checkables);
     }
 
+    /// Run the file dialog and dispatch the picked file to its subsystem.
     fn pump_file_dialog(&mut self, ctx: &egui::Context) {
-        if self.dialog_purpose.is_none() {
-            return;
-        }
-        // Each opening has a fresh window id, so this default centers it; the
-        // user can still drag it while it is open.
-        let config = self.file_dialog.config_mut();
-        let size = config.default_size;
-        config.default_pos = Some(ctx.content_rect().center() - size / 2.0);
-        // Optional poster preview of the selected file (Dolphin's cached
-        // video thumbnails, decoded locally).
-        if self.settings.bool_setting("fileDialog/showPreviews") {
-            self.file_dialog.set_right_panel_width(260.0);
-        } else {
-            self.file_dialog.clear_right_panel_width();
-        }
-        let preview = &mut self.file_preview;
-        let mut right_panel = |ui: &mut egui::Ui, dialog: &mut egui_file_dialog::FileDialog| {
-            preview.show(ui, dialog.selected_entry());
-        };
-        self.file_dialog
-            .update_with_right_panel_ui(ctx, &mut right_panel);
-        // Escape / the window's close button leaves the dialog Closed with
-        // nothing picked. Keep the purpose then and every shortcut stays
-        // blocked for the rest of the session.
-        if file_dialog_finished(self.file_dialog.state()) {
-            self.dialog_purpose = None;
-            return;
-        }
-        let single = self.file_dialog.take_picked();
-        let multiple = self.file_dialog.take_picked_multiple();
-        let Some(purpose) = self.dialog_purpose else {
-            return;
-        };
-        match purpose {
-            DialogPurpose::OpenMedia => {
-                if let Some(path) = single {
-                    self.dialog_purpose = None;
-                    self.open_paths(vec![path], true);
-                }
+        use chrome::FileAction;
+        let action = self.chrome.pump_file_dialog(ctx, &self.settings);
+        match action {
+            Some(FileAction::OpenMedia(path)) => self.open_paths(vec![path], true),
+            Some(FileAction::AddFiles(paths)) => self.open_paths(paths, false),
+            Some(FileAction::OpenFolder(path)) => {
+                self.playlist.start_scan(
+                    path.to_string_lossy().into_owned(),
+                    true,
+                    &self.settings,
+                );
             }
-            DialogPurpose::AddFiles => {
-                if let Some(paths) = multiple {
-                    self.dialog_purpose = None;
-                    self.open_paths(paths, false);
-                }
+            Some(FileAction::OpenSubtitle(path)) => self.subtitle.add_external(
+                &path,
+                &mut self.player,
+                &mut self.checkables,
+                &mut self.settings,
+            ),
+            Some(FileAction::LoadPlaylist(path)) => {
+                self.playlist.jobs.spawn(JobRequest::LoadPlaylist {
+                    path: path.to_string_lossy().into_owned(),
+                });
             }
-            DialogPurpose::OpenFolder => {
-                if let Some(path) = single {
-                    self.dialog_purpose = None;
-                    self.playlist
-                        .start_scan(path.to_string_lossy().into_owned(), true, &self.settings);
-                }
+            Some(FileAction::SavePlaylist(path)) => {
+                self.playlist.jobs.spawn(JobRequest::SavePlaylist {
+                    path: path.to_string_lossy().into_owned(),
+                    items: self.playlist.playlist.items().to_vec(),
+                });
             }
-            DialogPurpose::OpenSubtitle => {
-                if let Some(path) = single {
-                    self.dialog_purpose = None;
-                    self.subtitle.add_external(&path, &mut self.player, &mut self.checkables, &mut self.settings);
-                }
-            }
-            DialogPurpose::LoadPlaylist => {
-                if let Some(path) = single {
-                    self.dialog_purpose = None;
-                    self.playlist.jobs.spawn(JobRequest::LoadPlaylist {
-                        path: path.to_string_lossy().into_owned(),
-                    });
-                }
-            }
-            DialogPurpose::SavePlaylist => {
-                if let Some(mut path) = single {
-                    self.dialog_purpose = None;
-                    if path.extension().is_none() {
-                        path.set_extension("m3u8");
-                    }
-                    self.playlist.jobs.spawn(JobRequest::SavePlaylist {
-                        path: path.to_string_lossy().into_owned(),
-                        items: self.playlist.playlist.items().to_vec(),
-                    });
-                }
-            }
+            None => {}
         }
     }
-
     // ----- action commands ----------------------------------------------------
 
     fn run_commands(&mut self, ctx: &egui::Context) {
@@ -641,8 +429,8 @@ impl VidCraftApp {
                 }
                 "playback.abClear" => self.seek.clear_ab(&mut self.player),
                 "file.openUrl" => {
-                    self.leave_fullscreen_for_dialog(ctx);
-                    dialogs::open_url(&mut self.dialogs);
+                    self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
+                    dialogs::open_url(&mut self.chrome.dialogs);
                 }
                 "playlist.add" => self.open_dialog(DialogPurpose::AddFiles, ctx),
                 "playlist.remove" => {
@@ -660,20 +448,20 @@ impl VidCraftApp {
                     );
                 }
                 "tools.customizeToolbar" => {
-                    self.leave_fullscreen_for_dialog(ctx);
-                    dialogs::open_toolbar_customization(&mut self.dialogs);
+                    self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
+                    dialogs::open_toolbar_customization(&mut self.chrome.dialogs);
                 }
                 "tools.preferences" => {
-                    self.leave_fullscreen_for_dialog(ctx);
-                    dialogs::open_preferences(&mut self.dialogs, &self.settings);
+                    self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
+                    dialogs::open_preferences(&mut self.chrome.dialogs, &self.settings);
                 }
                 "help.shortcuts" => {
-                    self.leave_fullscreen_for_dialog(ctx);
-                    dialogs::open_shortcuts(&mut self.dialogs);
+                    self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
+                    dialogs::open_shortcuts(&mut self.chrome.dialogs);
                 }
                 "help.about" => {
-                    self.leave_fullscreen_for_dialog(ctx);
-                    dialogs::open_about(&mut self.dialogs);
+                    self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
+                    dialogs::open_about(&mut self.chrome.dialogs);
                 }
                 "recent.clear" => {
                     if self.playlist.recent.clear() {
@@ -736,34 +524,14 @@ impl VidCraftApp {
 
     /// Keep checkable toggles in sync with the player and the playback order.
     fn sync_checkable_effects(&mut self, ctx: &egui::Context) {
-        if self.checkables.fullscreen != self.applied_fullscreen {
-            self.applied_fullscreen = self.checkables.fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                self.checkables.fullscreen,
-            ));
-        }
-        if self.checkables.mute != self.applied_mute {
-            self.applied_mute = self.checkables.mute;
-            let _ = self.player.set_mute(self.checkables.mute);
-            self.settings.set("mute", self.checkables.mute);
-            let _ = self.settings.save();
-        }
+        self.chrome.sync_effects(
+            ctx,
+            &mut self.checkables,
+            &mut self.player,
+            &mut self.settings,
+        );
         self.subtitle
             .sync_visibility(&mut self.checkables, &mut self.player, &mut self.settings);
-        if self.checkables.panscan != self.applied_panscan {
-            self.applied_panscan = self.checkables.panscan;
-            let _ = self.player.set_panscan(self.checkables.panscan);
-        }
-        if self.checkables.always_on_top != self.applied_always_on_top {
-            self.applied_always_on_top = self.checkables.always_on_top;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                if self.checkables.always_on_top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                },
-            ));
-        }
         if self.playlist.order.repeat_mode() != self.checkables.repeat {
             self.playlist.order.set_repeat_mode(self.checkables.repeat);
         }
@@ -932,7 +700,7 @@ impl VidCraftApp {
         }
         if let Some(mute) = changes.mute {
             let _ = self.player.set_mute(mute);
-            self.applied_mute = mute;
+            self.chrome.applied_mute = mute;
             self.settings.set("mute", mute);
             let _ = self.settings.save();
         }
@@ -992,18 +760,18 @@ impl VidCraftApp {
     /// key consumption are owned by input_flow; only the effect stays here.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // A dialog or an open menu owns the keys (menu navigation).
-        let blocked = self.dialogs.any_open()
-            || self.dialog_purpose.is_some()
-            || self.context_menu.is_some()
+        let blocked = self.chrome.dialogs.any_open()
+            || self.chrome.dialog_purpose.is_some()
+            || self.chrome.context_menu.is_some()
             || egui::Popup::is_any_open(ctx);
         let probe = std::env::var_os("PV_SHORTCUT_PROBE").is_some();
         if probe && (blocked || ctx.text_edit_focused()) {
             eprintln!(
                 "KEYS pass={} blocked={blocked} dialogs={} purpose={} menu={} popup={} text_focus={} focused={:?}",
                 ctx.cumulative_pass_nr(),
-                self.dialogs.any_open(),
-                self.dialog_purpose.is_some(),
-                self.context_menu.is_some(),
+                self.chrome.dialogs.any_open(),
+                self.chrome.dialog_purpose.is_some(),
+                self.chrome.context_menu.is_some(),
                 egui::Popup::is_any_open(ctx),
                 ctx.text_edit_focused(),
                 ctx.memory(|memory| memory.focused()),
@@ -1051,632 +819,7 @@ impl VidCraftApp {
 
 impl eframe::App for VidCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        // One normalization point per frame: window moves, focus and shortcut
-        // policy all live in input_flow.
-        let interaction_owned_elsewhere = self.dialogs.any_open()
-            || self.dialog_purpose.is_some()
-            || self.context_menu.is_some();
-        let facts = self.input_flow.begin_frame(
-            ui.ctx(),
-            self.control_panel_state.last_panel_rect(),
-            interaction_owned_elsewhere,
-        );
-        if let Some(perf) = &mut self.perf {
-            perf.begin_frame(ui.ctx().cumulative_pass_nr());
-        }
-        // Fullscreen: hide the pointer after 3 s of stillness, restore it on
-        // the next move. Scheduled repaint makes the hide fire with no input.
-        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
-        let (cursor_change, cursor_repaint) =
-            self.cursor_autohide
-                .update(now, pointer, self.checkables.fullscreen);
-        if let Some(visible) = cursor_change {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CursorVisible(visible));
-        }
-        if let Some(after) = cursor_repaint {
-            ui.ctx().request_repaint_after(after);
-        }
-        // mpv events update position/duration/pause/end state; drain them
-        // before anything reads the player.
-        let events_start = Instant::now();
-        let player_started = Instant::now();
-        if self.player.process_events() {
-            ui.ctx().request_repaint();
-        }
-        let player_us = player_started.elapsed().as_micros();
-        // Thumbnail decoder results arrive asynchronously.
-        // Storyboard frames arrive from ffmpeg; upload a bounded number.
-        let poll_started = Instant::now();
-        self.storyboard.poll();
-        let poll_us = poll_started.elapsed().as_micros();
-        let mut events_time = events_start.elapsed();
-        if std::env::var_os("PV_PLAYLIST_PROBE").is_some() {
-            eprintln!(
-                "APP pass={} player_us={} poll_us={} events_us={}",
-                ui.ctx().cumulative_pass_nr(),
-                player_us,
-                poll_us,
-                events_time.as_micros(),
-            );
-        }
-        // Release the held first frame of a media switch: start as soon as a
-        // frame is ready, or after the deadline so a broken file cannot
-        // leave playback paused forever.
-        if let Some(deadline) = self.pending_autoplay {
-            let frame_ready = self
-                .renderer
-                .as_ref()
-                .is_some_and(|renderer| renderer.take_update());
-            if frame_ready {
-                ui.ctx().request_repaint();
-            }
-            if autoplay_ready(frame_ready, now, deadline) {
-                self.pending_autoplay = None;
-                let _ = self.player.play();
-            }
-        }
-        // Center play indicator: only a deliberate pause, never a media
-        // transition or the end of a file.
-        self.pause_indicator.update(
-            now,
-            !shows_pause_indicator(
-                self.pending_autoplay.is_some(),
-                self.player.idle_active(),
-                self.player.state() == PlaybackState::Paused,
-            ),
-        );
-        if self.pause_indicator.is_animating() {
-            ui.ctx().request_repaint();
-        }
-        // A new file was loaded: apply its saved subtitle choice, delay and
-        // encoding, then resolve the default track.
-        let generation = self.player.file_generation();
-        if generation != self.subtitle.generation {
-            self.subtitle.generation = generation;
-            self.on_video_loaded();
-        }
-        self.subtitle.pump(&self.player, &mut self.checkables);
-        self.seek
-            .check_resume(&self.player, &mut self.settings, &self.playlist.playlist);
-        self.storyboard
-            .pump(self.pending_autoplay.is_some(), &self.player, &self.playlist.playlist);
-        self.handle_shortcuts(ui.ctx());
-        // Repaints are driven by mpv events and render updates (they call
-        // request_repaint from their threads); autohide schedules its own
-        // deadline.
-        self.sync_ui_state();
-
-        if let Some(renderer) = &self.renderer {
-            if renderer.take_update() {
-                ui.ctx().request_repaint();
-            }
-        }
-
-        // Resolve and apply the PhotoCraft-style appearance every time the
-        // saved mode/slots (or the OS appearance in Auto) change.
-        let system_light = ui.ctx().system_theme().map(|t| t == egui::Theme::Light);
-        let mode = AppearanceMode::parse(self.settings.get("interface/appearanceMode").unwrap_or("dark"))
-            .unwrap_or(AppearanceMode::Dark);
-        let light = ThemeId::parse_in(self.settings.get("interface/lightTheme").unwrap_or("craft.pro"), false)
-            .unwrap_or(ThemeId::ProLight);
-        let dark = ThemeId::parse_in(self.settings.get("interface/darkTheme").unwrap_or("craft.artcraft"), true)
-            .unwrap_or(ThemeId::ProMedium);
-        let (theme_id, is_dark) = theme::resolve(mode, system_light, light, dark);
-        if self.applied_theme != Some((theme_id, is_dark)) {
-            self.tokens = theme::tokens_for(theme_id);
-            theme::apply(ui.ctx(), self.tokens);
-            self.applied_theme = Some((theme_id, is_dark));
-        }
-
-        let panels_start = Instant::now();
-        // Self-drawn window chrome (borderless window, custom title bar).
-        // Fullscreen shows only the video, the control panel and the
-        // right-click menu, so the title bar is skipped entirely.
-        if !self.checkables.fullscreen {
-            crate::ui::title_bar::title_bar(
-                ui,
-                frame,
-                &mut self.checkables,
-                &mut self.title_bar_state,
-                &mut self.settings,
-                crate::ui::title_bar::TitleBarStyle {
-                    tokens: &self.tokens,
-                    show_menus: self.ui_state.effective_visible(ui_state::MENU_BAR_VISIBLE),
-                },
-            );
-        }
-
-        if self.ui_state.effective_visible(ui_state::TOOLBARS_VISIBLE) {
-            egui::Panel::top("toolbar").show(ui, |ui| {
-                crate::ui::toolbar::toolbars_ui(
-                    &mut self.checkables,
-                    ui,
-                    self.player.state() == PlaybackState::Playing,
-                    &self.settings,
-                );
-            });
-        }
-
-        // Control panel placement: stacked reserves space in the layout;
-        // overlay floats above the video and is drawn after the central panel.
-        let minimal = self.checkables.minimal_mode;
-        let mode = control_panel::resolve_mode(
-            self.ui_state.text(ui_state::CONTROL_PANEL_PLACEMENT),
-            self.checkables.fullscreen,
-        );
-        // Fullscreen transiently forces autohide; the stored preference is
-        // never written and applies again on exit.
-        let autohide = control_panel::effective_autohide(
-            self.settings.bool_setting("controls/autohide"),
-            self.checkables.fullscreen,
-        );
-        let hide_timeout = Duration::from_millis(
-            self.settings
-                .get_int("controls/hideTimeoutMs")
-                .unwrap_or(5000)
-                .max(0) as u64,
-        );
-        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
-        let panel_rect = self.control_panel_state.last_panel_rect();
-        let interaction_blocked = facts.pointer_down
-            || self.seek.seek_bar.is_scrubbing()
-            || input_flow::panel_has_focus(ui.ctx(), panel_rect)
-            || self.context_menu.is_some()
-            || self.dialog_purpose.is_some()
-            || self.dialogs.any_open();
-        let decision = self.control_panel_state.update(control_panel::AutohideInput {
-            now,
-            pointer,
-            panel_rect,
-            autohide: autohide && !minimal,
-            timeout: hide_timeout,
-            playing: self.player.state() == PlaybackState::Playing,
-            interaction_blocked,
-            window_rect: ui.ctx().content_rect(),
-        });
-        if let Some(after) = decision.request_repaint_after {
-            ui.ctx().request_repaint_after(after);
-        }
-
-        // The playlist dock is laid out BEFORE the control panel in both
-        // placements, so it always spans the full height below the title bar
-        // and the control panel is pushed to its left (stacked) instead of
-        // sitting under it.
-        // Playlist dock on the right (View > Playlist, Playlist > Show Playlist).
-        // The layout plan owns the horizontal space contract: it clamps the
-        // dock against the video floor (so the separator stops instead of
-        // squeezing its neighbours) and degrades the dock - strip, then
-        // hidden - when the window itself is too small. It runs every frame,
-        // so a window resize is handled exactly like a separator drag.
-        let frame_margin = egui::Frame::side_top_panel(ui.style()).total_margin().sum().x;
-        let layout_input = crate::ui::layout::LayoutInput {
-            region: ui.available_rect_before_wrap(),
-            playlist: crate::ui::layout::PlaylistInput {
-                visible: self.ui_state.effective_visible(ui_state::PLAYLIST_VISIBLE),
-                collapsed: self.playlist.panel.collapsed,
-                // The row width is content width; the panel's frame adds its
-                // margins outside it (egui's side panel frame).
-                min_width: self.playlist.panel.min_width + frame_margin,
-                requested_width: self.playlist.width,
-            },
-            video_min: crate::ui::layout::VIDEO_MIN_SIZE,
-        };
-        let plan = crate::ui::layout::plan(layout_input);
-        debug_assert!(plan.is_consistent(&layout_input));
-        if std::env::var_os("PV_LAYOUT_PROBE").is_some() {
-            eprintln!(
-                "LAYOUT region={:?} playlist_min={} requested={} -> {:?} range={:?} taken={} content={:?} degraded={}",
-                layout_input.region,
-                layout_input.playlist.min_width,
-                layout_input.playlist.requested_width,
-                plan.playlist,
-                plan.playlist_width,
-                plan.playlist_taken,
-                plan.content,
-                plan.degraded,
-            );
-        }
-        for action in self.playlist.show_dock(
-            ui,
-            now,
-            &plan,
-            &mut self.settings,
-            &mut self.checkables,
-            self.storyboard.hover_image.take(),
-        ) {
-            match action {
-                playlist::DockAction::Play(index) => self.play_playlist_index(index),
-                playlist::DockAction::AddFiles => {
-                    self.open_dialog(DialogPurpose::AddFiles, ui.ctx());
-                }
-                playlist::DockAction::SavePlaylist => {
-                    self.open_dialog(DialogPurpose::SavePlaylist, ui.ctx());
-                }
-                playlist::DockAction::LoadPlaylist => {
-                    self.open_dialog(DialogPurpose::LoadPlaylist, ui.ctx());
-                }
-            }
-        }
-        // Playlist hover preview: one keyframe slideshow at a time, driven
-        // from the item under the pointer (the panel reports it every shown
-        // frame). Leaving the item, dragging or hovering its remove button
-        // stops it and releases its RAM.
-        let hovered = if plan.playlist == crate::ui::layout::PlaylistState::Expanded {
-            self.playlist.panel.hovered.clone()
-        } else {
-            None
-        };
-        let storyboard_enabled = self.settings.bool_setting("storyboard/enabled");
-        self.storyboard
-            .update_hover(ui.ctx(), now, hovered.as_ref(), storyboard_enabled);
-
-        // The panel background for this frame: opaque when stacked, the
-        // configured alpha when overlaying. Shared with the center indicator.
-        let panel_opacity = self
-            .settings
-            .get_f64("controls/overlayOpacity")
-            .unwrap_or(0.85) as f32;
-        let panel_background = control_panel::panel_background(
-            self.tokens.chrome,
-            mode,
-            if mode == PlacementMode::Overlay {
-                panel_opacity
-            } else {
-                1.0
-            },
-        );
-        let mut control_rect = egui::Rect::NOTHING;
-        if !minimal && mode == PlacementMode::Stacked && !decision.hidden {
-            let advanced_visible = self
-                .settings
-                .get_bool("controls/advancedVisible")
-                .unwrap_or(false);
-            let background = panel_background;
-            // No panel frame or separator: the panel must be exactly the
-            // content frame the overlay also draws, so switching placements
-            // moves nothing inside.
-            let panel = egui::Panel::bottom("control-panel")
-                .frame(egui::Frame::NONE)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                        self.control_panel_contents(ui, now, facts);
-                    });
-                });
-            // The panel's response rect is its outer content rect, which can
-            // reach past the space the dock gave it; hit tests and autohide
-            // must only ever see the visible part.
-            control_rect = panel.response.rect.intersect(plan.content);
-            self.control_panel_state.set_panel_rect(control_rect);
-        }
-
-        let mut panels_time = panels_start.elapsed();
-
-        // No frame padding: the video surface sits flush against the edges.
-        let mut video_input = None;
-        // While scrubbing (and until the exact frame is ready) the thumbnail
-        // takes the video's place, covering exactly the same rect.
-        let overlay_texture = self
-            .storyboard
-            .overlay_texture(self.seek.seek_bar.is_scrubbing(), self.seek.seek_handoff.is_some());
-        let central = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(self.tokens.canvas))
-            .show(ui, |ui| {
-                match &overlay_texture {
-                    Some(texture) => {
-                        // mpv's own integer picture rect, so the overlay sits
-                        // exactly on the video frame; a float fit can be 1 px
-                        // off and the switch flashes. Falls back while mpv's
-                        // numbers lag a resize.
-                        let picture = self.player.video_picture().and_then(|picture| {
-                            crate::ui::video_surface::picture_rect(
-                                ui.max_rect(),
-                                picture,
-                                ui.pixels_per_point(),
-                            )
-                        });
-                        crate::ui::video_surface::paint_thumbnail(ui, texture, picture)
-                    }
-                    None => {
-                        // While the user drags a panel edge, mpv keeps its
-                        // render size and the frame is scaled instead: mpv
-                        // reconfigures its output on every size change, which
-                        // was the remaining 64-140 ms stall.
-                        let video_width = ui.max_rect().width();
-                        let pointer_down = ui.input(|input| input.pointer.any_down());
-                        let resizing =
-                            is_resizing(pointer_down, self.last_video_width, video_width);
-                        self.last_video_width = Some(video_width);
-                        let resize = resizing.then(|| crate::player::renderer::Resize {
-                            margins: self.player.video_picture().map(|picture| {
-                                (
-                                    picture.margin_top as i32,
-                                    picture.margin_bottom as i32,
-                                    picture.margin_left as i32,
-                                    picture.margin_right as i32,
-                                )
-                            }),
-                        });
-                        crate::ui::video_surface::paint_video(
-                            ui,
-                            self.renderer.as_ref().map(|r| r.handle()),
-                            self.perf.as_ref().map(|perf| perf.video_timer()),
-                            resize,
-                        )
-                    }
-                }
-                // Center play indicator (animated) over the video picture.
-                let picture = self
-                    .player
-                    .video_picture()
-                    .and_then(|picture| {
-                        crate::ui::video_surface::picture_rect(
-                            ui.max_rect(),
-                            picture,
-                            ui.pixels_per_point(),
-                        )
-                    })
-                    .unwrap_or_else(|| ui.max_rect());
-                crate::ui::video_surface::paint_pause_indicator(
-                    ui,
-                    picture,
-                    &self.pause_indicator,
-                    panel_background,
-                );
-                // Capture input now; the gesture filter needs the final
-                // control-panel rect, known only after every panel is drawn.
-                let response = ui.interact(
-                    ui.max_rect(),
-                    ui.id().with("video-gestures"),
-                    egui::Sense::click_and_drag(),
-                );
-                video_input = Some(VideoInput {
-                    rect: ui.max_rect(),
-                    events: ui.input(|input| input.events.clone()),
-                    ctrl: ui.input(|input| input.modifiers.ctrl),
-                    pointer: ui.input(|input| input.pointer.hover_pos()),
-                    layer: ui.layer_id(),
-                    response,
-                });
-            });
-        self.last_video_rect = Some(central.response.rect);
-
-        // Collapsed playlist: a floating toggle over the video's top-right
-        // corner. It reserves no layout space (the video owns the whole
-        // content column) and sits above the video like the overlay control
-        // panel at the bottom. The icon is flipped from the expanded header's
-        // collapse chevron.
-        if plan.playlist == crate::ui::layout::PlaylistState::Collapsed {
-            self.playlist.show_collapsed_toggle(
-                ui,
-                central.response.rect,
-                &self.tokens,
-                &self.settings,
-            );
-        }
-
-        // Overlay control panel: an Area above the video, anchored to the
-        // bottom of the video area (above the status bar when visible). Middle
-        // order keeps it below menus and dialog windows, which are drawn later.
-        if !minimal && mode == PlacementMode::Overlay && !decision.hidden {
-            let overlay_start = Instant::now();
-            let video_rect = central.response.rect;
-            let window_rect = ui.ctx().content_rect();
-            let offset = egui::vec2(video_rect.min.x, -(window_rect.max.y - video_rect.max.y));
-            let advanced_visible = self
-                .settings
-                .get_bool("controls/advancedVisible")
-                .unwrap_or(false);
-            let background = panel_background;
-            let area = egui::Area::new(egui::Id::new("control-panel-overlay"))
-                .order(egui::Order::Middle)
-                .anchor(egui::Align2::LEFT_BOTTOM, offset)
-                .show(ui.ctx(), |ui| {
-                    ui.set_width(video_rect.width());
-                    control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                        self.control_panel_contents(ui, now, facts);
-                    });
-                });
-            // The Area is anchored to the video and must stay inside it: the
-            // transport row wraps instead of overflowing (layout contract).
-            // +4: a wrapped row reports one item spacing past the last widget
-            // it could not place (egui measurement, nothing is painted there).
-            debug_assert!(
-                area.response.rect.max.x <= video_rect.max.x + 4.0,
-                "control panel {:?} escaped the video {:?}",
-                area.response.rect,
-                video_rect
-            );
-            control_rect = area.response.rect.intersect(video_rect);
-            self.control_panel_state.set_panel_rect(control_rect);
-            panels_time += overlay_start.elapsed();
-        }
-
-        // Keep subtitles above the control panel while it is visible. mpv's
-        // margin is in 720p-scaled units: scale = video_height / 720.
-        let video_height = central.response.rect.height().max(1.0);
-        let panel_height = if control_rect == egui::Rect::NOTHING {
-            0.0
-        } else {
-            control_rect.height()
-        };
-        self.subtitle
-            .update_margin(&mut self.player, panel_height, video_height);
-
-        // Feed pointer events from egui into the gesture recognizer, after all
-        // panels exist: clicks on the control panel must never toggle playback.
-        if let Some(input) = video_input {
-            let VideoInput {
-                rect,
-                events,
-                ctrl,
-                pointer,
-                layer,
-                response,
-            } = input;
-            let ctx = ui.ctx().clone();
-            let mut gestures = Vec::new();
-            for event in events {
-                // Only where the video is the topmost layer and no control
-                // panel covers the pointer.
-                let top_layer_at = |pos: egui::Pos2| ctx.layer_id_at(pos) == Some(layer);
-                if !crate::ui::video_surface::event_hits_video(
-                    rect,
-                    &event,
-                    pointer,
-                    &top_layer_at,
-                    control_rect,
-                ) {
-                    continue;
-                }
-                match event {
-                    egui::Event::PointerButton { pos, button, pressed, .. } => {
-                        let kind = if button == egui::PointerButton::Primary {
-                            MouseButton::Left
-                        } else {
-                            MouseButton::Right
-                        };
-                        if pressed {
-                            if let Some(g) = self.gesture.press(kind, pos) {
-                                gestures.push(g);
-                            }
-                        } else if let Some(g) = self.gesture.release(pos, now) {
-                            gestures.push(g);
-                        }
-                    }
-                    egui::Event::PointerMoved(pos) => {
-                        if let Some(g) = self.gesture.pointer_move(pos) {
-                            gestures.push(g);
-                        }
-                    }
-                    egui::Event::MouseWheel { delta, .. } => {
-                        if let Some(g) = self.gesture.wheel(delta.y, ctrl) {
-                            gestures.push(g);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let pointer_over_panel = pointer.is_some_and(|pos| control_rect.contains(pos));
-            if !pointer_over_panel && response.double_clicked() {
-                if let Some(g) = self.gesture.double_click() {
-                    gestures.push(g);
-                }
-            }
-            for gesture in gestures {
-                self.apply_gesture(gesture, ui);
-            }
-        }
-
-        if !self.checkables.fullscreen {
-            crate::ui::title_bar::resize_handles(ui);
-        }
-
-        // Right-click menus on the video surface and the control panel.
-        let just_opened = context_menu::detect(
-            ui,
-            central.response.rect,
-            control_rect,
-            &mut self.context_menu,
-        );
-        if let Some(command) = context_menu::show(
-            ui.ctx(),
-            &mut self.context_menu,
-            &mut self.checkables,
-            &mut self.settings,
-            &mut self.ui_state,
-            just_opened,
-        ) {
-            self.checkables.push_command(command);
-        }
-
-        // Preferences and Keyboard Shortcuts windows. Fullscreen shows only
-        // the video, control panel and right-click menu; dialogs requested in
-        // fullscreen leave it first (see leave_fullscreen_for_dialog), and any
-        // dialog already open is hidden until fullscreen ends.
-        if !self.checkables.fullscreen {
-            let outcome = dialogs::show(ui.ctx(), &mut self.dialogs, &mut self.settings);
-            if outcome.preferences_applied {
-                let speed = self.settings.f64_setting("playback/defaultSpeed");
-                let _ = self.player.set_speed(speed);
-                if outcome.resume_history_cleared {
-                    self.seek.resume_offer = None;
-                }
-                self.subtitle.reload_prefs(
-                    &self.settings,
-                    &mut self.player,
-                    &mut self.checkables,
-                    &self.playlist.playlist,
-                );
-                notify_info("Preferences applied");
-            }
-            if let Some(enabled) = outcome.storyboard_enabled {
-                self.storyboard.apply_enabled(
-                    enabled,
-                    &mut self.settings,
-                    &self.player,
-                    &self.playlist.playlist,
-                );
-            }
-            if let Some(threads) = outcome.storyboard_threads {
-                // Apply now: reload the active storyboard with the new thread
-                // count (the cached keyframe grid is resumed, not rescanned).
-                self.storyboard.set_threads(
-                    threads,
-                    &self.settings,
-                    &self.player,
-                    &self.playlist.playlist,
-                );
-            }
-            if let Some(url) = outcome.open_url {
-                self.open_paths(vec![PathBuf::from(url)], true);
-            }
-        }
-
-        // Remember the window geometry for the next launch (saved on exit).
-        self.window_maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
-        if let Some(rect) = ui.input(|input| input.viewport().outer_rect) {
-            if !self.window_maximized {
-                self.last_window_rect = Some(rect);
-            }
-        }
-
-        // Deferred work: dialogs, background jobs, queued commands and the
-        // playlist sequencer run once per frame after every UI surface.
-        if !self.checkables.fullscreen {
-            self.pump_file_dialog(ui.ctx());
-        }
-        let jobs_start = Instant::now();
-        for index in self.playlist.pump_jobs() {
-            self.play_playlist_index(index);
-        }
-        events_time += jobs_start.elapsed();
-        self.run_commands(ui.ctx());
-        self.seek
-            .pump_seek_queue(&mut self.player, &self.settings, now);
-        // Hand the screen back to the video once mpv reports the seek done.
-        if self.seek.pump_handoff(&mut self.player, now) {
-            // hover_thumbnail is deliberately kept: the tooltip is drawn
-            // before the hover update next frame, so clearing it here blinks
-            // the thumbnail off for one frame when playback starts.
-            self.storyboard.overlay_thumbnail = None;
-        }
-        self.sync_checkable_effects(ui.ctx());
-        self.handle_end_of_file();
-        self.handle_dropped_files(ui.ctx());
-        self.handle_startup_path();
-        for index in self.playlist.poll_forwarded(ui.ctx(), &self.settings) {
-            self.play_playlist_index(index);
-        }
-        self.seek
-            .persist_resume(now, &mut self.settings, &self.player, &self.playlist.playlist);
-        self.persist_ui_state(now);
-        let playlist_rows = self.playlist.playlist.len();
-        if let Some(perf) = &mut self.perf {
-            perf.end_frame(events_time, panels_time, playlist_rows);
-        }
+        frame::frame(self, ui, frame);
     }
 
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
@@ -1687,20 +830,8 @@ impl eframe::App for VidCraftApp {
         self.seek
             .save_resume_now(&mut self.settings, &self.player, &self.playlist.playlist);
         // Flush UI state and the window geometry once, at shutdown.
-        if !self.window_maximized && !self.checkables.fullscreen {
-            if let Some(rect) = self.last_window_rect {
-                self.settings.set(
-                    "window/normalGeometry",
-                    format!(
-                        "{:.0},{:.0},{:.0},{:.0}",
-                        rect.min.x,
-                        rect.min.y,
-                        rect.width(),
-                        rect.height()
-                    ),
-                );
-            }
-        }
+        self.chrome
+            .save_geometry(&mut self.settings, self.checkables.fullscreen);
         let checkables = &self.checkables;
         let order = &self.playlist.order;
         let volume = self.player.volume();
@@ -1736,32 +867,6 @@ pub(crate) fn notify_info(message: impl Into<String>) {
     eprintln!("vidcraft: {}", message.into());
 }
 
-/// A panel-edge drag: the video area changed while the pointer is down.
-fn is_resizing(pointer_down: bool, last_width: Option<f32>, width: f32) -> bool {
-    pointer_down && last_width.is_some_and(|last| (last - width).abs() > 0.5)
-}
-
-/// The file dialog is done (cancelled or fully consumed): the purpose must
-/// not survive it.
-fn file_dialog_finished(state: &egui_file_dialog::DialogState) -> bool {
-    matches!(
-        state,
-        egui_file_dialog::DialogState::Closed | egui_file_dialog::DialogState::Cancelled
-    )
-}
-
-/// Parse a stored `x,y,w,h` window geometry.
-fn parse_geometry(text: &str) -> Option<(egui::Pos2, egui::Vec2)> {
-    let values: Vec<f32> = text
-        .split(',')
-        .map(|part| part.trim().parse::<f32>().ok())
-        .collect::<Option<Vec<f32>>>()?;
-    match values.as_slice() {
-        [x, y, w, h] if *w > 0.0 && *h > 0.0 => Some((egui::pos2(*x, *y), egui::vec2(*w, *h))),
-        _ => None,
-    }
-}
-
 /// Run the egui app with the given settings, optional startup file path,
 /// fullscreen/pause flags and initialized player backend.
 pub fn run(
@@ -1782,7 +887,7 @@ pub fn run(
         .with_min_inner_size(crate::ui::layout::MIN_WINDOW_SIZE)
         .with_inner_size([900.0, 600.0]);
     if let Some((position, size)) =
-        parse_geometry(settings.get("window/normalGeometry").unwrap_or(""))
+        chrome::parse_geometry(settings.get("window/normalGeometry").unwrap_or(""))
     {
         viewport = viewport.with_position(position).with_inner_size(size);
     }
@@ -1813,10 +918,10 @@ pub fn run(
                 .with_paths(paths)
                 .with_forwarded_paths(forwarded_paths)
                 .with_startup_flags(pause_at_startup);
-            app.applied_always_on_top = startup_always_on_top;
+            app.chrome.applied_always_on_top = startup_always_on_top;
             if fullscreen_at_startup {
                 // The viewport is already fullscreen: don't toggle it again.
-                app.applied_fullscreen = true;
+                app.chrome.applied_fullscreen = true;
                 app.checkables.fullscreen = true;
             }
             app.attach_gl(cc.gl.clone(), cc.get_proc_address.clone());
