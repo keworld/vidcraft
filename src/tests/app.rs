@@ -122,12 +122,12 @@ fn the_pause_indicator_ignores_transitions_and_the_end() {
 #[test]
 fn the_playlist_width_is_persisted_after_the_drag() {
     let start = Instant::now();
-    assert_eq!(settled_width(start, Some(start), 300.0), None);
+    assert_eq!(playlist::settled_width(start, Some(start), 300.0), None);
     assert_eq!(
-        settled_width(start + Duration::from_millis(600), Some(start), 300.0),
+        playlist::settled_width(start + Duration::from_millis(600), Some(start), 300.0),
         Some(300.0)
     );
-    assert_eq!(settled_width(start, None, 300.0), None);
+    assert_eq!(playlist::settled_width(start, None, 300.0), None);
 }
 
 #[test]

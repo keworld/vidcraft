@@ -9,11 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::actions::CheckableState;
 use crate::input_flow::{self, InputFacts, InputFlow};
-use crate::jobs::{JobRequest, JobResult, Jobs};
-use crate::library::folder_scan::ScanError;
-use crate::library::recent_files::{self, RecentFiles};
-use crate::playlist::order::{PlaybackEndReason, PlaybackOrder, RepeatMode};
-use crate::playlist::{Playlist, PlaylistItem};
+use crate::jobs::JobRequest;
+use crate::playlist::order::{PlaybackEndReason, RepeatMode};
 use crate::player::renderer::Renderer;
 use crate::player::types::{EndReason, PlaybackState};
 use crate::player::Player;
@@ -22,7 +19,6 @@ use crate::theme::{self, AppearanceMode, ThemeId, Tokens};
 use crate::ui::context_menu::{self, ContextMenuState};
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
 use crate::ui::dialogs::{self, DialogsState};
-use crate::ui::playlist_panel::{self, PlaylistPanelState, PlaylistRequest};
 use crate::ui::title_bar::TitleBarState;
 use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
 use crate::ui_state::{self, UiState, UiValue};
@@ -30,6 +26,7 @@ use crate::ui_state::{self, UiState, UiValue};
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
 mod seek;
+mod playlist;
 mod storyboard;
 mod subtitle;
 
@@ -62,9 +59,6 @@ pub struct VidCraftApp {
     renderer: Option<Renderer>,
     player: Player,
     settings: Settings,
-    startup_paths: Vec<String>,
-    /// Paths forwarded by later launches in one-instance mode (empty = focus).
-    forwarded_paths: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     checkables: CheckableState,
     gl: Option<Arc<glow::Context>>,
     proc_address: Option<ProcAddress>,
@@ -80,9 +74,6 @@ pub struct VidCraftApp {
     /// Deadline of the held first frame after a media switch: playback is
     /// released when a frame is ready (or the deadline passes).
     pending_autoplay: Option<Instant>,
-    /// Playlist dock width, persisted after the user stops dragging it.
-    playlist_width: f32,
-    playlist_width_changed_at: Option<Instant>,
     storyboard: storyboard::StoryboardController,
     /// Fullscreen cursor auto-hide state.
     cursor_autohide: CursorAutohide,
@@ -90,11 +81,7 @@ pub struct VidCraftApp {
     title_bar_state: TitleBarState,
     applied_theme: Option<(ThemeId, bool)>,
     tokens: Tokens,
-    playlist: Playlist,
-    playlist_order: PlaybackOrder,
-    recent_files: RecentFiles,
-    playlist_panel: PlaylistPanelState,
-    jobs: Jobs,
+    playlist: playlist::PlaylistController,
     file_dialog: egui_file_dialog::FileDialog,
     /// Bumped on every file-dialog opening: a fresh egui window id makes it
     /// reopen centered instead of at the last dragged position.
@@ -201,13 +188,6 @@ const ZOOM_STEP: f64 = 1.25;
 /// Bounds of the zoom factor (1.0 = fit).
 const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
 
-fn shuffle_seed() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos() ^ elapsed.as_secs() as u32)
-        .unwrap_or(1)
-}
-
 impl VidCraftApp {
     pub fn new(settings: Settings, mut player: Player) -> Self {
         // Restore the persisted UI state into the live widgets/player.
@@ -225,20 +205,10 @@ impl VidCraftApp {
         checkables.panscan = ui_state.bool(ui_state::PANSCAN);
         checkables.always_on_top = ui_state.bool(ui_state::ALWAYS_ON_TOP);
 
-        let mut playlist_order = PlaybackOrder::new(shuffle_seed());
-        let repeat =
+        checkables.repeat =
             RepeatMode::from_i32(ui_state.int(ui_state::REPEAT_MODE) as i32)
                 .unwrap_or(RepeatMode::Off);
-        playlist_order.set_repeat_mode(repeat);
-        let shuffle = ui_state.bool(ui_state::SHUFFLE);
-        playlist_order.set_shuffle(shuffle);
-        playlist_order
-            .set_stop_after_current(ui_state.bool(ui_state::STOP_AFTER_CURRENT));
-        checkables.repeat = repeat;
-        checkables.shuffle = shuffle;
-
-        let recent_files =
-            RecentFiles::from_setting(settings.get(recent_files::SETTINGS_KEY).unwrap_or(""));
+        checkables.shuffle = ui_state.bool(ui_state::SHUFFLE);
         let file_dialog = egui_file_dialog::FileDialog::with_file_system(
             // Only labelled data/video mounts - never the system drive.
             crate::ui::file_devices::VidCraftFileSystem::shared(),
@@ -254,14 +224,6 @@ impl VidCraftApp {
             .add_save_extension("Playlist", "m3u8")
             .default_save_extension("Playlist");
 
-        // Preview width is persisted (Ctrl+wheel zoom in the playlist).
-        let playlist_panel = PlaylistPanelState::with_preview_width(
-            settings
-                .get_f64("playlist/previewWidth")
-                .map(|width| width as f32),
-        );
-        // Dock width: restored at startup, saved after the drag.
-        let playlist_width = settings.f64_setting("playlist/width") as f32;
         let applied_mute = checkables.mute;
         let subtitle = subtitle::SubtitleController::new(&settings, &mut player);
         // The window starts unfullscreen unless run() restores it, so let the
@@ -270,12 +232,11 @@ impl VidCraftApp {
         let applied_panscan = checkables.panscan;
         let applied_always_on_top = checkables.always_on_top;
         let storyboard = storyboard::StoryboardController::new(&settings);
+        let playlist = playlist::PlaylistController::new(&settings, &ui_state);
         Self {
             renderer: None,
             player,
             settings,
-            startup_paths: Vec::new(),
-            forwarded_paths: None,
             checkables,
             gl: None,
             proc_address: None,
@@ -285,19 +246,13 @@ impl VidCraftApp {
             last_video_width: None,
             pause_indicator: Default::default(),
             pending_autoplay: None,
-            playlist_width,
-            playlist_width_changed_at: None,
             storyboard,
             cursor_autohide: CursorAutohide::default(),
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
             applied_theme: None,
             tokens: theme::tokens_for(ThemeId::ProMedium),
-            playlist: Playlist::new(),
-            playlist_order,
-            recent_files,
-            playlist_panel,
-            jobs: Jobs::new(),
+            playlist,
             file_dialog,
             file_dialog_generation: 0,
             file_preview: Default::default(),
@@ -327,7 +282,7 @@ impl VidCraftApp {
     }
 
     pub fn with_paths(mut self, paths: Vec<String>) -> Self {
-        self.startup_paths = paths;
+        self.playlist.startup_paths = paths;
         self
     }
 
@@ -336,7 +291,7 @@ impl VidCraftApp {
         mut self,
         forwarded: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
     ) -> Self {
-        self.forwarded_paths = forwarded;
+        self.playlist.forwarded_paths = forwarded;
         self
     }
 
@@ -366,8 +321,8 @@ impl VidCraftApp {
     fn play_playlist_index(&mut self, index: usize) {
         // Remember where the outgoing file was before its state disappears.
         self.seek
-            .save_resume_now(&mut self.settings, &self.player, &self.playlist);
-        let Some(item) = self.playlist.item_at(index) else {
+            .save_resume_now(&mut self.settings, &self.player, &self.playlist.playlist);
+        let Some(item) = self.playlist.playlist.item_at(index) else {
             return;
         };
         let path = item.path.clone();
@@ -375,17 +330,17 @@ impl VidCraftApp {
         let title = item.title.clone();
         match self.player.load(&path, &audio_url) {
             Ok(()) => {
-                self.playlist.set_current_index(Some(index));
-                self.playlist_order
-                    .on_current_changed(index as i32, self.playlist.len() as i32);
+                self.playlist.playlist.set_current_index(Some(index));
+                self.playlist.order
+                    .on_current_changed(index as i32, self.playlist.playlist.len() as i32);
                 // Hold the first frame before starting: unpausing right after
                 // loadfile played audio before the picture and skipped the
                 // first frames. Released in update() once a frame is ready
                 // (or after AUTOPLAY_WAIT); an explicit play/pause wins.
                 let _ = self.player.pause();
                 self.pending_autoplay = Some(Instant::now() + AUTOPLAY_WAIT);
-                if self.recent_files.add(&path) {
-                    self.persist_recent();
+                if self.playlist.recent.add(&path) {
+                    self.playlist.persist_recent(&mut self.settings);
                 }
                 notify_info(format!("Playing {title}"));
             }
@@ -394,15 +349,15 @@ impl VidCraftApp {
     }
 
     fn play_next(&mut self, reason: PlaybackEndReason) {
-        if self.playlist.current_index_i32() < 0 {
-            if !self.playlist.is_empty() {
+        if self.playlist.playlist.current_index_i32() < 0 {
+            if !self.playlist.playlist.is_empty() {
                 self.play_playlist_index(0);
             }
             return;
         }
-        let next = self.playlist_order.next(
-            self.playlist.current_index_i32(),
-            self.playlist.len() as i32,
+        let next = self.playlist.order.next(
+            self.playlist.playlist.current_index_i32(),
+            self.playlist.playlist.len() as i32,
             reason,
         );
         if let Some(index) = next {
@@ -411,23 +366,43 @@ impl VidCraftApp {
     }
 
     fn play_previous(&mut self) {
-        if self.playlist.current_index_i32() < 0 {
-            if !self.playlist.is_empty() {
+        if self.playlist.playlist.current_index_i32() < 0 {
+            if !self.playlist.playlist.is_empty() {
                 self.play_playlist_index(0);
             }
             return;
         }
-        let previous = self.playlist_order.previous(
-            self.playlist.current_index_i32(),
-            self.playlist.len() as i32,
+        let previous = self.playlist.order.previous(
+            self.playlist.playlist.current_index_i32(),
+            self.playlist.playlist.len() as i32,
             self.player.position(),
         );
         match previous {
-            Some(index) if index == self.playlist.current_index_i32() => {
+            Some(index) if index == self.playlist.playlist.current_index_i32() => {
                 let _ = self.player.seek_absolute(0.0, false);
             }
             Some(index) => self.play_playlist_index(index as usize),
             None => {}
+        }
+    }
+
+    /// Append paths and start the first one when asked.
+    fn open_paths(&mut self, paths: Vec<PathBuf>, play_first: bool) {
+        if let Some(index) = self
+            .playlist
+            .open_paths(paths, play_first, &self.settings)
+        {
+            self.play_playlist_index(index);
+        }
+    }
+
+    /// Append paths and start the newest (last added) item.
+    fn open_paths_play_newest(&mut self, paths: Vec<PathBuf>) {
+        if let Some(index) = self
+            .playlist
+            .open_paths_play_newest(paths, &self.settings)
+        {
+            self.play_playlist_index(index);
         }
     }
 
@@ -439,7 +414,7 @@ impl VidCraftApp {
                 // have stopped before the end), so without this an already
                 // watched video would reopen near its end.
                 self.seek
-                    .forget_resume_for_current(&mut self.settings, &self.playlist);
+                    .forget_resume_for_current(&mut self.settings, &self.playlist.playlist);
                 self.play_next(PlaybackEndReason::EndOfFile);
             }
             Some(EndReason::Error) => notify_error("Playback failed"),
@@ -448,52 +423,6 @@ impl VidCraftApp {
     }
 
     // ----- files, folders and jobs --------------------------------------------
-
-    /// Append paths (folders are scanned) and return the playlist indexes
-    /// they resolve to, in order. A file already in the playlist resolves to
-    /// its existing item instead of being added twice.
-    fn append_paths(&mut self, paths: Vec<PathBuf>) -> Vec<usize> {
-        let mut targets = Vec::new();
-        for path in paths {
-            if path.is_dir() {
-                self.start_scan(path.to_string_lossy().into_owned(), false);
-            } else {
-                let text = path.to_string_lossy().into_owned();
-                if let Some(existing) = self.playlist.index_of_path(&text) {
-                    targets.push(existing);
-                } else if self.playlist.append_item(&text, "", None).is_some() {
-                    targets.push(self.playlist.len() - 1);
-                }
-            }
-        }
-        targets
-    }
-
-    fn open_paths(&mut self, paths: Vec<PathBuf>, play_first: bool) {
-        let added = self.append_paths(paths);
-        if play_first {
-            if let Some(index) = added.first() {
-                self.play_playlist_index(*index);
-            }
-        }
-    }
-
-    /// Append paths and start the newest (last added) item.
-    fn open_paths_play_newest(&mut self, paths: Vec<PathBuf>) {
-        let added = self.append_paths(paths);
-        if let Some(index) = added.last() {
-            self.play_playlist_index(*index);
-        }
-    }
-
-    fn start_scan(&mut self, folder: String, replace: bool) {
-        let recursive = self.settings.bool_setting("scanRecursive");
-        self.jobs.spawn(JobRequest::ScanFolder {
-            folder,
-            recursive,
-            replace,
-        });
-    }
 
     /// Leave fullscreen before showing a dialog: fullscreen may only show the
     /// video, the control panel and the right-click menu. Stored preferences
@@ -576,7 +505,8 @@ impl VidCraftApp {
             DialogPurpose::OpenFolder => {
                 if let Some(path) = single {
                     self.dialog_purpose = None;
-                    self.start_scan(path.to_string_lossy().into_owned(), true);
+                    self.playlist
+                        .start_scan(path.to_string_lossy().into_owned(), true, &self.settings);
                 }
             }
             DialogPurpose::OpenSubtitle => {
@@ -588,7 +518,7 @@ impl VidCraftApp {
             DialogPurpose::LoadPlaylist => {
                 if let Some(path) = single {
                     self.dialog_purpose = None;
-                    self.jobs.spawn(JobRequest::LoadPlaylist {
+                    self.playlist.jobs.spawn(JobRequest::LoadPlaylist {
                         path: path.to_string_lossy().into_owned(),
                     });
                 }
@@ -599,68 +529,11 @@ impl VidCraftApp {
                     if path.extension().is_none() {
                         path.set_extension("m3u8");
                     }
-                    self.jobs.spawn(JobRequest::SavePlaylist {
+                    self.playlist.jobs.spawn(JobRequest::SavePlaylist {
                         path: path.to_string_lossy().into_owned(),
-                        items: self.playlist.items().to_vec(),
+                        items: self.playlist.playlist.items().to_vec(),
                     });
                 }
-            }
-        }
-    }
-
-    fn pump_jobs(&mut self) {
-        for result in self.jobs.poll() {
-            match result {
-                JobResult::Scanned {
-                    folder,
-                    replace,
-                    result,
-                } => match result {
-                    Ok(items) => {
-                        let items: Vec<PlaylistItem> = items
-                            .into_iter()
-                            .map(|item| PlaylistItem {
-                                path: item.path,
-                                title: item.title,
-                                ..PlaylistItem::default()
-                            })
-                            .collect();
-                        if replace {
-                            let current = self
-                                .playlist
-                                .current_item()
-                                .map(|item| item.path.clone())
-                                .unwrap_or_default();
-                            self.playlist.replace_items(items, &current);
-                            if !self.playlist.is_empty() {
-                                let index = self.playlist.current_index().unwrap_or(0);
-                                self.play_playlist_index(index);
-                            }
-                        } else if !items.is_empty() {
-                            let row = self.playlist.len();
-                            self.playlist.insert_items(row, items);
-                        }
-                        notify_info(format!("Scanned {folder}"));
-                    }
-                    Err(ScanError::Cancelled) => {}
-                    Err(ScanError::Io(message)) => notify_error(message),
-                },
-                JobResult::PlaylistLoaded { path, result } => match result {
-                    Ok(items) => {
-                        let current = self
-                            .playlist
-                            .current_item()
-                            .map(|item| item.path.clone())
-                            .unwrap_or_default();
-                        self.playlist.replace_items(items, &current);
-                        notify_info(format!("Loaded playlist {path}"));
-                    }
-                    Err(message) => notify_error(message),
-                },
-                JobResult::PlaylistSaved { path, result } => match result {
-                    Ok(()) => notify_info(format!("Saved playlist {path}")),
-                    Err(message) => notify_error(message),
-                },
             }
         }
     }
@@ -730,7 +603,7 @@ impl VidCraftApp {
                 "file.openRecent" => {
                     // The menu is a submenu; as a shortcut it opens the most
                     // recent file.
-                    if let Some(path) = self.recent_files.paths().first().cloned() {
+                    if let Some(path) = self.playlist.recent.paths().first().cloned() {
                         self.open_paths(vec![PathBuf::from(path)], true);
                     }
                 }
@@ -773,17 +646,17 @@ impl VidCraftApp {
                 }
                 "playlist.add" => self.open_dialog(DialogPurpose::AddFiles, ctx),
                 "playlist.remove" => {
-                    if let Some(index) = self.playlist_panel.selected.take() {
-                        let _ = self.playlist.remove_rows(index, 1);
-                    } else if let Some(index) = self.playlist.current_index() {
-                        let _ = self.playlist.remove_rows(index, 1);
+                    if let Some(index) = self.playlist.panel.selected.take() {
+                        let _ = self.playlist.playlist.remove_rows(index, 1);
+                    } else if let Some(index) = self.playlist.playlist.current_index() {
+                        let _ = self.playlist.playlist.remove_rows(index, 1);
                     }
                 }
-                "playlist.clear" => self.playlist.clear(),
+                "playlist.clear" => self.playlist.playlist.clear(),
                 "playlist.sort" => {
-                    let _ = self.playlist.sort_items(
-                        self.playlist_panel.sort_mode,
-                        self.playlist_panel.sort_ascending,
+                    let _ = self.playlist.playlist.sort_items(
+                        self.playlist.panel.sort_mode,
+                        self.playlist.panel.sort_ascending,
                     );
                 }
                 "tools.customizeToolbar" => {
@@ -803,8 +676,8 @@ impl VidCraftApp {
                     dialogs::open_about(&mut self.dialogs);
                 }
                 "recent.clear" => {
-                    if self.recent_files.clear() {
-                        self.persist_recent();
+                    if self.playlist.recent.clear() {
+                        self.playlist.persist_recent(&mut self.settings);
                     }
                 }
                 "reset.uiLayout" => {
@@ -821,7 +694,7 @@ impl VidCraftApp {
                             self.subtitle.select_track(Some(id), &mut self.player, &mut self.checkables, &mut self.settings);
                         }
                     } else if let Some(encoding) = other.strip_prefix("subtitle.encoding:") {
-                        self.subtitle.set_encoding(encoding, &mut self.player, &mut self.settings, &mut self.checkables, &self.playlist);
+                        self.subtitle.set_encoding(encoding, &mut self.player, &mut self.settings, &mut self.checkables, &self.playlist.playlist);
                     } else if let Some(path) = other.strip_prefix("open:") {
                         self.open_paths(vec![PathBuf::from(path)], true);
                     }
@@ -891,38 +764,19 @@ impl VidCraftApp {
                 },
             ));
         }
-        if self.playlist_order.repeat_mode() != self.checkables.repeat {
-            self.playlist_order.set_repeat_mode(self.checkables.repeat);
+        if self.playlist.order.repeat_mode() != self.checkables.repeat {
+            self.playlist.order.set_repeat_mode(self.checkables.repeat);
         }
-        if self.playlist_order.shuffle() != self.checkables.shuffle {
-            self.playlist_order.set_shuffle(self.checkables.shuffle);
+        if self.playlist.order.shuffle() != self.checkables.shuffle {
+            self.playlist.order.set_shuffle(self.checkables.shuffle);
         }
-        self.persist_order_settings();
-    }
-
-    fn persist_order_settings(&mut self) {
-        let repeat = self.playlist_order.repeat_mode().as_i32();
-        if self.settings.get_int("playlist/repeatMode") != Some(i64::from(repeat)) {
-            self.settings.set("playlist/repeatMode", repeat);
-            let _ = self.settings.save();
-        }
-        let shuffle = self.playlist_order.shuffle();
-        if self.settings.get_bool("playlist/shuffle") != Some(shuffle) {
-            self.settings.set("playlist/shuffle", shuffle);
-            let _ = self.settings.save();
-        }
-    }
-
-    fn persist_recent(&mut self) {
-        self.settings
-            .set(recent_files::SETTINGS_KEY, self.recent_files.to_setting());
-        let _ = self.settings.save();
+        self.playlist.persist_order_settings(&mut self.settings);
     }
 
     /// Push the live app state into the UI-state registry.
     fn sync_ui_state(&mut self) {
         let checkables = &self.checkables;
-        let order = &self.playlist_order;
+        let order = &self.playlist.order;
         let volume = self.player.volume();
         let speed = self.player.speed();
         let state = &mut self.ui_state;
@@ -958,9 +812,9 @@ impl VidCraftApp {
         self.checkables.repeat = RepeatMode::from_i32(state.int(ui_state::REPEAT_MODE) as i32)
             .unwrap_or(RepeatMode::Off);
         self.checkables.shuffle = state.bool(ui_state::SHUFFLE);
-        self.playlist_order.set_repeat_mode(self.checkables.repeat);
-        self.playlist_order.set_shuffle(self.checkables.shuffle);
-        self.playlist_order
+        self.playlist.order.set_repeat_mode(self.checkables.repeat);
+        self.playlist.order.set_shuffle(self.checkables.shuffle);
+        self.playlist.order
             .set_stop_after_current(state.bool(ui_state::STOP_AFTER_CURRENT));
         let _ = self.player.set_volume(state.int(ui_state::VOLUME) as i32);
         let _ = self.player.set_mute(self.checkables.mute);
@@ -975,18 +829,9 @@ impl VidCraftApp {
         }
         self.last_ui_persist = now;
         let mut dirty = self.ui_state.save(&mut self.settings);
-        // A Ctrl+wheel zoom of the playlist previews settles into the config.
-        if let Some(width) = self.playlist_panel.settled_preview_width(now) {
-            self.settings.set("playlist/previewWidth", width);
-            dirty = true;
-        }
-        // Same for the playlist dock width once the drag stops.
-        if let Some(width) = settled_width(now, self.playlist_width_changed_at, self.playlist_width)
-        {
-            self.playlist_width_changed_at = None;
-            self.settings.set("playlist/width", width);
-            dirty = true;
-        }
+        // The playlist preview and dock widths settle into the config once
+        // their drags stop.
+        dirty |= self.playlist.persist_widths(now, &mut self.settings);
         if dirty {
             let _ = self.settings.save();
         }
@@ -1024,33 +869,16 @@ impl VidCraftApp {
     }
 
     fn handle_startup_path(&mut self) {
-        if !self.startup_paths.is_empty() {
-            let paths: Vec<PathBuf> = self.startup_paths.drain(..).map(PathBuf::from).collect();
-            self.open_paths(paths, true);
-            // PV_PAUSE applies once the startup file is loaded.
-            if self.pause_at_startup {
-                self.pause_at_startup = false;
-                self.pending_autoplay = None;
-                let _ = self.player.pause();
-            }
-        }
-    }
-
-    /// Paths forwarded by a later launch in one-instance mode: add them to the
-    /// playlist and play the newest one in this window.
-    fn poll_forwarded_paths(&mut self, ctx: &egui::Context) {
-        let Some(receiver) = self.forwarded_paths.as_ref() else {
+        let paths = self.playlist.take_startup_paths();
+        if paths.is_empty() {
             return;
-        };
-        let mut messages = Vec::new();
-        while let Ok(message) = receiver.try_recv() {
-            messages.push(message);
         }
-        for paths in messages {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if !paths.is_empty() {
-                self.open_paths_play_newest(paths);
-            }
+        self.open_paths(paths, true);
+        // PV_PAUSE applies once the startup file is loaded.
+        if self.pause_at_startup {
+            self.pause_at_startup = false;
+            self.pending_autoplay = None;
+            let _ = self.player.pause();
         }
     }
 
@@ -1065,7 +893,7 @@ impl VidCraftApp {
             facts,
             &mut self.player,
             &self.settings,
-            &self.playlist,
+            &self.playlist.playlist,
             &mut self.ui_state,
             &mut self.input_flow,
             self.control_panel_state.last_panel_rect(),
@@ -1090,7 +918,7 @@ impl VidCraftApp {
         if changes.start_over {
             let reload =
                 self.seek
-                    .start_over(&mut self.player, &mut self.settings, &self.playlist);
+                    .start_over(&mut self.player, &mut self.settings, &self.playlist.playlist);
             if let Some(index) = reload {
                 self.play_playlist_index(index);
             }
@@ -1116,8 +944,8 @@ impl VidCraftApp {
     fn toggle_play_pause(&mut self) {
         if let Some(index) = seek::reload_target(
             self.player.idle_active(),
-            self.playlist.current_index(),
-            self.playlist.len(),
+            self.playlist.playlist.current_index(),
+            self.playlist.playlist.len(),
         ) {
             self.play_playlist_index(index);
             return;
@@ -1131,7 +959,7 @@ impl VidCraftApp {
     fn seek_and_reload(&mut self, target: f64) {
         if let Some(index) = self
             .seek
-            .seek_to_exact(&mut self.player, target, &self.playlist)
+            .seek_to_exact(&mut self.player, target, &self.playlist.playlist)
         {
             self.play_playlist_index(index);
         }
@@ -1153,11 +981,11 @@ impl VidCraftApp {
             &mut self.player,
             &self.settings,
             &mut self.checkables,
-            &self.playlist,
+            &self.playlist.playlist,
         );
         // Chapters, resume memory and pending seeks belong to the new file.
         self.seek.on_video_loaded(&self.player);
-        self.storyboard.on_video_loaded(&self.settings, &self.playlist);
+        self.storyboard.on_video_loaded(&self.settings, &self.playlist.playlist);
     }
 
     /// Dispatch the media actions bound in the shortcut table. Resolution and
@@ -1311,9 +1139,9 @@ impl eframe::App for VidCraftApp {
         }
         self.subtitle.pump(&self.player, &mut self.checkables);
         self.seek
-            .check_resume(&self.player, &mut self.settings, &self.playlist);
+            .check_resume(&self.player, &mut self.settings, &self.playlist.playlist);
         self.storyboard
-            .pump(self.pending_autoplay.is_some(), &self.player, &self.playlist);
+            .pump(self.pending_autoplay.is_some(), &self.player, &self.playlist.playlist);
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
         // request_repaint from their threads); autohide schedules its own
@@ -1427,11 +1255,11 @@ impl eframe::App for VidCraftApp {
             region: ui.available_rect_before_wrap(),
             playlist: crate::ui::layout::PlaylistInput {
                 visible: self.ui_state.effective_visible(ui_state::PLAYLIST_VISIBLE),
-                collapsed: self.playlist_panel.collapsed,
+                collapsed: self.playlist.panel.collapsed,
                 // The row width is content width; the panel's frame adds its
                 // margins outside it (egui's side panel frame).
-                min_width: self.playlist_panel.min_width + frame_margin,
-                requested_width: self.playlist_width,
+                min_width: self.playlist.panel.min_width + frame_margin,
+                requested_width: self.playlist.width,
             },
             video_min: crate::ui::layout::VIDEO_MIN_SIZE,
         };
@@ -1450,73 +1278,24 @@ impl eframe::App for VidCraftApp {
                 plan.degraded,
             );
         }
-        // A collapsed playlist reserves nothing: the video owns the whole
-        // content column and only the floating toggle is drawn later.
-        if plan.playlist == crate::ui::layout::PlaylistState::Expanded {
-            // After a temporary clamp (small window), the preferred width
-            // comes back as soon as it fits again.
-            if plan.playlist_width.max >= self.playlist_width
-                && !ui.input(|input| input.pointer.any_down())
-            {
-                crate::ui::layout::restore_preferred_width(
-                    ui.ctx(),
-                    "playlist",
-                    self.playlist_width,
-                );
-            }
-            let panel = egui::Panel::right("playlist")
-                // Restored from the config, never below the action row.
-                .default_size(plan.playlist_width.clamp(self.playlist_width))
-                // Never narrower than the action button row: it must stay on
-                // one line (measured by the panel itself).
-                .min_size(plan.playlist_width.min)
-                // Never wider than the video floor allows.
-                .max_size(plan.playlist_width.max)
-                .resizable(true);
-            self.playlist_panel.hover_image = self.storyboard.hover_image.take();
-            let shown = panel.show(ui, |ui| {
-                    let requests = playlist_panel::playlist_panel(
-                        ui,
-                        &mut self.playlist,
-                        &mut self.playlist_order,
-                        &mut self.playlist_panel,
-                        self.settings
-                            .get_f64("controls/overlayOpacity")
-                            .unwrap_or(0.85) as f32,
-                    );
-                    for request in requests {
-                        match request {
-                            PlaylistRequest::Play(index) => self.play_playlist_index(index),
-                            PlaylistRequest::AddFiles => {
-                                self.open_dialog(DialogPurpose::AddFiles, ui.ctx());
-                            }
-                            PlaylistRequest::Save => {
-                                self.open_dialog(DialogPurpose::SavePlaylist, ui.ctx());
-                            }
-                            PlaylistRequest::Load => {
-                                self.open_dialog(DialogPurpose::LoadPlaylist, ui.ctx());
-                            }
-                            PlaylistRequest::Hide => self.checkables.playlist = false,
-                            PlaylistRequest::Persist => {
-                                self.checkables.repeat = self.playlist_order.repeat_mode();
-                                self.checkables.shuffle = self.playlist_order.shuffle();
-                                self.persist_order_settings();
-                            }
-                        }
-                    }
-                });
-            // Remember the width only when the USER dragged the separator:
-            // a width change caused by the plan clamping the dock in a small
-            // window must not overwrite the saved preference.
-            let resizing = ui
-                .ctx()
-                .read_response(crate::ui::layout::panel_resize_id("playlist"))
-                .is_some_and(|response| response.dragged() || response.drag_stopped());
-            if resizing {
-                let width = shown.response.rect.width().min(plan.playlist_width.max);
-                if (width - self.playlist_width).abs() > 0.5 {
-                    self.playlist_width = width;
-                    self.playlist_width_changed_at = Some(now);
+        for action in self.playlist.show_dock(
+            ui,
+            now,
+            &plan,
+            &mut self.settings,
+            &mut self.checkables,
+            self.storyboard.hover_image.take(),
+        ) {
+            match action {
+                playlist::DockAction::Play(index) => self.play_playlist_index(index),
+                playlist::DockAction::AddFiles => {
+                    self.open_dialog(DialogPurpose::AddFiles, ui.ctx());
+                }
+                playlist::DockAction::SavePlaylist => {
+                    self.open_dialog(DialogPurpose::SavePlaylist, ui.ctx());
+                }
+                playlist::DockAction::LoadPlaylist => {
+                    self.open_dialog(DialogPurpose::LoadPlaylist, ui.ctx());
                 }
             }
         }
@@ -1525,7 +1304,7 @@ impl eframe::App for VidCraftApp {
         // frame). Leaving the item, dragging or hovering its remove button
         // stops it and releases its RAM.
         let hovered = if plan.playlist == crate::ui::layout::PlaylistState::Expanded {
-            self.playlist_panel.hovered.clone()
+            self.playlist.panel.hovered.clone()
         } else {
             None
         };
@@ -1670,37 +1449,12 @@ impl eframe::App for VidCraftApp {
         // panel at the bottom. The icon is flipped from the expanded header's
         // collapse chevron.
         if plan.playlist == crate::ui::layout::PlaylistState::Collapsed {
-            let video_rect = central.response.rect;
-            let opacity = self
-                .settings
-                .get_f64("controls/overlayOpacity")
-                .unwrap_or(0.85) as f32;
-            let background = control_panel::panel_background(
-                self.tokens.chrome,
-                PlacementMode::Overlay,
-                opacity,
+            self.playlist.show_collapsed_toggle(
+                ui,
+                central.response.rect,
+                &self.tokens,
+                &self.settings,
             );
-            let size = 26.0;
-            let margin = crate::ui::layout::COLLAPSE_BUTTON_MARGIN;
-            egui::Area::new(egui::Id::new("playlist-toggle"))
-                .order(egui::Order::Middle)
-                .fixed_pos(egui::pos2(
-                    video_rect.max.x - margin - size,
-                    video_rect.min.y + margin,
-                ))
-                .show(ui.ctx(), |ui| {
-                    if crate::ui::icons::floating_icon_button(
-                        ui,
-                        "chevron-left",
-                        size,
-                        "Expand playlist",
-                        background,
-                    )
-                    .clicked()
-                    {
-                        self.playlist_panel.collapsed = false;
-                    }
-                });
         }
 
         // Overlay control panel: an Area above the video, anchored to the
@@ -1854,7 +1608,7 @@ impl eframe::App for VidCraftApp {
                     &self.settings,
                     &mut self.player,
                     &mut self.checkables,
-                    &self.playlist,
+                    &self.playlist.playlist,
                 );
                 notify_info("Preferences applied");
             }
@@ -1863,7 +1617,7 @@ impl eframe::App for VidCraftApp {
                     enabled,
                     &mut self.settings,
                     &self.player,
-                    &self.playlist,
+                    &self.playlist.playlist,
                 );
             }
             if let Some(threads) = outcome.storyboard_threads {
@@ -1873,7 +1627,7 @@ impl eframe::App for VidCraftApp {
                     threads,
                     &self.settings,
                     &self.player,
-                    &self.playlist,
+                    &self.playlist.playlist,
                 );
             }
             if let Some(url) = outcome.open_url {
@@ -1895,7 +1649,9 @@ impl eframe::App for VidCraftApp {
             self.pump_file_dialog(ui.ctx());
         }
         let jobs_start = Instant::now();
-        self.pump_jobs();
+        for index in self.playlist.pump_jobs() {
+            self.play_playlist_index(index);
+        }
         events_time += jobs_start.elapsed();
         self.run_commands(ui.ctx());
         self.seek
@@ -1911,11 +1667,13 @@ impl eframe::App for VidCraftApp {
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());
         self.handle_startup_path();
-        self.poll_forwarded_paths(ui.ctx());
+        for index in self.playlist.poll_forwarded(ui.ctx(), &self.settings) {
+            self.play_playlist_index(index);
+        }
         self.seek
-            .persist_resume(now, &mut self.settings, &self.player, &self.playlist);
+            .persist_resume(now, &mut self.settings, &self.player, &self.playlist.playlist);
         self.persist_ui_state(now);
-        let playlist_rows = self.playlist.len();
+        let playlist_rows = self.playlist.playlist.len();
         if let Some(perf) = &mut self.perf {
             perf.end_frame(events_time, panels_time, playlist_rows);
         }
@@ -1927,7 +1685,7 @@ impl eframe::App for VidCraftApp {
         }
         // Keep the exact position of the closing file.
         self.seek
-            .save_resume_now(&mut self.settings, &self.player, &self.playlist);
+            .save_resume_now(&mut self.settings, &self.player, &self.playlist.playlist);
         // Flush UI state and the window geometry once, at shutdown.
         if !self.window_maximized && !self.checkables.fullscreen {
             if let Some(rect) = self.last_window_rect {
@@ -1944,7 +1702,7 @@ impl eframe::App for VidCraftApp {
             }
         }
         let checkables = &self.checkables;
-        let order = &self.playlist_order;
+        let order = &self.playlist.order;
         let volume = self.player.volume();
         let speed = self.player.speed();
         let state = &mut self.ui_state;
@@ -1990,12 +1748,6 @@ fn file_dialog_finished(state: &egui_file_dialog::DialogState) -> bool {
         state,
         egui_file_dialog::DialogState::Closed | egui_file_dialog::DialogState::Cancelled
     )
-}
-
-/// Width to persist once a resize has been idle long enough (taken once).
-fn settled_width(now: Instant, changed_at: Option<Instant>, width: f32) -> Option<f32> {
-    let changed_at = changed_at?;
-    (now.saturating_duration_since(changed_at) >= Duration::from_millis(500)).then_some(width)
 }
 
 /// Parse a stored `x,y,w,h` window geometry.
