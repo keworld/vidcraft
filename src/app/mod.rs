@@ -16,8 +16,7 @@ use crate::playlist::order::{PlaybackEndReason, PlaybackOrder, RepeatMode};
 use crate::playlist::{Playlist, PlaylistItem};
 use crate::player::renderer::Renderer;
 use crate::player::types::{EndReason, PlaybackState};
-use crate::player::{Chapter, Player};
-use crate::resume;
+use crate::player::Player;
 use crate::settings::Settings;
 use crate::storyboard::service::{StoryboardService, ThumbnailHit as StoryboardHit};
 use crate::subtitle::{
@@ -28,41 +27,13 @@ use crate::ui::context_menu::{self, ContextMenuState};
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
 use crate::ui::dialogs::{self, DialogsState};
 use crate::ui::playlist_panel::{self, PlaylistPanelState, PlaylistRequest};
-use crate::ui::seek_bar;
 use crate::ui::title_bar::TitleBarState;
 use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton};
 use crate::ui_state::{self, UiState, UiValue};
 
 type ProcAddress = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
-/// After releasing a scrub, the thumbnail overlay stays until mpv reports the
-/// seek finished (`PLAYBACK_RESTART`), then the video is shown again and
-/// playback resumes if it was playing before.
-#[derive(Debug, Clone, Copy)]
-struct SeekHandoff {
-    deadline: Instant,
-    resume: bool,
-}
-
-impl SeekHandoff {
-    /// Safety net only: mpv always reports playback restart after a seek, but
-    /// a lost event must not leave the thumbnail covering the video forever.
-    const TIMEOUT: Duration = Duration::from_secs(2);
-
-    fn new(now: Instant, resume: bool) -> Self {
-        Self {
-            deadline: now + Self::TIMEOUT,
-            resume,
-        }
-    }
-
-    /// The overlay can be removed: the seek is finished or time is up.
-    /// `seeking` comes from mpv's playback-restart signal, not from
-    /// `time-pos` (which jumps to the target before the new frame is drawn).
-    fn ready(&self, now: Instant, seeking: bool) -> bool {
-        now >= self.deadline || !seeking
-    }
-}
+mod seek;
 
 /// What an open file dialog is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,8 +71,7 @@ pub struct VidCraftApp {
     gl: Option<Arc<glow::Context>>,
     proc_address: Option<ProcAddress>,
     gesture: ClickGestureRecognizer,
-    seek_bar: seek_bar::SeekBarState,
-    seek_queue: seek_bar::SeekQueue,
+    seek: seek::SeekController,
     /// Video surface rect of the last frame (tooltip miniature sizing).
     last_video_rect: Option<egui::Rect>,
     /// Width of the video area last frame: a change while the pointer is down
@@ -115,12 +85,6 @@ pub struct VidCraftApp {
     /// Playlist dock width, persisted after the user stops dragging it.
     playlist_width: f32,
     playlist_width_changed_at: Option<Instant>,
-    /// Play state before a cursor drag paused the file (`Some` while dragging).
-    scrub_resume: Option<bool>,
-    chapters: Vec<Chapter>,
-    resume_offer: Option<f64>,
-    resume_check_pending: bool,
-    last_resume_save: Instant,
     /// Last decoded thumbnail (tooltip and full-video overlay share it).
     hover_thumbnail: Option<StoryboardHit>,
     /// Thumbnail painted over the whole video surface while scrubbing.
@@ -138,12 +102,6 @@ pub struct VidCraftApp {
     hover_preview_image: Option<crate::storyboard::preview::HoverImage>,
     /// Fullscreen cursor auto-hide state.
     cursor_autohide: CursorAutohide,
-    /// Waiting for the exact seek before handing the screen back to the video.
-    seek_handoff: Option<SeekHandoff>,
-    /// Seek requested while nothing was loaded (after the video ended): it is
-    /// applied once the reloaded file reports FILE_LOADED.
-    pending_seek_after_load: Option<(usize, f64)>,
-    ab_loop: Option<crate::ui::seek_bar::AbLoop>,
     zoom: f64,
     title_bar_state: TitleBarState,
     applied_theme: Option<(ThemeId, bool)>,
@@ -192,19 +150,6 @@ const AUTOPLAY_WAIT: Duration = Duration::from_millis(1000);
 /// The held first frame is released when a frame is ready or time is up.
 fn autoplay_ready(frame_ready: bool, now: Instant, deadline: Instant) -> bool {
     frame_ready || now >= deadline
-}
-
-/// When storyboard is disabled, dragging the seek thumb previews by keyframe
-/// seek (handled by caller). Returns the target time to request, if any.
-fn drag_preview_target(
-    storyboard_enabled: bool,
-    dragging: bool,
-    preview: Option<f64>,
-) -> Option<f64> {
-    if storyboard_enabled || !dragging {
-        return None;
-    }
-    preview
 }
 
 /// Cursor auto-hide in fullscreen: the pointer disappears after 3 s without
@@ -375,19 +320,13 @@ impl VidCraftApp {
             gl: None,
             proc_address: None,
             gesture: ClickGestureRecognizer::new(),
-            seek_bar: seek_bar::SeekBarState::default(),
-            seek_queue: seek_bar::SeekQueue::default(),
+            seek: seek::SeekController::new(),
             last_video_rect: None,
             last_video_width: None,
             pause_indicator: Default::default(),
             pending_autoplay: None,
             playlist_width,
             playlist_width_changed_at: None,
-            scrub_resume: None,
-            chapters: Vec::new(),
-            resume_offer: None,
-            resume_check_pending: false,
-            last_resume_save: Instant::now(),
             hover_thumbnail: None,
             overlay_thumbnail: None,
             storyboard,
@@ -401,9 +340,6 @@ impl VidCraftApp {
             hover_preview: crate::storyboard::preview::HoverPreview::new(),
             hover_preview_image: None,
             cursor_autohide: CursorAutohide::default(),
-            seek_handoff: None,
-            pending_seek_after_load: None,
-            ab_loop: None,
             zoom: 1.0,
             title_bar_state: TitleBarState::default(),
             applied_theme: None,
@@ -474,7 +410,7 @@ impl VidCraftApp {
                     match Renderer::new(handle, loader) {
                         Ok(renderer) => self.renderer = Some(renderer),
                         Err(status) => {
-                            self.notify_error(status.message());
+                            notify_error(status.message());
                         }
                     }
                 }
@@ -482,20 +418,13 @@ impl VidCraftApp {
         }
     }
 
-    fn notify_error(&mut self, message: impl Into<String>) {
-        eprintln!("vidcraft: {}", message.into());
-    }
-
-    fn notify_info(&mut self, message: impl Into<String>) {
-        eprintln!("vidcraft: {}", message.into());
-    }
-
     // ----- playlist playback --------------------------------------------------
 
     /// Load and play one playlist item; the order records the new current.
     fn play_playlist_index(&mut self, index: usize) {
         // Remember where the outgoing file was before its state disappears.
-        self.save_resume_now();
+        self.seek
+            .save_resume_now(&mut self.settings, &self.player, &self.playlist);
         let Some(item) = self.playlist.item_at(index) else {
             return;
         };
@@ -516,9 +445,9 @@ impl VidCraftApp {
                 if self.recent_files.add(&path) {
                     self.persist_recent();
                 }
-                self.notify_info(format!("Playing {title}"));
+                notify_info(format!("Playing {title}"));
             }
-            Err(status) => self.notify_error(status.message()),
+            Err(status) => notify_error(status.message()),
         }
     }
 
@@ -567,23 +496,12 @@ impl VidCraftApp {
                 // position can be below the 95 % cutoff (the save tick may
                 // have stopped before the end), so without this an already
                 // watched video would reopen near its end.
-                self.forget_resume_for_current();
+                self.seek
+                    .forget_resume_for_current(&mut self.settings, &self.playlist);
                 self.play_next(PlaybackEndReason::EndOfFile);
             }
-            Some(EndReason::Error) => self.notify_error("Playback failed"),
+            Some(EndReason::Error) => notify_error("Playback failed"),
             _ => {}
-        }
-    }
-
-    /// Drop the stored resume position of the current media (it was
-    /// finished, not interrupted).
-    fn forget_resume_for_current(&mut self) {
-        self.resume_offer = None;
-        let Some(path) = self.current_media_path() else {
-            return;
-        };
-        if resume::clear(&mut self.settings, Path::new(&path)) {
-            let _ = self.settings.save();
         }
     }
 
@@ -780,10 +698,10 @@ impl VidCraftApp {
                             let row = self.playlist.len();
                             self.playlist.insert_items(row, items);
                         }
-                        self.notify_info(format!("Scanned {folder}"));
+                        notify_info(format!("Scanned {folder}"));
                     }
                     Err(ScanError::Cancelled) => {}
-                    Err(ScanError::Io(message)) => self.notify_error(message),
+                    Err(ScanError::Io(message)) => notify_error(message),
                 },
                 JobResult::PlaylistLoaded { path, result } => match result {
                     Ok(items) => {
@@ -793,13 +711,13 @@ impl VidCraftApp {
                             .map(|item| item.path.clone())
                             .unwrap_or_default();
                         self.playlist.replace_items(items, &current);
-                        self.notify_info(format!("Loaded playlist {path}"));
+                        notify_info(format!("Loaded playlist {path}"));
                     }
-                    Err(message) => self.notify_error(message),
+                    Err(message) => notify_error(message),
                 },
                 JobResult::PlaylistSaved { path, result } => match result {
-                    Ok(()) => self.notify_info(format!("Saved playlist {path}")),
-                    Err(message) => self.notify_error(message),
+                    Ok(()) => notify_info(format!("Saved playlist {path}")),
+                    Err(message) => notify_error(message),
                 },
             }
         }
@@ -824,12 +742,15 @@ impl VidCraftApp {
                 "playback.seekPlus10" => {
                     let _ = self.player.seek_relative(10.0, false);
                 }
-                "playback.seekBack5" => self.seek_by(-5.0),
-                "playback.seekForward5" => self.seek_by(5.0),
-                "playback.seekBack1" => self.seek_by(-1.0),
-                "playback.seekForward1" => self.seek_by(1.0),
-                "playback.seekStart" => self.seek_to_exact(0.0),
-                "playback.seekEnd" => self.seek_to_exact(self.player.duration()),
+                "playback.seekBack5" => self.seek.seek_by(&self.player, -5.0),
+                "playback.seekForward5" => self.seek.seek_by(&self.player, 5.0),
+                "playback.seekBack1" => self.seek.seek_by(&self.player, -1.0),
+                "playback.seekForward1" => self.seek.seek_by(&self.player, 1.0),
+                "playback.seekStart" => self.seek_and_reload(0.0),
+                "playback.seekEnd" => {
+                    let end = self.player.duration();
+                    self.seek_and_reload(end);
+                }
                 "playback.frameBack" => self.frame_step(false),
                 "playback.frameForward" => self.frame_step(true),
                 "playback.chapterPrev" => {
@@ -838,7 +759,7 @@ impl VidCraftApp {
                 "playback.chapterNext" => {
                     let _ = self.player.seek_chapter(1);
                 }
-                "playback.abLoop" => self.cycle_ab(),
+                "playback.abLoop" => self.seek.cycle_ab(&mut self.player),
                 "audio.volumeUp" => self.step_volume(1),
                 "audio.volumeDown" => self.step_volume(-1),
                 "subtitle.next" => {
@@ -897,17 +818,13 @@ impl VidCraftApp {
                 }
                 "playback.abSetA" => {
                     let a = self.player.position();
-                    self.set_ab_a(a);
+                    self.seek.set_ab_a(&mut self.player, a);
                 }
                 "playback.abSetB" => {
                     let b = self.player.position();
-                    self.set_ab_b(b);
+                    self.seek.set_ab_b(&mut self.player, b);
                 }
-                "playback.abClear" => {
-                    self.ab_loop = None;
-                    let _ = self.player.set_ab_loop(0.0, 0.0, true);
-                    self.notify_info("A-B loop cleared");
-                }
+                "playback.abClear" => self.seek.clear_ab(&mut self.player),
                 "file.openUrl" => {
                     self.leave_fullscreen_for_dialog(ctx);
                     dialogs::open_url(&mut self.dialogs);
@@ -984,7 +901,7 @@ impl VidCraftApp {
         let _ = self.player.set_speed(speed);
         self.settings.set("speed", speed);
         let _ = self.settings.save();
-        self.notify_info(format!("Speed {speed:.2}x"));
+        notify_info(format!("Speed {speed:.2}x"));
     }
 
     fn set_zoom(&mut self, zoom: f64) {
@@ -1000,40 +917,6 @@ impl VidCraftApp {
         self.gesture.set_zoomed(false);
         self.checkables.panscan = false;
         let _ = self.player.set_panscan(false);
-    }
-
-    /// Set A: mark it on the seek bar (and drop any previous B).
-    fn set_ab_a(&mut self, a: f64) {
-        self.ab_loop = Some(crate::ui::seek_bar::AbLoop { a, b: None });
-        let _ = self.player.set_ab_loop(0.0, 0.0, true);
-        self.notify_info(format!(
-            "A = {} (set B next)",
-            crate::ui::seek_bar::format_time(a)
-        ));
-    }
-
-    /// Set B: mark it, jump back to A and loop (mpv's ab-loop does the loop).
-    fn set_ab_b(&mut self, b: f64) {
-        let Some(ab) = self.ab_loop else {
-            self.notify_error("Set A before B");
-            return;
-        };
-        if b <= ab.a {
-            self.notify_error("B must be after A");
-            return;
-        }
-        self.ab_loop = Some(crate::ui::seek_bar::AbLoop {
-            a: ab.a,
-            b: Some(b),
-        });
-        let _ = self.player.set_ab_loop(ab.a, b, false);
-        let _ = self.player.seek_absolute(ab.a, false);
-        let _ = self.player.play();
-        self.notify_info(format!(
-            "A-B loop {}-{}",
-            crate::ui::seek_bar::format_time(ab.a),
-            crate::ui::seek_bar::format_time(b)
-        ));
     }
 
     /// Keep checkable toggles in sync with the player and the playback order.
@@ -1260,167 +1143,23 @@ impl VidCraftApp {
     /// Contents shared by the stacked panel and the overlay area: the seek bar
     /// above the transport row, then volume/mute handling.
     fn control_panel_contents(&mut self, ui: &mut egui::Ui, now: Instant, facts: InputFacts) {
-        let duration = self.player.duration();
-        let known = duration.is_finite() && duration > 0.0;
-        let seekable = self.player.is_seekable();
-        let enabled = known && seekable;
-        let disabled_hint = if !known {
-            "Unknown duration"
-        } else if !seekable {
-            "This file cannot be seeked"
-        } else {
-            ""
-        };
-        let config = self.seek_config();
-        let panel_rect = self.control_panel_state.last_panel_rect();
-        let chapters: Vec<seek_bar::ChapterMark> = self
-            .chapters
-            .iter()
-            .map(|chapter| seek_bar::ChapterMark {
-                time: chapter.time,
-                title: chapter.title.clone(),
-            })
-            .collect();
-        // While dragging the thumb follows the pointer and engine updates are
-        // ignored (spec C2); pending shortcuts show their target too.
-        let display_position = self
-            .seek_bar
-            .preview()
-            .or_else(|| self.seek_queue.target())
-            .or_else(|| {
-                pending_seek_target(self.pending_seek_after_load, self.playlist.current_index())
-            })
-            .unwrap_or_else(|| self.player.position());
-        let show_remaining = self.ui_state.bool(ui_state::SHOW_REMAINING);
-        // Hover thumbnail for the position under the pointer, resolved before
-        // the bar paints: the image drawn this frame matches this frame's
-        // cursor (no one-frame lag) and a click commits exactly what is shown.
-        let storyboard_enabled = self.settings.bool_setting("storyboard/enabled");
-        let hover_time = if enabled {
-            self.seek_bar.track_rect().and_then(|rect| {
-                ui.input(|input| input.pointer.hover_pos())
-                    .filter(|pos| rect.contains(*pos))
-                    .map(|pos| seek_bar::target_from_pointer(pos.x, rect, duration))
-            })
-        } else {
-            None
-        };
-        self.hover_thumbnail = if storyboard_enabled {
-            hover_time.and_then(|time| self.storyboard.lookup(ui.ctx(), time))
-        } else {
-            None
-        };
-        // WYSIWYG: the hit time is exactly where a click will seek, so it is
-        // always the current image.
-        let tooltip_image = self
-            .hover_thumbnail
-            .as_ref()
-            .map(|hit| seek_bar::TooltipImage {
-                time: hit.time,
-                current: true,
-                texture: &hit.texture,
-            });
-        let output = seek_bar::seek_bar_ui_ex(
+        let reload = self.seek.seek_bar_ui(
             ui,
-            &mut self.seek_bar,
-            seek_bar::SeekBarInput {
-                position: display_position,
-                duration,
-                ab: self.ab_loop,
-                chapters: &chapters,
-                config,
-                enabled,
-                disabled_hint: if enabled { None } else { Some(disabled_hint) },
-                show_remaining,
-                preview_image: tooltip_image,
-                video_rect: self.last_video_rect,
-                tooltip_bottom: panel_rect.map(|rect| rect.top() - 10.0),
-                now,
-            },
+            now,
+            facts,
+            &mut self.player,
+            &self.settings,
+            &self.playlist,
+            &mut self.ui_state,
+            &mut self.input_flow,
+            self.control_panel_state.last_panel_rect(),
+            self.last_video_rect,
+            &mut self.storyboard,
+            &mut self.hover_thumbnail,
+            &mut self.overlay_thumbnail,
         );
-        // Focus-follows-pointer policy lives in input_flow; the app only
-        // feeds it this frame's facts.
-        let hovering_track = output
-            .track_id
-            .and_then(|id| ui.ctx().read_response(id))
-            .is_some_and(|response| response.hovered());
-        self.input_flow
-            .settle_focus(ui.ctx(), facts, hovering_track, output.track_id);
-        if output.toggle_remaining {
-            let next = !show_remaining;
-            self.ui_state
-                .set(ui_state::SHOW_REMAINING, UiValue::Bool(next));
-        }
-        // A scrub (drag or wheel) freezes the picture: pause once, remember
-        // whether it was playing, and resume when the scrub commits.
-        if (output.drag_started || output.wheel_started) && self.scrub_resume.is_none() {
-            // A previous release may still be waiting to hand the screen back:
-            // keep its resume intent.
-            let pending_resume = self.seek_handoff.take().map(|handoff| handoff.resume);
-            let playing =
-                pending_resume.unwrap_or(self.player.state() == PlaybackState::Playing);
-            self.scrub_resume = Some(playing);
-            let _ = self.player.pause();
-        }
-        if let Some(origin) = output.cancel_restore {
-            self.seek_queue.cancel();
-            self.seek_handoff = None;
-            self.overlay_thumbnail = None;
-            let _ = self.player.seek_absolute(origin, false);
-            if self.scrub_resume.take().unwrap_or(false) {
-                let _ = self.player.play();
-            }
-        }
-        // Hover and scrub are pure RAM lookups when storyboard is enabled.
-        // When disabled, do no storyboard lookup/demand and no thumbnail overlay.
-        if storyboard_enabled {
-            if let Some(preview) = output.preview {
-                // While a seek handoff covers the video, the overlay must keep the
-                // image of the committed frame: replacing it with the hover image
-                // would flash a different thumbnail just before playback resumes.
-                if self.seek_handoff.is_none() {
-                    self.overlay_thumbnail = self.storyboard.lookup(ui.ctx(), preview.time);
-                }
-            }
-            if self.seek_bar.is_dragging() {
-                // Contract: dragging shows the SAME image in tooltip and overlay.
-                self.overlay_thumbnail = self.hover_thumbnail.clone();
-            }
-        } else {
-            self.hover_thumbnail = None;
-            if !self.seek_handoff.is_some() {
-                self.overlay_thumbnail = None;
-            }
-            // Drag preview without storyboard: keyframe seek throttled.
-            if let Some(target) = drag_preview_target(storyboard_enabled, self.seek_bar.is_dragging(), output.preview.map(|p| p.time)) {
-                self.seek_queue.request(target, seek_bar::SeekKind::Fast);
-            }
-        }
-        if let Some(target) = output.commit {
-            self.seek_queue.cancel();
-            // WYSIWYG: a scrub release goes exactly to the image the overlay
-            // showed, never to a nearby cursor coordinate.
-            let target = if output.drag_released || output.wheel_released {
-                self.overlay_thumbnail
-                    .as_ref()
-                    .map(|hit| hit.time)
-                    .unwrap_or(target)
-            } else {
-                target
-            };
-            self.seek_to_exact(target);
-            if output.drag_released || output.wheel_released {
-                let resume = self.scrub_resume.take().unwrap_or(false);
-                // Keep the thumbnail overlay until mpv reports the seek done.
-                self.seek_handoff = Some(SeekHandoff::new(now, resume));
-            }
-        }
-        // Drop the overlay only when neither a scrub nor a seek handoff needs
-        // it. This runs after the commit above: on the release frame the
-        // handoff is already set, so the image shown during the drag stays up
-        // until the new frame is ready instead of flashing the old one.
-        if !self.seek_bar.is_scrubbing() && self.seek_handoff.is_none() {
-            self.overlay_thumbnail = None;
+        if let Some(index) = reload {
+            self.play_playlist_index(index);
         }
         let playing = self.player.state() == PlaybackState::Playing;
         // The resume offer shares the transport row (after Shuffle): its
@@ -1430,10 +1169,15 @@ impl VidCraftApp {
             ui,
             playing,
             self.player.volume(),
-            self.resume_offer,
+            self.seek.resume_offer,
         );
         if changes.start_over {
-            self.start_over();
+            let reload =
+                self.seek
+                    .start_over(&mut self.player, &mut self.settings, &self.playlist);
+            if let Some(index) = reload {
+                self.play_playlist_index(index);
+            }
         }
         if let Some(volume) = changes.volume {
             let _ = self.player.set_volume(volume);
@@ -1520,76 +1264,10 @@ impl VidCraftApp {
         self.storyboard_pending = false;
     }
 
-    /// Seek bar thresholds: wheel step and drag throttle from settings, the
-    /// rest from the spec defaults (single source: SeekBarConfig).
-    fn seek_config(&self) -> seek_bar::SeekBarConfig {
-        seek_bar::SeekBarConfig {
-            wheel_step: self.settings.f64_setting("playback/seekStep"),
-            drag_throttle: Duration::from_millis(
-                self.settings
-                    .get_int("playback/seekThrottleMs")
-                    .unwrap_or(0)
-                    .max(0) as u64,
-            ),
-            ..seek_bar::SeekBarConfig::default()
-        }
-    }
-
-    /// One pending seek at a time: while a seek runs, only the newest target
-    /// is kept; intermediates are dropped (spec 4.3).
-    fn pump_seek_queue(&mut self, now: Instant) {
-        let throttle = if self.seek_bar.is_dragging() {
-            self.seek_config().drag_throttle
-        } else {
-            Duration::ZERO
-        };
-        // mpv reports a finished seek (playback restart) through is_seeking.
-        if let Some((target, kind)) = self
-            .seek_queue
-            .poll(self.player.is_seeking(), now, throttle)
-        {
-            // Same end guard as the exact commits (seek to the end stays on
-            // the last frame instead of closing the file).
-            let target = seek_bar::clamp_seek_target(target, self.player.duration());
-            if self
-                .player
-                .seek_absolute(target, kind == seek_bar::SeekKind::Fast)
-                .is_err()
-            {
-                self.notify_error("Seek failed");
-            }
-        }
-    }
-
-    /// Exact seek with the spec's end guard; a failed command restores the
-    /// engine position and reports concisely.
-    fn seek_to_exact(&mut self, target: f64) {
-        if self.player.idle_active() {
-            // Playback ended (or stopped): nothing is loaded to seek. Reload
-            // the current entry and apply the seek once it is ready.
-            if let Some(index) = reload_target(
-                true,
-                self.playlist.current_index(),
-                self.playlist.len(),
-            ) {
-                self.pending_seek_after_load = Some((index, target));
-                self.play_playlist_index(index);
-            }
-            return;
-        }
-        let duration = self.player.duration();
-        let target = seek_bar::clamp_seek_target(target, duration);
-        let previous = self.player.position();
-        if self.player.seek_absolute(target, false).is_err() {
-            let _ = self.player.seek_absolute(previous, false);
-            self.notify_error("Seek failed");
-        }
-    }
-
     /// Play/pause that also works after the video ended: with nothing loaded
     /// it reloads the current entry and plays it from the start.
     fn toggle_play_pause(&mut self) {
-        if let Some(index) = reload_target(
+        if let Some(index) = seek::reload_target(
             self.player.idle_active(),
             self.playlist.current_index(),
             self.playlist.len(),
@@ -1602,139 +1280,23 @@ impl VidCraftApp {
         self.pending_autoplay = None;
     }
 
-    /// Relative seek accumulated from the newest pending target, so quick
-    /// repeated presses add up instead of restarting from the display.
-    fn seek_by(&mut self, delta: f64) {
-        let duration = self.player.duration();
-        if !duration.is_finite() || duration <= 0.0 {
-            return;
+    /// Seek exactly, reloading the current entry when playback had ended.
+    fn seek_and_reload(&mut self, target: f64) {
+        if let Some(index) = self
+            .seek
+            .seek_to_exact(&mut self.player, target, &self.playlist)
+        {
+            self.play_playlist_index(index);
         }
-        self.seek_queue
-            .request_step(self.player.position(), delta, duration);
-    }
-
-    /// Position the next seek works from: the newest pending target, else the
-    /// engine position.
-    fn seek_base(&self) -> f64 {
-        self.seek_queue
-            .target()
-            .unwrap_or_else(|| self.player.position())
     }
 
     /// Step one frame, pausing first (spec: frame step pauses).
     fn frame_step(&mut self, forward: bool) {
         let _ = self.player.pause();
         if self.player.frame_step(forward).is_err() {
-            self.notify_error("Frame step failed");
+            notify_error("Frame step failed");
         }
     }
-
-    /// `L` cycles A, then B, then clears the A-B loop.
-    fn cycle_ab(&mut self) {
-        match seek_bar::ab_cycle_step(self.ab_loop) {
-            seek_bar::AbCycleStep::SetA => {
-                let a = self.seek_base();
-                self.set_ab_a(a);
-            }
-            seek_bar::AbCycleStep::SetB => {
-                let b = self.seek_base();
-                self.set_ab_b(b);
-            }
-            seek_bar::AbCycleStep::Clear => {
-                self.ab_loop = None;
-                let _ = self.player.set_ab_loop(0.0, 0.0, true);
-                self.notify_info("A-B loop cleared");
-            }
-        }
-    }
-
-    // ----- resume memory ------------------------------------------------------
-
-    fn resume_enabled(&self) -> bool {
-        self.settings
-            .get_bool(resume::ENABLED_KEY)
-            .unwrap_or(true)
-    }
-
-    /// Persist the current position when it is meaningful. Returns nothing;
-    /// the config file is only rewritten when the stored value changed.
-    fn save_resume_now(&mut self) {
-        if !self.resume_enabled() {
-            return;
-        }
-        let Some(path) = self.current_media_path() else {
-            return;
-        };
-        let duration = self.player.duration();
-        if duration <= 0.0 || self.player.idle_active() {
-            return;
-        }
-        if resume::save(
-            &mut self.settings,
-            Path::new(&path),
-            self.player.position(),
-            duration,
-        ) {
-            let _ = self.settings.save();
-        }
-    }
-
-    /// Every 5 s while a file is open (spec §3.4).
-    fn persist_resume(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.last_resume_save)
-            < Duration::from_secs(resume::SAVE_INTERVAL_SECONDS)
-        {
-            return;
-        }
-        self.last_resume_save = now;
-        self.save_resume_now();
-    }
-
-    /// Once per loaded file: if a valid position was remembered, seek there
-    /// and offer "Watch from start".
-    fn check_resume(&mut self) {
-        if !self.resume_check_pending {
-            return;
-        }
-        let duration = self.player.duration();
-        if duration <= 0.0 || self.player.idle_active() {
-            return;
-        }
-        self.resume_check_pending = false;
-        // An explicit seek after the end wins over the resume offer. It goes
-        // through the queue so the thumb shows the target immediately instead
-        // of falling back to 0 while the reloaded file seeks.
-        if let Some((index, target)) = self.pending_seek_after_load.take() {
-            if self.playlist.current_index() == Some(index) {
-                self.seek_queue.request(target, seek_bar::SeekKind::Exact);
-            }
-            return;
-        }
-        if !self.resume_enabled() {
-            return;
-        }
-        let Some(path) = self.current_media_path() else {
-            return;
-        };
-        if let Some(position) = resume::load(&self.settings, Path::new(&path), duration) {
-            self.resume_offer = Some(position);
-            // Same reason: show the resume target on the thumb right away.
-            self.seek_queue
-                .request(position, seek_bar::SeekKind::Exact);
-        }
-    }
-
-    /// Drop the offer, forget the saved position and go back to 0.
-    fn start_over(&mut self) {
-        self.resume_offer = None;
-        if let Some(path) = self.current_media_path() {
-            if resume::clear(&mut self.settings, Path::new(&path)) {
-                let _ = self.settings.save();
-            }
-        }
-        self.seek_to_exact(0.0);
-    }
-
     // ----- subtitles ----------------------------------------------------------
 
     fn current_media_path(&self) -> Option<String> {
@@ -1773,15 +1335,10 @@ impl VidCraftApp {
         }
         self.subtitle_tracks = self.player.subtitle_tracks();
         self.apply_current_subtitle_selection();
-        // Chapters and the resume offer belong to the new file.
-        self.chapters = self.player.chapters().to_vec();
-        self.resume_offer = None;
-        self.resume_check_pending = true;
-        self.last_resume_save = Instant::now();
-        self.scrub_resume = None;
+        // Chapters, resume memory and pending seeks belong to the new file.
+        self.seek.on_video_loaded(&self.player);
         self.hover_thumbnail = None;
         self.overlay_thumbnail = None;
-        self.seek_handoff = None;
         // New media: drop the old storyboard and start generating once the
         // duration is known. Replaying the same file (EOF -> play, seek to
         // start, repeat one) reloads it through mpv but must NOT decode every
@@ -1900,7 +1457,7 @@ impl VidCraftApp {
     fn add_external_subtitle(&mut self, path: &Path) {
         if let Ok(metadata) = std::fs::metadata(path) {
             if metadata.len() > subtitle::MAX_TEXT_SUBTITLE_BYTES {
-                self.notify_error("Subtitle file is too large (limit 20 MB)");
+                notify_error("Subtitle file is too large (limit 20 MB)");
                 return;
             }
         }
@@ -1936,7 +1493,7 @@ impl VidCraftApp {
                 self.persist_subtitle_state();
                 self.subtitle_refresh = true;
             }
-            Err(status) => self.notify_error(status.message()),
+            Err(status) => notify_error(status.message()),
         }
     }
 
@@ -2094,7 +1651,8 @@ impl eframe::App for VidCraftApp {
             self.subtitle_refresh = false;
             self.refresh_subtitle_ui();
         }
-        self.check_resume();
+        self.seek
+            .check_resume(&self.player, &mut self.settings, &self.playlist);
         self.pump_storyboard();
         self.handle_shortcuts(ui.ctx());
         // Repaints are driven by mpv events and render updates (they call
@@ -2175,7 +1733,7 @@ impl eframe::App for VidCraftApp {
         let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
         let panel_rect = self.control_panel_state.last_panel_rect();
         let interaction_blocked = facts.pointer_down
-            || self.seek_bar.is_scrubbing()
+            || self.seek.seek_bar.is_scrubbing()
             || input_flow::panel_has_focus(ui.ctx(), panel_rect)
             || self.context_menu.is_some()
             || self.dialog_purpose.is_some()
@@ -2367,7 +1925,7 @@ impl eframe::App for VidCraftApp {
         let mut video_input = None;
         // While scrubbing (and until the exact frame is ready) the thumbnail
         // takes the video's place, covering exactly the same rect.
-        let overlay_texture = if self.seek_bar.is_scrubbing() || self.seek_handoff.is_some() {
+        let overlay_texture = if self.seek.seek_bar.is_scrubbing() || self.seek.seek_handoff.is_some() {
             self.overlay_thumbnail
                 .as_ref()
                 .map(|hit| hit.texture.clone())
@@ -2644,14 +2202,14 @@ impl eframe::App for VidCraftApp {
                 let speed = self.settings.f64_setting("playback/defaultSpeed");
                 let _ = self.player.set_speed(speed);
                 if outcome.resume_history_cleared {
-                    self.resume_offer = None;
+                    self.seek.resume_offer = None;
                 }
                 self.subtitle_prefs = SubtitlePrefs::load(&self.settings);
                 let _ = self.player.apply_subtitle_prefs(&self.subtitle_prefs);
                 if self.subtitle_state.choice == SavedChoice::None {
                     self.apply_current_subtitle_selection();
                 }
-                self.notify_info("Preferences applied");
+                notify_info("Preferences applied");
             }
             if let Some(enabled) = outcome.storyboard_enabled {
                 self.apply_storyboard_enabled(enabled);
@@ -2686,26 +2244,22 @@ impl eframe::App for VidCraftApp {
         self.pump_jobs();
         events_time += jobs_start.elapsed();
         self.run_commands(ui.ctx());
-        self.pump_seek_queue(now);
+        self.seek
+            .pump_seek_queue(&mut self.player, &self.settings, now);
         // Hand the screen back to the video once mpv reports the seek done.
-        if let Some(handoff) = self.seek_handoff {
-            if handoff.ready(now, self.player.is_seeking()) {
-                self.seek_handoff = None;
-                self.overlay_thumbnail = None;
-                // hover_thumbnail is deliberately kept: the tooltip is drawn
-                // before the hover update next frame, so clearing it here
-                // blinks the thumbnail off for one frame when playback starts.
-                if handoff.resume {
-                    let _ = self.player.play();
-                }
-            }
+        if self.seek.pump_handoff(&mut self.player, now) {
+            // hover_thumbnail is deliberately kept: the tooltip is drawn
+            // before the hover update next frame, so clearing it here blinks
+            // the thumbnail off for one frame when playback starts.
+            self.overlay_thumbnail = None;
         }
         self.sync_checkable_effects(ui.ctx());
         self.handle_end_of_file();
         self.handle_dropped_files(ui.ctx());
         self.handle_startup_path();
         self.poll_forwarded_paths(ui.ctx());
-        self.persist_resume(now);
+        self.seek
+            .persist_resume(now, &mut self.settings, &self.player, &self.playlist);
         self.persist_ui_state(now);
         let playlist_rows = self.playlist.len();
         if let Some(perf) = &mut self.perf {
@@ -2718,7 +2272,8 @@ impl eframe::App for VidCraftApp {
             perf.finish();
         }
         // Keep the exact position of the closing file.
-        self.save_resume_now();
+        self.seek
+            .save_resume_now(&mut self.settings, &self.player, &self.playlist);
         // Flush UI state and the window geometry once, at shutdown.
         if !self.window_maximized && !self.checkables.fullscreen {
             if let Some(rect) = self.last_window_rect {
@@ -2760,6 +2315,15 @@ impl eframe::App for VidCraftApp {
     }
 }
 
+/// Concise user-facing notice on stderr (the app has no in-window log).
+pub(crate) fn notify_error(message: impl Into<String>) {
+    eprintln!("vidcraft: {}", message.into());
+}
+
+pub(crate) fn notify_info(message: impl Into<String>) {
+    eprintln!("vidcraft: {}", message.into());
+}
+
 /// Whether a (re)loaded file is the media the storyboard already belongs to.
 /// Replaying the same file keeps the decoded thumbnails; a different file
 /// (or none) forces a fresh storyboard.
@@ -2788,24 +2352,6 @@ fn file_dialog_finished(state: &egui_file_dialog::DialogState) -> bool {
 fn settled_width(now: Instant, changed_at: Option<Instant>, width: f32) -> Option<f32> {
     let changed_at = changed_at?;
     (now.saturating_duration_since(changed_at) >= Duration::from_millis(500)).then_some(width)
-}
-
-/// Playlist entry to reload when an action needs a loaded file again
-/// (`current`, else the first entry), or None when idle with nothing to play.
-fn reload_target(idle: bool, current: Option<usize>, playlist_len: usize) -> Option<usize> {
-    if !idle {
-        return None;
-    }
-    current.or((playlist_len > 0).then_some(0))
-}
-
-/// Target to paint while a reloaded file still owes an explicit seek: only
-/// for the entry it was requested on.
-fn pending_seek_target(pending: Option<(usize, f64)>, current: Option<usize>) -> Option<f64> {
-    match pending {
-        Some((index, target)) if Some(index) == current => Some(target),
-        _ => None,
-    }
 }
 
 /// Parse a stored `x,y,w,h` window geometry.
@@ -2888,5 +2434,5 @@ pub fn run(
 }
 
 #[cfg(test)]
-#[path = "tests/app.rs"]
+#[path = "../tests/app.rs"]
 mod tests;
