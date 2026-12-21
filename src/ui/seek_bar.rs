@@ -616,26 +616,32 @@ pub struct SeekPreview {
     pub time: f64,
 }
 
+/// Kind of seek a target needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekKind {
+    /// Fast keyframe seek (scrub preview while no storyboard is available).
+    Fast,
+    /// Exact seek (commits).
+    Exact,
+}
+
 /// One in-flight seek plus the latest target; intermediate targets are
 /// dropped so the engine queue cannot fill up (spec 4.3).
 #[derive(Debug, Clone, Default)]
 pub struct SeekQueue {
-    pending: Option<(f64, bool)>,
-    /// Target + exact flag, send time and engine position at send time (to
-    /// detect that the seek produced a new position).
-    in_flight: Option<((f64, bool), Instant, f64)>,
+    pending: Option<(f64, SeekKind)>,
+    /// Target sent and when: the next one waits for the engine to settle.
+    in_flight: Option<((f64, SeekKind), Instant)>,
     last_emit: Option<Instant>,
 }
 
-impl SeekQueue {
-    /// Queue a fast keyframe seek.
-    pub fn request(&mut self, target: f64) {
-        self.pending = Some((target, false));
-    }
+/// A no-op seek may emit no playback-restart event: never wait longer.
+const SEEK_SETTLE_FALLBACK: Duration = Duration::from_millis(250);
 
-    /// Queue an exact seek.
-    pub fn request_exact(&mut self, target: f64) {
-        self.pending = Some((target, true));
+impl SeekQueue {
+    /// Queue a seek of the given kind.
+    pub fn request(&mut self, target: f64, kind: SeekKind) {
+        self.pending = Some((target, kind));
     }
 
     /// Accumulate a relative step from the newest target (pending or running),
@@ -644,7 +650,7 @@ impl SeekQueue {
     pub fn request_step(&mut self, position: f64, delta: f64, duration: f64) -> f64 {
         let base = self.target().unwrap_or(position);
         let target = step_target(base, delta, duration);
-        self.request_exact(target);
+        self.request(target, SeekKind::Exact);
         target
     }
 
@@ -653,7 +659,7 @@ impl SeekQueue {
     pub fn target(&self) -> Option<f64> {
         self.pending
             .map(|(target, _)| target)
-            .or(self.in_flight.map(|((target, _), _, _)| target))
+            .or(self.in_flight.map(|((target, _), _)| target))
     }
 
     pub fn cancel(&mut self) {
@@ -661,34 +667,27 @@ impl SeekQueue {
         self.in_flight = None;
     }
 
-    pub fn take_pending(&mut self) -> Option<(f64, bool)> {
-        self.pending.take()
-    }
-
-    /// The next seek to send, with its exact flag: at most one in flight.
+    /// The next seek to send: at most one in flight. `seeking` is mpv's state
+    /// (true until the new frame is ready); the fallback covers seeks that
+    /// emit no restart event.
     pub fn poll(
         &mut self,
-        position: f64,
+        seeking: bool,
         now: Instant,
         throttle: Duration,
-    ) -> Option<(f64, bool)> {
-        if let Some(((target, _), sent, position_at_send)) = self.in_flight {
-            // Done as soon as the engine reports a new position (a keyframe seek
-            // may land before the exact target), or on the short fallback.
-            let settled = position != position_at_send
-                || (position - target).abs() <= 0.5
-                || now.duration_since(sent) >= Duration::from_millis(50);
-            if !settled {
+    ) -> Option<(f64, SeekKind)> {
+        if let Some(((_, _), sent)) = self.in_flight {
+            if seeking && now.duration_since(sent) < SEEK_SETTLE_FALLBACK {
                 return None;
             }
             self.in_flight = None;
         }
-        let (target, exact) = self.pending?;
+        let (target, kind) = self.pending?;
         if should_emit(self.last_emit, now, throttle) {
             self.pending = None;
             self.last_emit = Some(now);
-            self.in_flight = Some(((target, exact), now, position));
-            Some((target, exact))
+            self.in_flight = Some(((target, kind), now));
+            Some((target, kind))
         } else {
             None
         }
@@ -1427,7 +1426,7 @@ mod tests {
         assert_eq!(queue.target(), Some(25.0));
         // A running seek counts as the base too: the presses add up from it.
         let now = Instant::now();
-        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some((25.0, true)));
+        assert_eq!(queue.poll(false, now, Duration::ZERO), Some((25.0, SeekKind::Exact)));
         assert_eq!(queue.request_step(0.0, 5.0, 1000.0), 30.0);
     }
 
@@ -1435,16 +1434,24 @@ mod tests {
     fn seek_queue_keeps_one_target_and_drops_intermediates() {
         let mut queue = SeekQueue::default();
         let now = Instant::now();
-        queue.request(5.0);
-        assert_eq!(queue.poll(0.0, now, Duration::ZERO), Some((5.0, false)));
-        queue.request(10.0);
-        queue.request(15.0);
+        queue.request(5.0, SeekKind::Fast);
+        assert_eq!(queue.poll(false, now, Duration::ZERO), Some((5.0, SeekKind::Fast)));
+        queue.request(10.0, SeekKind::Exact);
+        queue.request(15.0, SeekKind::Exact);
         assert_eq!(queue.target(), Some(15.0));
         // Still busy with 5 s: nothing is sent, the older 10 s is gone.
-        assert_eq!(queue.poll(0.0, now, Duration::ZERO), None);
+        assert_eq!(queue.poll(true, now, Duration::ZERO), None);
+        // The engine settles (playback restart): the newest target goes.
         assert_eq!(
-            queue.poll(5.0, now + Duration::from_millis(1), Duration::ZERO),
-            Some((15.0, false))
+            queue.poll(false, now + Duration::from_millis(1), Duration::ZERO),
+            Some((15.0, SeekKind::Exact))
+        );
+        // A seek that never reports a restart is released by the fallback.
+        assert_eq!(queue.poll(true, now + Duration::from_millis(2), Duration::ZERO), None);
+        queue.request(20.0, SeekKind::Fast);
+        assert_eq!(
+            queue.poll(true, now + Duration::from_millis(300), Duration::ZERO),
+            Some((20.0, SeekKind::Fast))
         );
         queue.cancel();
         assert_eq!(queue.target(), None);

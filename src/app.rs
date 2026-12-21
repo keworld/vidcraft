@@ -1401,7 +1401,7 @@ impl VidCraftApp {
             }
             // Drag preview without storyboard: keyframe seek throttled.
             if let Some(target) = drag_preview_target(storyboard_enabled, self.seek_bar.is_dragging(), output.preview.map(|p| p.time)) {
-                self.seek_queue.request(target);
+                self.seek_queue.request(target, seek_bar::SeekKind::Fast);
             }
         }
         if let Some(target) = output.commit {
@@ -1551,18 +1551,19 @@ impl VidCraftApp {
         } else {
             Duration::ZERO
         };
-        // Fresh engine position so a finished seek is detected immediately.
-        if self.seek_bar.is_dragging() || self.seek_queue.target().is_some() {
-            self.player.refresh_position();
-        }
-        if let Some((target, exact)) = self
+        // mpv reports a finished seek (playback restart) through is_seeking.
+        if let Some((target, kind)) = self
             .seek_queue
-            .poll(self.player.position(), now, throttle)
+            .poll(self.player.is_seeking(), now, throttle)
         {
             // Same end guard as the exact commits (seek to the end stays on
             // the last frame instead of closing the file).
             let target = seek_bar::clamp_seek_target(target, self.player.duration());
-            if self.player.seek_absolute(target, !exact).is_err() {
+            if self
+                .player
+                .seek_absolute(target, kind == seek_bar::SeekKind::Fast)
+                .is_err()
+            {
                 self.notify_error("Seek failed");
             }
         }
@@ -1713,7 +1714,7 @@ impl VidCraftApp {
         // of falling back to 0 while the reloaded file seeks.
         if let Some((index, target)) = self.pending_seek_after_load.take() {
             if self.playlist.current_index() == Some(index) {
-                self.seek_queue.request_exact(target);
+                self.seek_queue.request(target, seek_bar::SeekKind::Exact);
             }
             return;
         }
@@ -1726,7 +1727,8 @@ impl VidCraftApp {
         if let Some(position) = resume::load(&self.settings, Path::new(&path), duration) {
             self.resume_offer = Some(position);
             // Same reason: show the resume target on the thumb right away.
-            self.seek_queue.request_exact(position);
+            self.seek_queue
+                .request(position, seek_bar::SeekKind::Exact);
         }
     }
 
@@ -2698,7 +2700,6 @@ impl eframe::App for VidCraftApp {
         self.pump_seek_queue(now);
         // Hand the screen back to the video once mpv reports the seek done.
         if let Some(handoff) = self.seek_handoff {
-            self.player.refresh_position();
             if handoff.ready(now, self.player.is_seeking()) {
                 self.seek_handoff = None;
                 self.overlay_thumbnail = None;
