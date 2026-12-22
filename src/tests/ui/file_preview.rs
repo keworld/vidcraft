@@ -63,7 +63,7 @@ fn png_roundtrip_decodes_to_rgba() {
 #[test]
 fn self_generated_previews_are_bounded_and_seek() {
     let args = preview_args(Path::new("/media/movie.mp4"));
-    assert!(args.windows(2).any(|pair| pair == ["-ss", "1.0"]));
+    assert!(args.windows(2).any(|pair| pair == ["-ss", "10.0"]));
     assert!(args
         .windows(2)
         .any(|pair| pair == ["-vf", "scale=256:256:force_original_aspect_ratio=decrease"]));

@@ -5,12 +5,12 @@ use std::path::Path;
 
 /// Width of a self-generated preview (the grid cell is smaller).
 pub(super) const PREVIEW_WIDTH: u32 = 256;
-/// Where in the video the preview frame is taken.
-const PREVIEW_SEEK_S: &str = "1.0";
+/// Where in the video the preview frame is taken (past the intro).
+const PREVIEW_SEEK_S: &str = "10.0";
 /// The external tool is named once, here.
 const FFMPEG: &str = "ffmpeg";
 
-/// ffmpeg arguments: one frame one second in, bounded to the preview width.
+/// ffmpeg arguments: one frame ten seconds in, bounded to the preview width.
 pub(super) fn preview_args(path: &Path) -> Vec<String> {
     vec![
         "-nostdin".to_string(),

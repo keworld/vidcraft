@@ -11,16 +11,26 @@ const THUMBNAIL_DIRS: [&str; 4] = ["large", "normal", "x-large", "xx-large"];
 /// storyboards, which have their own 2 GiB budget).
 const MAX_PREVIEWS: i64 = 20_000;
 
-/// One cached image for `path`: Dolphin's PNG first, then our own JPEG.
+/// One cached image for `path`.
+///
+/// For videos only our own cache counts: it holds the frame taken at the
+/// configured position, while Dolphin's thumbnail is an arbitrary frame.
+/// Other files still prefer Dolphin's ready-made PNG.
 pub(super) fn load_cached_image(
     db: Option<&Connection>,
     path: &Path,
+    is_video: bool,
 ) -> Option<egui::ColorImage> {
-    if let Some(png) = dolphin_thumbnail(path) {
-        return decode_png(&png);
+    let own = || {
+        let jpeg = db.and_then(|db| load_preview(db, path))?;
+        decode_jpeg(&jpeg)
+    };
+    let dolphin = || dolphin_thumbnail(path).and_then(|png| decode_png(&png));
+    if is_video {
+        own()
+    } else {
+        dolphin().or_else(own)
     }
-    let jpeg = load_preview(db?, path)?;
-    decode_jpeg(&jpeg)
 }
 
 /// A preview stored in the unified cache database.

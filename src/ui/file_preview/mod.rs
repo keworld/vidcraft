@@ -279,7 +279,7 @@ fn preview_worker(
     // thread never waits on preview I/O.
     let db = crate::cache::open_default();
     for (path, filmstrip) in jobs {
-        let image = load_cached_image(db.as_ref(), &path)
+        let image = load_cached_image(db.as_ref(), &path, is_video(&path))
             .or_else(|| {
                 if is_video(&path) {
                     generate_and_store(db.as_ref(), &path)
