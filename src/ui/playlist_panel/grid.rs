@@ -209,10 +209,11 @@ pub(super) fn draw_cell(
         egui::vec2(rect.width(), image_height(cell_width)),
     );
     let texture_started = Instant::now();
-    let texture = state.textures.texture(
-        ui.ctx(),
-        std::path::Path::new(&item.path),
-    );
+    // The grid shows the real frame: no decorative filmstrip.
+    let texture =
+        state
+            .textures
+            .texture(ui.ctx(), std::path::Path::new(&item.path), false);
     let texture_us = texture_started.elapsed().as_micros();
     match texture {
         Some(texture) => {

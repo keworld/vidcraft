@@ -40,6 +40,8 @@ const UPLOAD_BUDGET: usize = 8;
 pub struct FilePreview {
     path: Option<PathBuf>,
     textures: ThumbnailCache,
+    /// Filmstrip overlay of the cached textures (flush when it changes).
+    filmstrip: bool,
 }
 
 impl FilePreview {
@@ -49,7 +51,13 @@ impl FilePreview {
         &mut self,
         ui: &mut egui::Ui,
         entry: Option<&egui_file_dialog::DirectoryEntry>,
+        filmstrip: bool,
     ) {
+        if self.filmstrip != filmstrip {
+            // The decoration is baked into the texture: drop the old ones.
+            self.filmstrip = filmstrip;
+            self.textures.clear();
+        }
         let Some(entry) = entry else {
             ui.weak("No file selected");
             return;
@@ -63,7 +71,7 @@ impl FilePreview {
             return;
         }
         self.path = Some(path.to_path_buf());
-        match self.textures.texture(ui.ctx(), path) {
+        match self.textures.texture(ui.ctx(), path, filmstrip) {
             Some(texture) => {
                 ui.add(
                     egui::Image::new(&texture)
@@ -98,7 +106,7 @@ pub struct ThumbnailCache {
     pending: HashSet<PathBuf>,
     /// Files with no preview anywhere: never retried in this session.
     failed: HashSet<PathBuf>,
-    jobs: Option<Sender<PathBuf>>,
+    jobs: Option<Sender<(PathBuf, bool)>>,
     results: Receiver<PreviewResult>,
     /// Frame of the last result collection (once per frame, not per cell).
     last_collect_frame: u64,
@@ -150,7 +158,12 @@ impl ThumbnailCache {
 
     /// The file's preview texture: cached, decoded from a disk cache, or
     /// requested from the worker (returns None until it is ready).
-    pub fn texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
+    pub fn texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        filmstrip: bool,
+    ) -> Option<TextureHandle> {
         self.collect_results(ctx);
         if let Some((texture, stamp)) = self.entries.get_mut(path) {
             let texture = texture.clone();
@@ -164,14 +177,14 @@ impl ThumbnailCache {
         if path.is_file() {
             // Cache reads, JPEG/PNG decoding and ffmpeg all run in the
             // worker: the UI thread only uploads the finished image.
-            self.enqueue(ctx, path);
+            self.enqueue(ctx, path, filmstrip);
         }
         None
     }
 
-    fn enqueue(&mut self, ctx: &egui::Context, path: &Path) {
+    fn enqueue(&mut self, ctx: &egui::Context, path: &Path, filmstrip: bool) {
         if self.jobs.is_none() {
-            let (job_tx, job_rx) = mpsc::channel::<PathBuf>();
+            let (job_tx, job_rx) = mpsc::channel::<(PathBuf, bool)>();
             let (result_tx, result_rx) = mpsc::channel();
             let ctx = ctx.clone();
             std::thread::spawn(move || preview_worker(job_rx, result_tx, ctx));
@@ -179,7 +192,7 @@ impl ThumbnailCache {
             self.results = result_rx;
         }
         if let Some(jobs) = &self.jobs {
-            if jobs.send(path.to_path_buf()).is_ok() {
+            if jobs.send((path.to_path_buf(), filmstrip)).is_ok() {
                 self.pending.insert(path.to_path_buf());
             }
         }
@@ -207,6 +220,11 @@ impl ThumbnailCache {
                 }
             }
         }
+    }
+
+    /// Drop every cached texture (the decoration changed).
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 
     fn insert(&mut self, path: PathBuf, texture: TextureHandle) {
@@ -252,18 +270,24 @@ fn upload(ctx: &egui::Context, path: &Path, image: egui::ColorImage) -> TextureH
 
 /// Background worker: decode one frame per requested file, store it, and
 /// wake the UI.
-fn preview_worker(jobs: Receiver<PathBuf>, results: Sender<PreviewResult>, ctx: egui::Context) {
+fn preview_worker(
+    jobs: Receiver<(PathBuf, bool)>,
+    results: Sender<PreviewResult>,
+    ctx: egui::Context,
+) {
     // One connection for this thread: SQLite serializes writers, the UI
     // thread never waits on preview I/O.
     let db = crate::cache::open_default();
-    for path in jobs {
-        let image = load_cached_image(db.as_ref(), &path).or_else(|| {
-            if is_video(&path) {
-                generate_and_store(db.as_ref(), &path)
-            } else {
-                None
-            }
-        });
+    for (path, filmstrip) in jobs {
+        let image = load_cached_image(db.as_ref(), &path)
+            .or_else(|| {
+                if is_video(&path) {
+                    generate_and_store(db.as_ref(), &path)
+                } else {
+                    None
+                }
+            })
+            .map(|image| decorate(image, filmstrip));
         if results.send(PreviewResult { path, image }).is_err() {
             break;
         }
@@ -281,6 +305,39 @@ fn generate_and_store(db: Option<&Connection>, path: &Path) -> Option<egui::Colo
         }
     }
     Some(image)
+}
+
+/// Draw ffmpegthumbs-style film perforations along both edges (a purely
+/// decorative overlay, never stored in the cache).
+fn decorate(mut image: egui::ColorImage, filmstrip: bool) -> egui::ColorImage {
+    if filmstrip {
+        draw_filmstrip(&mut image);
+    }
+    image
+}
+
+fn draw_filmstrip(image: &mut egui::ColorImage) {
+    let (width, height) = (image.size[0], image.size[1]);
+    // A hole roughly a sixteenth of the width, bounded like a real strip.
+    let strip = (width / 16).clamp(4, 64);
+    if width < strip * 4 || height < strip * 4 {
+        return;
+    }
+    let pitch = strip * 2;
+    let hole = egui::Color32::from_rgb(235, 235, 235);
+    let base = egui::Color32::from_rgb(18, 18, 18);
+    for y in 0..height {
+        let phase = y % pitch;
+        let color = if (strip / 2..strip / 2 + strip).contains(&phase) {
+            hole
+        } else {
+            base
+        };
+        for x in 0..strip {
+            image.pixels[y * width + x] = color;
+            image.pixels[y * width + (width - 1 - x)] = color;
+        }
+    }
 }
 
 fn is_video(path: &Path) -> bool {
