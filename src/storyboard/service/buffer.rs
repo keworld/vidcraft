@@ -1,15 +1,29 @@
-//! RAM hub of one media: the keyframe grid sorted by PTS.
+//! RAM hub of one media: every keyframe PTS plus a bounded window of JPEGs.
+//!
+//! D10 was updated (user-approved 2026-12-22): the PTS list stays complete in
+//! RAM (it is tiny), while the JPEGs are loaded lazily from the persistent
+//! cache into a bounded LRU window. Opening a long movie no longer reads every
+//! stored keyframe on the UI thread, and RAM no longer grows with the movie.
+
+use std::collections::HashMap;
 
 use crate::storyboard::map::Layout;
 use crate::storyboard::types::{Frame, Generation};
 
-/// RAM hub of one media: the keyframe grid sorted by PTS.
+/// JPEGs kept in RAM around the played/hovered position.
+pub(super) const FRAME_WINDOW: usize = 512;
+
+/// RAM hub of one media: the keyframe PTS grid and the JPEG window.
 pub(super) struct StoryboardBuffer {
     media_key: Option<String>,
     layout: Option<Layout>,
     generation: Generation,
     frame_size: Option<(usize, usize)>,
-    keyframes: Vec<(u64, Frame)>,
+    /// Every keyframe PTS of the media, sorted and unique.
+    pts: Vec<u64>,
+    /// JPEGs currently in RAM with their last-use stamp (higher = younger).
+    frames: HashMap<u64, (Frame, u64)>,
+    clock: u64,
 }
 
 impl Default for StoryboardBuffer {
@@ -19,7 +33,9 @@ impl Default for StoryboardBuffer {
             layout: None,
             generation: Generation(0),
             frame_size: None,
-            keyframes: Vec::new(),
+            pts: Vec::new(),
+            frames: HashMap::new(),
+            clock: 0,
         }
     }
 }
@@ -29,13 +45,23 @@ impl StoryboardBuffer {
         Self::default()
     }
 
-    /// Start a new media/generation, dropping every frame.
+    /// Start a new media/generation, dropping every frame and PTS.
     pub(super) fn reset(&mut self, media_key: String, layout: Layout, generation: Generation) {
         self.media_key = Some(media_key);
         self.layout = Some(layout);
         self.generation = generation;
         self.frame_size = None;
-        self.keyframes.clear();
+        self.pts.clear();
+        self.frames.clear();
+        self.clock = 0;
+    }
+
+    /// Install the PTS grid restored from the cache (JPEGs load lazily).
+    pub(super) fn set_grid(&mut self, frame_size: (usize, usize), mut pts: Vec<u64>) {
+        pts.sort_unstable();
+        pts.dedup();
+        self.frame_size = Some(frame_size);
+        self.pts = pts;
     }
 
     pub(super) fn generation(&self) -> Generation {
@@ -68,51 +94,67 @@ impl StoryboardBuffer {
         if generation != self.generation {
             return false;
         }
-        match self.keyframes.binary_search_by_key(&pts_ms, |(pts, _)| *pts) {
+        match self.pts.binary_search(&pts_ms) {
             Ok(_) => false,
             Err(index) => {
-                self.keyframes.insert(index, (pts_ms, frame));
+                self.pts.insert(index, pts_ms);
+                self.remember_frame(pts_ms, frame);
                 self.frame_size = Some((width, height));
                 true
             }
         }
     }
 
-    pub(super) fn keyframes(&self) -> &[(u64, Frame)] {
-        &self.keyframes
+    /// Put a JPEG in the window (scan result or lazy cache load).
+    pub(super) fn remember_frame(&mut self, pts_ms: u64, frame: Frame) {
+        self.clock += 1;
+        self.frames.insert(pts_ms, (frame, self.clock));
+        while self.frames.len() > FRAME_WINDOW {
+            let Some(oldest) = self
+                .frames
+                .iter()
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(pts, _)| *pts)
+            else {
+                break;
+            };
+            self.frames.remove(&oldest);
+        }
+    }
+
+    /// Every keyframe PTS, sorted.
+    pub(super) fn pts(&self) -> &[u64] {
+        &self.pts
     }
 
     pub(super) fn loaded_keyframes(&self) -> usize {
-        self.keyframes.len()
+        self.pts.len()
+    }
+
+    pub(super) fn has_frame(&self, pts_ms: u64) -> bool {
+        self.frames.contains_key(&pts_ms)
     }
 
     pub(super) fn frame_at(&self, pts_ms: u64) -> Option<&Frame> {
-        let index = self
-            .keyframes
-            .binary_search_by_key(&pts_ms, |(pts, _)| *pts)
-            .ok()?;
-        Some(&self.keyframes[index].1)
+        self.frames.get(&pts_ms).map(|(frame, _)| frame)
     }
 
     pub(super) fn last_pts(&self) -> Option<u64> {
-        self.keyframes.last().map(|(pts, _)| *pts)
+        self.pts.last().copied()
     }
 
     /// Keyframe PTS nearest to `time_ms` (tie prefers the earlier one).
     pub(super) fn nearest_keyframe(&self, time_ms: u64) -> Option<u64> {
-        if self.keyframes.is_empty() {
+        if self.pts.is_empty() {
             return None;
         }
-        let index = match self
-            .keyframes
-            .binary_search_by_key(&time_ms, |(pts, _)| *pts)
-        {
+        let index = match self.pts.binary_search(&time_ms) {
             Ok(index) => index,
             Err(0) => 0,
-            Err(index) if index >= self.keyframes.len() => self.keyframes.len() - 1,
+            Err(index) if index >= self.pts.len() => self.pts.len() - 1,
             Err(index) => {
-                let before = self.keyframes[index - 1].0;
-                let after = self.keyframes[index].0;
+                let before = self.pts[index - 1];
+                let after = self.pts[index];
                 if time_ms - before <= after - time_ms {
                     index - 1
                 } else {
@@ -120,6 +162,6 @@ impl StoryboardBuffer {
                 }
             }
         };
-        Some(self.keyframes[index].0)
+        Some(self.pts[index])
     }
 }

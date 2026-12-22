@@ -39,6 +39,36 @@ fn ctx() -> egui::Context {
     egui::Context::default()
 }
 
+/// Run one egui pass so the one-frame decode pipeline advances.
+fn next_pass<T>(ctx: &egui::Context, mut f: impl FnMut(&egui::Context) -> T) -> T {
+    let mut value = None;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+        value = Some(f(ctx));
+    });
+    output.textures_delta.clear();
+    value.expect("pass ran")
+}
+
+/// Lookup over two passes: request, then settle.
+fn lookup_frame(
+    ctx: &egui::Context,
+    service: &mut StoryboardService,
+    time: f64,
+) -> Option<ThumbnailHit> {
+    next_pass(ctx, |ctx| service.lookup(ctx, time));
+    next_pass(ctx, |ctx| service.lookup(ctx, time))
+}
+
+/// Texture request over two passes: request, then settle.
+fn texture_frame(
+    ctx: &egui::Context,
+    service: &mut StoryboardService,
+    pts: u64,
+) -> Option<egui::TextureHandle> {
+    next_pass(ctx, |ctx| service.texture_for_keyframe(ctx, pts));
+    next_pass(ctx, |ctx| service.texture_for_keyframe(ctx, pts))
+}
+
 fn frame() -> Frame {
     Frame {
         data: TINY_JPEG.to_vec(),
@@ -97,14 +127,14 @@ fn lookup_is_a_ram_keyframe_with_an_on_demand_texture() {
         .buffer
         .store_keyframe(Generation(1), 20_000, 16, 9, frame());
     let ctx = ctx();
-    let hit = service.lookup(&ctx, 12.0).expect("keyframe hit");
+    let hit = lookup_frame(&ctx, &mut service, 12.0).expect("keyframe hit");
     assert_eq!(hit.time, 10.0);
-    let hit = service.lookup(&ctx, 25.0).expect("keyframe hit");
+    let hit = lookup_frame(&ctx, &mut service, 25.0).expect("keyframe hit");
     assert_eq!(hit.time, 20.0);
     // No keyframe at all: no image.
     let mut empty = service_with(layout, "5555666677778888");
     empty.buffer = StoryboardBuffer::new();
-    assert!(empty.lookup(&ctx, 1.0).is_none());
+    assert!(lookup_frame(&ctx, &mut empty, 1.0).is_none());
 }
 
 #[test]
@@ -125,21 +155,27 @@ fn lookup_does_not_chase_the_moving_scan_frontier() {
     service.scanned_to_ms = 5_000;
     let ctx = ctx();
     // Behind the frontier the answer is already stable.
-    assert_eq!(service.lookup(&ctx, 3.0).map(|hit| hit.time), Some(5.0));
+    assert_eq!(
+        lookup_frame(&ctx, &mut service, 3.0).map(|hit| hit.time),
+        Some(5.0)
+    );
     // Ahead of it: no image while the scan is still moving (the tooltip
     // keeps the cursor time instead of following the frontier).
-    assert!(service.lookup(&ctx, 20.0).is_none());
+    assert!(lookup_frame(&ctx, &mut service, 20.0).is_none());
     // The frontier advancing must not change the answer for a still cursor.
     service
         .buffer
         .store_keyframe(Generation(1), 15_000, 16, 9, frame());
     service.scanned_to_ms = 15_000;
-    assert!(service.lookup(&ctx, 20.0).is_none());
+    assert!(lookup_frame(&ctx, &mut service, 20.0).is_none());
     // Once the scan is complete the nearest keyframe is shown.
     service.keyframes_complete = true;
     service.phase = Phase::Done;
     service.scanned_to_ms = layout.duration_ms;
-    assert_eq!(service.lookup(&ctx, 20.0).map(|hit| hit.time), Some(15.0));
+    assert_eq!(
+        lookup_frame(&ctx, &mut service, 20.0).map(|hit| hit.time),
+        Some(15.0)
+    );
 }
 
 #[test]
@@ -201,7 +237,7 @@ fn only_a_texture_window_is_kept_on_the_gpu() {
     let ctx = ctx();
     for i in 0..(TEXTURE_WINDOW + 20) {
         let pts = i as u64 * 100;
-        assert!(service.texture_for_keyframe(&ctx, pts).is_some());
+        assert!(texture_frame(&ctx, &mut service, pts).is_some());
     }
     assert!(service.textures.len() <= TEXTURE_WINDOW);
     // The oldest keys were evicted from the window (JPEGs stay in RAM).
@@ -473,4 +509,31 @@ impl StoryboardService {
     fn loaded(&self) -> usize {
         self.buffer.loaded_keyframes()
     }
+}
+
+#[test]
+fn keyframe_decode_is_pipelined_one_frame() {
+    let ctx = ctx();
+    let layout = Layout::for_media(20_000, Some(30.0));
+    let mut service = StoryboardService::new();
+    let key = crate::file_id::key_for(std::path::Path::new("/media/probe.mkv"));
+    service.buffer.reset(key, layout, Generation(1));
+    service
+        .buffer
+        .store_keyframe(Generation(1), 0, 16, 9, frame());
+    let lookup = |service: &mut StoryboardService| {
+        let mut hit = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            hit = service.lookup(ctx, 0.0);
+        });
+        output.textures_delta.clear();
+        hit
+    };
+    // First frame: the decode is requested but nothing can be shown yet.
+    assert!(lookup(&mut service).is_none());
+    // Next frame: the previous request is settled before returning, so the
+    // image is exactly one frame late, never more.
+    assert!(lookup(&mut service).is_some());
+    // Cached afterwards.
+    assert!(lookup(&mut service).is_some());
 }

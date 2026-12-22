@@ -3,7 +3,7 @@
 
 use super::super::cache::{StoredMeta, StoryboardCache};
 use super::super::map::Layout;
-use super::super::types::{Frame, Generation};
+use super::super::types::Frame;
 use super::buffer::StoryboardBuffer;
 use super::core::StoryboardService;
 
@@ -22,17 +22,13 @@ pub(super) fn restore(
     buffer: &mut StoryboardBuffer,
     media_key: &str,
     layout: Layout,
-    generation: Generation,
 ) -> Option<Restored> {
-    let cached = cache.as_mut()?.borrow_mut().load(media_key, layout)?;
-    let (thumb_w, thumb_h) = cached.thumb;
-    for (pts_ms, frame) in cached.keyframes {
-        buffer.store_keyframe(generation, pts_ms, thumb_w, thumb_h, frame);
-    }
+    // Only the metadata and PTS list: the JPEGs load lazily into the window.
+    let (meta, thumb) = cache.as_ref()?.borrow().load_meta(media_key, layout)?;
+    buffer.set_grid(thumb, meta.keyframes);
     Some(Restored {
-        complete: cached.meta.keyframes_complete,
-        scanned_to_ms: cached
-            .meta
+        complete: meta.keyframes_complete,
+        scanned_to_ms: meta
             .keyframes_scanned_to_ms
             .max(buffer.last_pts().unwrap_or(0)),
     })
@@ -64,7 +60,7 @@ pub(super) fn checkpoint(
         return;
     };
     let meta = StoredMeta {
-        keyframes: buffer.keyframes().iter().map(|(pts, _)| *pts).collect(),
+        keyframes: buffer.pts().to_vec(),
         keyframes_complete,
         keyframes_scanned_to_ms: scanned_to_ms,
     };

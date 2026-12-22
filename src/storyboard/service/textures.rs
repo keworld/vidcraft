@@ -2,6 +2,7 @@
 //! keyframe JPEG -> RGBA decode.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, Sender};
 
 use egui::TextureHandle;
 
@@ -91,6 +92,97 @@ pub(super) fn jpeg_to_rgba(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
+/// One JPEG to decode off the UI thread.
+struct DecodeJob {
+    pts_ms: u64,
+    data: Vec<u8>,
+}
+
+/// Decoded RGBA for one PTS.
+struct DecodeResult {
+    pts_ms: u64,
+    image: Option<egui::ColorImage>,
+}
+
+/// Off-thread JPEG decoder with a one-frame pipeline: a request is made in
+/// one frame and its result is consumed in the next, so the shown image is
+/// never more than one frame old.
+pub(super) struct DecodeWorker {
+    jobs: Sender<DecodeJob>,
+    results: Receiver<DecodeResult>,
+    in_flight: Option<u64>,
+    /// egui pass of the last request/wait: at most one decode per frame.
+    last_pass: u64,
+}
+
+impl DecodeWorker {
+    fn new(ctx: egui::Context) -> Self {
+        let (jobs, job_rx) = std::sync::mpsc::channel();
+        let (result_tx, results) = std::sync::mpsc::channel();
+        std::thread::spawn(move || decode_worker(job_rx, result_tx, ctx));
+        Self {
+            jobs,
+            results,
+            in_flight: None,
+            last_pass: u64::MAX,
+        }
+    }
+
+    /// Upload every finished decode, waiting for the in-flight one so the
+    /// next image is exactly one frame late (never more). Returns the PTS that
+    /// was settled. The timeout keeps a broken worker from hanging the UI.
+    fn settle(&mut self, ctx: &egui::Context, textures: &mut TextureWindow) -> Option<u64> {
+        let wanted = self.in_flight.take()?;
+        while let Ok(result) = self.results.recv_timeout(std::time::Duration::from_millis(50)) {
+            if let Some(image) = result.image {
+                let texture = ctx.load_texture(
+                    format!("storyboard-kf-{}", result.pts_ms),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                textures.insert(TextureKey::Keyframe(result.pts_ms), texture);
+            }
+            if result.pts_ms == wanted {
+                break;
+            }
+        }
+        Some(wanted)
+    }
+
+    fn request(&mut self, pts_ms: u64, data: &[u8]) {
+        if self
+            .jobs
+            .send(DecodeJob {
+                pts_ms,
+                data: data.to_vec(),
+            })
+            .is_ok()
+        {
+            self.in_flight = Some(pts_ms);
+        }
+    }
+}
+
+fn decode_worker(jobs: Receiver<DecodeJob>, results: Sender<DecodeResult>, ctx: egui::Context) {
+    for job in jobs {
+        let image = jpeg_to_rgba(&job.data)
+            .map(|(width, height, rgba)| {
+                egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba)
+            });
+        if results
+            .send(DecodeResult {
+                pts_ms: job.pts_ms,
+                image,
+            })
+            .is_err()
+        {
+            break;
+        }
+        // Wake the UI for the result.
+        ctx.request_repaint();
+    }
+}
+
 impl StoryboardService {
     /// Hover lookup: the keyframe nearest to `time_s`, as a RAM hit plus an
     /// on-demand texture upload. Never decodes and never reads the cache.
@@ -122,15 +214,32 @@ impl StoryboardService {
         if let Some(texture) = self.textures.get(key) {
             return Some(texture);
         }
+        // At most one decode per frame: the second lookup of the same pass
+        // gets whatever the first one settled.
+        let pass = ctx.cumulative_pass_nr();
+        if self.decoder.as_ref().is_some_and(|worker| worker.last_pass == pass) {
+            return None;
+        }
+        // Lazy window: pull the JPEG from the persistent cache on first use.
+        if !self.buffer.has_frame(pts_ms) {
+            let media_key = self.buffer.media_key()?.to_string();
+            let frame = self.cache.as_ref()?.borrow_mut().load_frame(&media_key, pts_ms)?;
+            self.buffer.remember_frame(pts_ms, frame);
+        }
         let data = &self.buffer.frame_at(pts_ms)?.data;
-        let (width, height, rgba) = jpeg_to_rgba(data)?;
-        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-        let texture = ctx.load_texture(
-            format!("storyboard-kf-{pts_ms}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        );
-        self.textures.insert(key, texture.clone());
-        Some(texture)
+        let worker = self
+            .decoder
+            .get_or_insert_with(|| DecodeWorker::new(ctx.clone()));
+        worker.last_pass = pass;
+        // Finish the previous request first: its image is one frame old and
+        // the pipeline can never fall further behind.
+        let settled = worker.settle(ctx, &mut self.textures);
+        if let Some(texture) = self.textures.get(key) {
+            return Some(texture);
+        }
+        worker.request(pts_ms, data);
+        // The exact image is still decoding: show the settled one (exactly one
+        // frame old) instead of blanking the overlay.
+        settled.and_then(|pts| self.textures.get(TextureKey::Keyframe(pts)))
     }
 }

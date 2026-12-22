@@ -324,18 +324,28 @@ impl SeekController {
         }
         // Hover and scrub are pure RAM lookups when storyboard is enabled.
         // When disabled, do no storyboard lookup/demand and no thumbnail overlay.
+        // Whether the overlay image belongs to this frame's target. Decoding
+        // is pipelined (at most one frame late), so a pending lookup must
+        // keep the previous image instead of blanking the video.
+        let mut overlay_fresh = false;
         if storyboard_enabled {
             if let Some(preview) = output.preview {
                 // While a seek handoff covers the video, the overlay must keep the
                 // image of the committed frame: replacing it with the hover image
                 // would flash a different thumbnail just before playback resumes.
                 if self.seek_handoff.is_none() {
-                    *overlay_thumbnail = storyboard.lookup(ui.ctx(), preview.time);
+                    if let Some(hit) = storyboard.lookup(ui.ctx(), preview.time) {
+                        *overlay_thumbnail = Some(hit);
+                        overlay_fresh = true;
+                    }
                 }
             }
             if self.seek_bar.is_dragging() {
                 // Contract: dragging shows the SAME image in tooltip and overlay.
-                *overlay_thumbnail = hover_thumbnail.clone();
+                if let Some(hit) = hover_thumbnail.clone() {
+                    *overlay_thumbnail = Some(hit);
+                    overlay_fresh = true;
+                }
             }
         } else {
             *hover_thumbnail = None;
@@ -354,8 +364,10 @@ impl SeekController {
         if let Some(target) = output.commit {
             self.seek_queue.cancel();
             // WYSIWYG: a scrub release goes exactly to the image the overlay
-            // showed, never to a nearby cursor coordinate.
-            let target = if output.drag_released || output.wheel_released {
+            // showed, never to a nearby cursor coordinate - but only when that
+            // image is this frame's; a one-frame-old overlay would commit a
+            // stale keyframe, so the exact pointer target wins then.
+            let target = if (output.drag_released || output.wheel_released) && overlay_fresh {
                 overlay_thumbnail
                     .as_ref()
                     .map(|hit| hit.time)

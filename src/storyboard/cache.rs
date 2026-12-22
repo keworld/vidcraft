@@ -47,7 +47,8 @@ pub struct StoredMeta {
     pub keyframes_scanned_to_ms: u64,
 }
 
-/// One storyboard read back from the cache.
+/// One storyboard read back from the cache (whole grid; tests only).
+#[cfg(test)]
 pub struct CachedStoryboard {
     /// Pixel size of the stored JPEG frames.
     pub thumb: (usize, usize),
@@ -76,7 +77,9 @@ impl StoryboardCache {
     /// Load the keyframe grid of `key`, validated against `layout`.
     ///
     /// Entries without the metadata row (the old dense model) are stale and
-    /// are removed.
+    /// are removed. Whole-grid read kept for tests of the validation rules;
+    /// the app restores lazily via [`Self::load_meta`] + [`Self::load_frame`].
+    #[cfg(test)]
     pub fn load(&mut self, key: &str, layout: Layout) -> Option<CachedStoryboard> {
         if !is_valid_key(key) {
             return None;
@@ -135,6 +138,52 @@ impl StoryboardCache {
             keyframes,
             meta,
         })
+    }
+
+    /// Metadata of a cached entry validated against `layout`, plus its
+    /// thumbnail size - without reading any JPEG (lazy window restore).
+    /// `None` when there is no valid entry.
+    pub fn load_meta(&self, key: &str, layout: Layout) -> Option<(StoredMeta, (usize, usize))> {
+        if !is_valid_key(key) {
+            return None;
+        }
+        let metadata = self.metadata(key).ok()??;
+        let StoredMetadata {
+            fps,
+            slot_count,
+            duration_ms,
+            thumb_w,
+            thumb_h,
+        } = metadata;
+        if fps != i64::from(layout.fps)
+            || slot_count != layout.slot_count as i64
+            || duration_ms != layout.duration_ms as i64
+            || thumb_w <= 0
+            || thumb_h <= 0
+        {
+            return None;
+        }
+        let meta = self.meta(key).ok()??;
+        let _ = self.touch(key);
+        Some((meta, (thumb_w as usize, thumb_h as usize)))
+    }
+
+    /// One keyframe JPEG by PTS (the lazy RAM window asks for these).
+    pub fn load_frame(&self, key: &str, pts_ms: u64) -> Option<Frame> {
+        if !is_valid_key(key) {
+            return None;
+        }
+        let jpeg: Vec<u8> = self
+            .conn
+            .query_row(
+                "SELECT jpeg FROM storyboard_keyframes
+                 WHERE key = ?1 AND pts_ms = ?2 AND length(jpeg) <= ?3",
+                params![key, pts_ms as i64, MAX_FRAME_BYTES],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()??;
+        is_jpeg(&jpeg).then_some(Frame { data: jpeg })
     }
 
     /// Layout a stored entry was written with, without needing the media.
@@ -217,6 +266,7 @@ impl StoryboardCache {
         }))
     }
 
+    #[cfg(test)]
     fn keyframes(&self, key: &str) -> Result<Option<Vec<(u64, Frame)>>, String> {
         let mut statement = self
             .conn

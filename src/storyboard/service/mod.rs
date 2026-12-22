@@ -52,6 +52,7 @@ impl StoryboardService {
             result_tx,
             next_generation: 0,
             textures: TextureWindow::new(),
+            decoder: None,
             cache: None,
             pending_keyframes: Vec::new(),
             keyframes_complete: false,
@@ -149,7 +150,7 @@ impl StoryboardService {
         while self.results.try_recv().is_ok() {}
 
         if let Some(restored) =
-            persist::restore(&mut self.cache, &mut self.buffer, media_key, layout, generation)
+            persist::restore(&mut self.cache, &mut self.buffer, media_key, layout)
         {
             self.keyframes_complete = restored.complete;
             self.scanned_to_ms = restored.scanned_to_ms;
@@ -191,14 +192,14 @@ impl StoryboardService {
         self.start_scan(generation, &path);
     }
 
-    /// Keyframes held in RAM (sorted by PTS).
+    /// Keyframes known for this media (their PTS; the JPEGs are windowed).
     pub fn keyframe_count(&self) -> usize {
         self.buffer.loaded_keyframes()
     }
 
     /// PTS of keyframe `index` (sorted order), without copying the list.
     pub fn keyframe_pts(&self, index: usize) -> Option<u64> {
-        self.buffer.keyframes().get(index).map(|(pts, _)| *pts)
+        self.buffer.pts().get(index).copied()
     }
 
     /// Whether the keyframe scan reached EOF.
@@ -312,6 +313,7 @@ impl StoryboardService {
         self.pending_keyframes.clear();
         self.buffer = StoryboardBuffer::new();
         self.textures.clear();
+        self.decoder = None; // Drops the worker for the old media.
         self.keyframes_complete = false;
         self.scanned_to_ms = 0;
         self.dirty = false;

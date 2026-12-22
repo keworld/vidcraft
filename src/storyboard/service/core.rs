@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use super::super::cache::StoryboardCache;
 use super::super::generator::{GeneratedItem, KeyframeScanner};
 use super::buffer::StoryboardBuffer;
-use super::textures::TextureWindow;
+use super::textures::{DecodeWorker, TextureWindow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -25,6 +25,8 @@ pub struct StoryboardService {
     pub(super) result_tx: Sender<GeneratedItem>,
     pub(super) next_generation: u64,
     pub(super) textures: TextureWindow,
+    /// Off-thread JPEG decoder (lazily started).
+    pub(super) decoder: Option<DecodeWorker>,
     pub(super) cache: Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>>,
     /// Keyframes stored since the last cache checkpoint (resume safety).
     pub(super) pending_keyframes: Vec<u64>,
