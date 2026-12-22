@@ -222,11 +222,8 @@ pub(super) fn draw_filmstrip(painter: &egui::Painter, rect: egui::Rect) {
             0.0,
             base,
         );
-        let hole_x = if left {
-            rect.left() + geometry.strip - geometry.hole.x
-        } else {
-            rect.right() - geometry.strip
-        };
+        // The hole sits in the middle of its band, equal margins each side.
+        let hole_x = strip_x + (geometry.strip - geometry.hole.x) / 2.0;
         for offset in &offsets {
             painter.rect_filled(
                 egui::Rect::from_min_size(
