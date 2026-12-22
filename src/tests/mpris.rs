@@ -44,6 +44,14 @@ fn probe_mpris_registers_on_the_session_bus() {
         listed.contains("org.mpris.MediaPlayer2.vidcraft"),
         "bus name not registered"
     );
+    let art_path = std::env::temp_dir().join(format!("vidcraft-probe-art-{}.jpg", std::process::id()));
+    std::process::Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=32x18:duration=1", "-frames:v", "1"])
+        .arg(&art_path)
+        .status()
+        .expect("ffmpeg");
+    let art = std::fs::read(&art_path).expect("art");
+    let _ = std::fs::remove_file(&art_path);
     mpris.publish(NowPlaying {
         title: "Probe title".to_string(),
         playback: Playback::Playing,
@@ -51,7 +59,7 @@ fn probe_mpris_registers_on_the_session_bus() {
         volume: 0.5,
         loop_status: Loop::Playlist,
         shuffle: true,
-    }, Some(vec![0xff, 0xd8, 0xff, 0xd9]));
+    }, Some(art));
     mpris.position(12.0);
     std::thread::sleep(std::time::Duration::from_millis(400));
     let status = busctl(&[
@@ -81,4 +89,14 @@ fn probe_mpris_registers_on_the_session_bus() {
     ]);
     std::thread::sleep(std::time::Duration::from_millis(400));
     assert_eq!(mpris.drain(), vec![Command::PlayPause]);
+}
+
+#[test]
+fn artwork_is_letterboxed_into_a_square() {
+    // 2x1 red, green -> 2x2: the row is kept, the second row is black.
+    let (side, rgba) = letterbox(2, 1, &[255, 0, 0, 0, 255, 0]);
+    assert_eq!(side, 2);
+    assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&rgba[4..8], &[0, 255, 0, 255]);
+    assert_eq!(&rgba[8..12], &[0, 0, 0, 255]);
 }

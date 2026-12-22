@@ -75,6 +75,8 @@ pub struct Mpris {
     art_url: Option<String>,
     /// Throttle for artwork retries while none is available yet.
     last_art_attempt: Option<std::time::Instant>,
+    /// Serial of the artwork file: a new URL per track defeats applet caching.
+    art_serial: u64,
 }
 
 enum Update {
@@ -108,6 +110,7 @@ impl Mpris {
             position: f64::NEG_INFINITY,
             art_url: None,
             last_art_attempt: None,
+            art_serial: 0,
         })
     }
 
@@ -141,10 +144,14 @@ impl Mpris {
         }
         if title_changed {
             // Never show the previous track's artwork.
-            self.art_url = None;
+            self.drop_art();
         }
         if let Some(art) = art {
-            self.art_url = write_art(&art);
+            if let Some(png) = square_png(&art) {
+                self.art_serial += 1;
+                self.drop_art();
+                self.art_url = write_art(&png, self.art_serial);
+            }
         }
         self.published = Some(state.clone());
         let _ = self
@@ -169,6 +176,15 @@ impl Mpris {
     /// Commands received since the last call.
     pub fn drain(&mut self) -> Vec<Command> {
         self.commands.try_iter().collect()
+    }
+
+    /// Remove the artwork file of the previous track.
+    fn drop_art(&mut self) {
+        if let Some(url) = self.art_url.take() {
+            if let Some(path) = url.strip_prefix("file://") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -308,11 +324,54 @@ pub fn loop_status(loop_status: Loop) -> MprisLoop {
     }
 }
 
-/// Write the artwork JPEG to the temp dir and return its `file://` URI.
-fn write_art(jpeg: &[u8]) -> Option<String> {
-    let path = std::env::temp_dir().join(format!("vidcraft-art-{}.jpg", std::process::id()));
-    std::fs::write(&path, jpeg).ok()?;
+/// Write the artwork PNG to the temp dir and return its `file://` URI.
+fn write_art(png: &[u8], serial: u64) -> Option<String> {
+    let path = std::env::temp_dir().join(format!(
+        "vidcraft-art-{}-{serial}.png",
+        std::process::id()
+    ));
+    std::fs::write(&path, png).ok()?;
     Some(format!("file://{}", path.display()))
+}
+
+/// Center RGB pixels on a square RGBA canvas (opaque black bars).
+fn letterbox(width: usize, height: usize, rgb: &[u8]) -> (usize, Vec<u8>) {
+    let side = width.max(height);
+    let mut canvas = vec![0u8; side * side * 4];
+    for pixel in canvas.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    let (offset_x, offset_y) = ((side - width) / 2, (side - height) / 2);
+    for y in 0..height {
+        for x in 0..width {
+            let source = (y * width + x) * 3;
+            let target = ((offset_y + y) * side + offset_x + x) * 4;
+            canvas[target..target + 3].copy_from_slice(&rgb[source..source + 3]);
+        }
+    }
+    (side, canvas)
+}
+
+/// Letterbox one keyframe JPEG into a square RGBA PNG: the desktop applet
+/// draws the artwork in a square, so a 16:9 frame would be stretched.
+fn square_png(jpeg: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
+    let rgb = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
+        return None;
+    }
+    let (side, canvas) = letterbox(width, height, &rgb);
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, side as u32, side as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&canvas).ok()?;
+    }
+    Some(out)
 }
 
 /// Seconds to MPRIS microsecond time, saturating instead of panicking.
