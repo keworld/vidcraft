@@ -359,8 +359,13 @@ fn playlist_layout_benchmark_10k() {
 }
 
 #[test]
-fn filmstrip_strip_scales_with_the_cell_and_vanishes_when_tiny() {
-    assert_eq!(grid::filmstrip_strip(112.0), Some(7.0));
-    assert_eq!(grid::filmstrip_strip(320.0), Some(16.0));
-    assert_eq!(grid::filmstrip_strip(8.0), None);
+fn filmstrip_geometry_matches_35mm_film() {
+    let geometry = grid::film_geometry(350.0).expect("standard geometry");
+    // 1 mm of film = 10 px at this width.
+    assert!((geometry.hole.x - 27.94).abs() < 0.01);
+    assert!((geometry.hole.y - 18.54).abs() < 0.01);
+    assert!((geometry.pitch - 47.498).abs() < 0.01);
+    assert!((geometry.strip - 47.94).abs() < 0.01);
+    // Too small to read as film.
+    assert!(grid::film_geometry(8.0).is_none());
 }

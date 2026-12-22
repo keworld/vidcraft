@@ -154,41 +154,74 @@ pub(super) struct CellOutcome {
     pub(super) elide_us: u128,
 }
 
-/// Decorative film perforations over a thumbnail: one strip per edge with a
-/// hole every two strip heights (the ffmpegthumbs filmstrip look).
+/// Standard 35 mm film perforation geometry scaled to a thumbnail width
+/// (reference: `.agent-data/references/film-perforations-sprocket-holes-standard.png`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct FilmGeometry {
+    /// Film edge to the outer edge of the hole (the dark strip).
+    pub(super) strip: f32,
+    pub(super) hole: egui::Vec2,
+    /// Vertical distance between two holes.
+    pub(super) pitch: f32,
+}
+
+/// Perforation geometry for a thumbnail of `width` px standing for 35 mm of
+/// film: 2.794 x 1.854 mm holes, 4.7498 mm pitch, 2 mm from the edge (the
+/// reference drawing's 1.109" is hole center to hole center).
+pub(super) fn film_geometry(width: f32) -> Option<FilmGeometry> {
+    let scale = width / 35.0;
+    let geometry = FilmGeometry {
+        strip: 4.794 * scale,
+        hole: egui::vec2(2.794 * scale, 1.854 * scale),
+        pitch: 4.7498 * scale,
+    };
+    // Below a couple of pixels the drawing reads as noise.
+    (geometry.hole.y >= 2.0).then_some(geometry)
+}
+
+/// Decorative film perforations over a thumbnail: the standard hole shape
+/// and pitch on both edges, with a dark film base behind them.
 pub(super) fn draw_filmstrip(painter: &egui::Painter, rect: egui::Rect) {
-    let Some(strip) = filmstrip_strip(rect.width()) else {
+    let Some(geometry) = film_geometry(rect.width()) else {
         return;
     };
     let painter = painter.with_clip_rect(rect);
-    let pitch = strip * 2.0;
+    let base = egui::Color32::from_black_alpha(140);
+    let hole_color = egui::Color32::from_white_alpha(210);
+    // The pattern is centered vertically so both edges look the same.
+    let start = rect.top() + (rect.height() % geometry.pitch) / 2.0;
     for left in [true, false] {
-        let x = if left { rect.left() } else { rect.right() - strip };
-        let strip_rect = egui::Rect::from_min_size(
-            egui::pos2(x, rect.top()),
-            egui::vec2(strip, rect.height()),
+        let strip_x = if left {
+            rect.left()
+        } else {
+            rect.right() - geometry.strip
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(strip_x, rect.top()),
+                egui::vec2(geometry.strip, rect.height()),
+            ),
+            0.0,
+            base,
         );
-        painter.rect_filled(strip_rect, 0.0, egui::Color32::from_black_alpha(150));
-        let mut y = rect.top() + pitch / 2.0;
+        let hole_x = if left {
+            rect.left() + geometry.strip - geometry.hole.x
+        } else {
+            rect.right() - geometry.strip
+        };
+        let mut y = start;
         while y < rect.bottom() {
             let hole = egui::Rect::from_min_size(
-                egui::pos2(x + strip * 0.2, y),
-                egui::vec2(strip * 0.6, strip),
+                egui::pos2(hole_x, y),
+                geometry.hole,
             )
             .intersect(rect);
             if hole.width() > 0.0 && hole.height() > 0.0 {
-                painter.rect_filled(hole, strip * 0.15, egui::Color32::from_white_alpha(200));
+                painter.rect_filled(hole, geometry.hole.y * 0.4, hole_color);
             }
-            y += pitch;
+            y += geometry.pitch;
         }
     }
-}
-
-/// Strip width for a thumbnail width; `None` when the cell is too small to
-/// read as film.
-pub(super) fn filmstrip_strip(width: f32) -> Option<f32> {
-    let strip = (width / 16.0).clamp(2.0, 16.0);
-    (width >= strip * 8.0).then_some(strip)
 }
 
 /// Geometry and timing of one grid cell.
