@@ -335,13 +335,13 @@ fn draw_playlist_dock(
     // frame). Leaving the item, dragging or hovering its remove button
     // stops it and releases its RAM.
     let hovered = if plan.playlist == crate::ui::layout::PlaylistState::Expanded {
-        app.playlist.panel.hovered.clone()
+        app.playlist.panel.hovered.as_ref()
     } else {
         None
     };
     let storyboard_enabled = app.settings.bool_setting(keys::STORYBOARD_ENABLED);
     app.storyboard
-        .update_hover(ui.ctx(), now, hovered.as_ref(), storyboard_enabled);
+        .update_hover(ui.ctx(), now, hovered, storyboard_enabled);
     plan
 }
 

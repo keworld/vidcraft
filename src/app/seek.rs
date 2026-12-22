@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::input_flow::{InputFacts, InputFlow};
 use crate::player::types::PlaybackState;
-use crate::player::{Chapter, Player};
+use crate::player::Player;
 use crate::playlist::Playlist;
 use crate::resume;
 use crate::settings::Settings;
@@ -73,7 +73,8 @@ pub(crate) struct SeekController {
     /// Play state before a cursor drag paused the file (`Some` while dragging).
     pub(crate) scrub_resume: Option<bool>,
     pub(crate) ab_loop: Option<seek_bar::AbLoop>,
-    pub(crate) chapters: Vec<Chapter>,
+    /// Chapter ticks for the bar, rebuilt only when a file loads.
+    pub(crate) chapter_marks: Vec<seek_bar::ChapterMark>,
     pub(crate) resume_offer: Option<f64>,
     pub(crate) resume_check_pending: bool,
     pub(crate) last_resume_save: Instant,
@@ -88,7 +89,7 @@ impl SeekController {
             pending_seek_after_load: None,
             scrub_resume: None,
             ab_loop: None,
-            chapters: Vec::new(),
+            chapter_marks: Vec::new(),
             resume_offer: None,
             resume_check_pending: false,
             last_resume_save: Instant::now(),
@@ -237,14 +238,6 @@ impl SeekController {
             ""
         };
         let config = self.seek_config(settings);
-        let chapters: Vec<seek_bar::ChapterMark> = self
-            .chapters
-            .iter()
-            .map(|chapter| seek_bar::ChapterMark {
-                time: chapter.time,
-                title: chapter.title.clone(),
-            })
-            .collect();
         // While dragging the thumb follows the pointer and engine updates are
         // ignored (spec C2); pending shortcuts show their target too.
         let display_position = self
@@ -286,7 +279,7 @@ impl SeekController {
                 position: display_position,
                 duration,
                 ab: self.ab_loop,
-                chapters: &chapters,
+                chapters: &self.chapter_marks,
                 config,
                 enabled,
                 disabled_hint: if enabled { None } else { Some(disabled_hint) },
@@ -558,7 +551,14 @@ impl SeekController {
 
     /// A new video is loaded: chapter marks and resume memory belong to it.
     pub(crate) fn on_video_loaded(&mut self, player: &Player) {
-        self.chapters = player.chapters().to_vec();
+        self.chapter_marks = player
+            .chapters()
+            .iter()
+            .map(|chapter| seek_bar::ChapterMark {
+                time: chapter.time,
+                title: chapter.title.clone(),
+            })
+            .collect();
         self.resume_offer = None;
         self.resume_check_pending = true;
         self.last_resume_save = Instant::now();
