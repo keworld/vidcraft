@@ -5,20 +5,19 @@ use std::path::Path;
 
 /// Width of a self-generated preview (the grid cell is smaller).
 pub(super) const PREVIEW_WIDTH: u32 = 256;
-/// Where in the video the preview frame is taken (past the intro).
-const PREVIEW_SEEK_S: &str = "10.0";
 /// The external tool is named once, here.
 const FFMPEG: &str = "ffmpeg";
 
-/// ffmpeg arguments: one frame ten seconds in, bounded to the preview width.
-pub(super) fn preview_args(path: &Path) -> Vec<String> {
+/// ffmpeg arguments: one frame `seek_seconds` in, bounded to the preview
+/// width.
+pub(super) fn preview_args(path: &Path, seek_seconds: f64) -> Vec<String> {
     vec![
         "-nostdin".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
         "-ss".to_string(),
-        PREVIEW_SEEK_S.to_string(),
+        format!("{seek_seconds:.3}"),
         "-i".to_string(),
         format!("file:{}", path.display()),
         "-frames:v".to_string(),
@@ -35,19 +34,15 @@ pub(super) fn preview_args(path: &Path) -> Vec<String> {
     ]
 }
 
-/// Decode one frame with ffmpeg. A very short video has nothing at the seek
-/// point, so it retries from the start.
+/// Decode one frame with ffmpeg. The frame is taken at the middle of the
+/// duration: intros and logos live at the start, so the middle is always
+/// representative. A video with nothing there retries from the start.
 pub(super) fn generate_preview(path: &Path) -> Option<Vec<u8>> {
-    let run = |seek_zero: bool| -> Option<Vec<u8>> {
-        let args = if seek_zero {
-            let mut args = preview_args(path);
-            if let Some(index) = args.iter().position(|arg| arg == "-ss") {
-                args[index + 1] = "0".to_string();
-            }
-            args
-        } else {
-            preview_args(path)
-        };
+    let duration_ms =
+        crate::storyboard::generator::probe_duration_ms(&path.to_string_lossy());
+    let seek = duration_ms.map(|ms| ms as f64 / 2000.0).unwrap_or(10.0);
+    let run = |seek_seconds: f64| -> Option<Vec<u8>> {
+        let args = preview_args(path, seek_seconds);
         let output = std::process::Command::new(FFMPEG)
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -56,5 +51,5 @@ pub(super) fn generate_preview(path: &Path) -> Option<Vec<u8>> {
             .ok()?;
         (!output.stdout.is_empty()).then_some(output.stdout)
     };
-    run(false).or_else(|| run(true))
+    run(seek).or_else(|| run(0.0))
 }
