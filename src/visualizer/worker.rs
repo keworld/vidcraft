@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use super::analyzer::Analyzer;
 use super::decoder::{AudioInput, FfmpegSource, PcmReader, FFT_SIZE, HOP_SIZE, SAMPLE_RATE};
 use super::timeline::TimelineFrame;
+use super::waveform::{envelope, WAVEFORM_POINTS};
 
 /// Channel depth: about 3 seconds at 60 frames per second.
 pub const CHANNEL_FRAMES: usize = 180;
@@ -91,9 +92,17 @@ fn run(stdout: impl io::Read, mut analyzer: Analyzer, start: f64, tx: SyncSender
     let mut read_total = FFT_SIZE as u64;
     loop {
         let bands = analyzer.process(&window);
+        let waveform = envelope(&window, WAVEFORM_POINTS);
         // The window's center in media time.
         let time = start + (read_total as f64 - FFT_SIZE as f64 / 2.0) / f64::from(SAMPLE_RATE);
-        if tx.send(TimelineFrame { time, bands }).is_err() {
+        if tx
+            .send(TimelineFrame {
+                time,
+                bands,
+                waveform,
+            })
+            .is_err()
+        {
             return;
         }
         // Slide by one hop, reusing the window buffer.

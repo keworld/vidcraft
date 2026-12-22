@@ -27,6 +27,7 @@ fn frames_are_timestamped_at_the_window_center() {
     assert!((frames[0].time - first).abs() < 1e-9);
     assert!((frames[1].time - (first + step)).abs() < 1e-9);
     assert_eq!(frames[0].bands.len(), 16);
+    assert_eq!(frames[0].waveform.len(), WAVEFORM_POINTS);
 }
 
 #[test]

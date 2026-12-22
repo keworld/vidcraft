@@ -1,13 +1,15 @@
-//! Bars rendering, per-band smoothing and peak hold.
+//! Spectrum drawing styles (bars, waveform, radial), per-band smoothing and
+//! peak hold.
 //!
 //! Smoothing and peak state are frame-rate independent: every step uses the
 //! elapsed time, so a 30 fps and a 120 fps display animate the same.
 
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
 
-use egui::{pos2, Align2, Color32, FontId, Painter, Rect};
+use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke};
 
-use super::config::{Theme, VisualizerConfig};
+use super::config::{Style, Theme, VisualizerConfig};
 
 /// Attack time constant (rising bar) at smoothing 1.0.
 pub const TAU_ATTACK: f32 = 0.015;
@@ -122,6 +124,38 @@ fn band_fraction(index: usize, count: usize) -> f32 {
     }
 }
 
+/// Everything one style draws from.
+pub struct SpectrumView<'a> {
+    pub levels: &'a [f32],
+    pub peaks: &'a [f32],
+    pub waveform: &'a [f32],
+    pub peak_hold: bool,
+    pub theme: &'a Theme,
+}
+
+/// Paint the configured style.
+pub fn draw(painter: &Painter, area: Rect, style: Style, view: &SpectrumView<'_>) {
+    match style {
+        Style::Bars => draw_bars(
+            painter,
+            area,
+            view.levels,
+            view.peaks,
+            view.peak_hold,
+            view.theme,
+        ),
+        Style::Waveform => draw_waveform(painter, area, view.waveform, view.theme),
+        Style::Radial => draw_radial(
+            painter,
+            area,
+            view.levels,
+            view.peaks,
+            view.peak_hold,
+            view.theme,
+        ),
+    }
+}
+
 /// Paint the bar spectrum filling `area`.
 pub fn draw_bars(
     painter: &Painter,
@@ -157,6 +191,103 @@ pub fn draw_bars(
         let y = area.bottom() - (peak * area.height() * BAR_HEIGHT_FRACTION).max(BAR_MIN_HEIGHT);
         let line = Rect::from_min_max(pos2(x + gap, y - PEAK_LINE_HEIGHT), pos2(x + slot - gap, y));
         painter.rect_filled(line, 1.0, color.gamma_multiply(0.8));
+    }
+}
+
+/// Waveform amplitude, as a fraction of half the area height.
+pub const WAVE_HEIGHT_FRACTION: f32 = 0.8;
+/// Waveform line width.
+pub const WAVE_LINE_WIDTH: f32 = 2.0;
+/// Radial inner radius, as a fraction of the outer radius.
+pub const RADIAL_INNER_FRACTION: f32 = 0.35;
+/// Radial outer radius, as a fraction of half the smaller side.
+pub const RADIAL_OUTER_FRACTION: f32 = 0.9;
+/// Radial bar width.
+const RADIAL_LINE_WIDTH: f32 = 3.0;
+
+/// Screen point of waveform column `index` of `count` (`value` in -1..=1).
+pub fn waveform_point(area: Rect, index: usize, count: usize, value: f32) -> Pos2 {
+    let x = if count <= 1 {
+        area.center().x
+    } else {
+        area.left() + area.width() * index as f32 / (count - 1) as f32
+    };
+    let y = area.center().y - value.clamp(-1.0, 1.0) * area.height() * 0.5 * WAVE_HEIGHT_FRACTION;
+    pos2(x, y)
+}
+
+/// Inner and outer point of band `index`'s ray in the radial style.
+/// Band 0 points up and the bands run clockwise around the circle.
+pub fn radial_ray(area: Rect, index: usize, count: usize, level: f32) -> (Pos2, Pos2) {
+    let outer = area.size().min_elem() * 0.5 * RADIAL_OUTER_FRACTION;
+    let inner = outer * RADIAL_INNER_FRACTION;
+    let angle = if count == 0 {
+        -FRAC_PI_2
+    } else {
+        -FRAC_PI_2 + TAU * index as f32 / count as f32
+    };
+    let dir = vec2(angle.cos(), angle.sin());
+    let center = area.center();
+    (
+        center + dir * inner,
+        center + dir * (inner + level.clamp(0.0, 1.0) * (outer - inner)),
+    )
+}
+
+/// Paint the time-domain waveform: one gradient polyline around the center.
+pub fn draw_waveform(painter: &Painter, area: Rect, waveform: &[f32], theme: &Theme) {
+    painter.rect_filled(area, 0.0, theme.background);
+    if waveform.len() < 2 || area.width() <= 0.0 || area.height() <= 0.0 {
+        return;
+    }
+    painter.line_segment(
+        [
+            pos2(area.left(), area.center().y),
+            pos2(area.right(), area.center().y),
+        ],
+        Stroke::new(1.0, theme.color(0.5).gamma_multiply(0.15)),
+    );
+    let mut previous = waveform_point(area, 0, waveform.len(), waveform[0]);
+    for (index, &value) in waveform.iter().enumerate().skip(1) {
+        let point = waveform_point(area, index, waveform.len(), value);
+        let color = theme.color(band_fraction(index, waveform.len()));
+        painter.line_segment([previous, point], Stroke::new(WAVE_LINE_WIDTH, color));
+        previous = point;
+    }
+}
+
+/// Paint the spectrum as rays around a circle.
+pub fn draw_radial(
+    painter: &Painter,
+    area: Rect,
+    levels: &[f32],
+    peaks: &[f32],
+    peak_hold: bool,
+    theme: &Theme,
+) {
+    painter.rect_filled(area, 0.0, theme.background);
+    if levels.is_empty() || area.width() <= 0.0 || area.height() <= 0.0 {
+        return;
+    }
+    let (inner, _) = radial_ray(area, 0, levels.len(), 0.0);
+    painter.circle_stroke(
+        area.center(),
+        inner.distance(area.center()),
+        Stroke::new(1.0, theme.color(0.0).gamma_multiply(0.25)),
+    );
+    for (index, &value) in levels.iter().enumerate() {
+        let color = theme.color(band_fraction(index, levels.len()));
+        let (from, to) = radial_ray(area, index, levels.len(), value);
+        painter.line_segment([from, to], Stroke::new(RADIAL_LINE_WIDTH, color));
+        if !peak_hold {
+            continue;
+        }
+        let peak = peaks.get(index).copied().unwrap_or(0.0);
+        if peak <= SNAP {
+            continue;
+        }
+        let (_, peak_point) = radial_ray(area, index, levels.len(), peak);
+        painter.circle_filled(peak_point, 1.5, color.gamma_multiply(0.8));
     }
 }
 

@@ -16,6 +16,7 @@ pub mod config;
 pub mod decoder;
 pub mod render;
 pub mod timeline;
+pub mod waveform;
 pub mod worker;
 
 pub use config::VisualizerConfig;
@@ -144,6 +145,8 @@ pub struct Visualizer {
     clock: PlaybackClock,
     timeline: Timeline,
     bars: BarsState,
+    /// Waveform of the frame at the clock, for the waveform style.
+    waveform: Vec<f32>,
     worker: Option<Worker>,
     media: Option<MediaInput>,
     generation: u64,
@@ -165,6 +168,7 @@ impl Visualizer {
             clock: PlaybackClock::default(),
             timeline: Timeline::new(),
             bars: BarsState::default(),
+            waveform: Vec::new(),
             worker: None,
             media: None,
             generation: 0,
@@ -298,6 +302,10 @@ impl Visualizer {
         } else {
             self.timeline.frame_at(time)
         };
+        self.waveform.clear();
+        if let Some(frame) = frame {
+            self.waveform.extend_from_slice(&frame.waveform);
+        }
         let target: &[f32] = frame.map(|frame| frame.bands.as_slice()).unwrap_or(&[]);
         let animating = self.bars.update(target, now, &self.config);
         self.state = if input.paused {
@@ -328,14 +336,16 @@ impl Visualizer {
             State::Fallback => {
                 render::draw_fallback(&painter, area, title, &self.config.theme);
             }
-            _ => render::draw_bars(
-                &painter,
-                area,
-                self.bars.levels(),
-                self.bars.peaks(),
-                self.config.peak_hold,
-                &self.config.theme,
-            ),
+            _ => {
+                let view = render::SpectrumView {
+                    levels: self.bars.levels(),
+                    peaks: self.bars.peaks(),
+                    waveform: &self.waveform,
+                    peak_hold: self.config.peak_hold,
+                    theme: &self.config.theme,
+                };
+                render::draw(&painter, area, self.config.style, &view);
+            }
         }
     }
 
@@ -349,6 +359,7 @@ impl Visualizer {
         self.stop_worker();
         self.timeline.clear();
         self.bars.reset();
+        self.waveform.clear();
         self.clock.reset();
         self.budget.reset();
         self.seek_activity = Some(now);

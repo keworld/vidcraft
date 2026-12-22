@@ -49,6 +49,29 @@ fn an_unknown_theme_falls_back_to_the_first() {
 }
 
 #[test]
+fn the_default_style_is_bars() {
+    assert_eq!(VisualizerConfig::read(&settings()).style, Style::Bars);
+}
+
+#[test]
+fn every_style_round_trips_and_an_unknown_one_falls_back() {
+    for style in Style::ALL {
+        assert_eq!(Style::find(style.id()), *style);
+        assert!(!style.label().is_empty());
+    }
+    assert_eq!(Style::find("does-not-exist"), Style::Bars);
+}
+
+#[test]
+fn the_style_setting_is_read() {
+    let mut settings = settings();
+    for style in Style::ALL {
+        settings.set(keys::VISUALIZER_STYLE, style.id());
+        assert_eq!(VisualizerConfig::read(&settings).style, *style);
+    }
+}
+
+#[test]
 fn theme_gradient_hits_both_ends() {
     let theme = THEMES[0];
     assert_eq!(theme.color(0.0), theme.stops[0]);

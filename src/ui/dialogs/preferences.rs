@@ -22,6 +22,7 @@ pub(super) struct PreferencesDraft {
     scan_recursive: bool,
     subtitle: SubtitlePrefs,
     visualizer_enabled: bool,
+    visualizer_style: String,
     visualizer_theme: String,
     visualizer_bands: i32,
     visualizer_smoothing: f32,
@@ -32,10 +33,7 @@ pub(super) struct PreferencesDraft {
 impl PreferencesDraft {
     pub(super) fn from_settings(settings: &Settings) -> Self {
         Self {
-            default_speed: format!(
-                "{:.2}",
-                settings.f64_setting(keys::PLAYBACK_DEFAULT_SPEED)
-            ),
+            default_speed: format!("{:.2}", settings.f64_setting(keys::PLAYBACK_DEFAULT_SPEED)),
             seek_step: settings.int_setting(keys::PLAYBACK_SEEK_STEP) as i32,
             multi_instance: settings.bool_setting("multiInstance"),
             storyboard_enabled: settings.bool_setting(keys::STORYBOARD_ENABLED),
@@ -43,8 +41,7 @@ impl PreferencesDraft {
                 .int_setting(keys::STORYBOARD_THREADS)
                 .clamp(1, crate::storyboard::generator::MAX_DECODE_THREADS as i64)
                 as i32,
-            show_previews: settings
-                .bool_setting(keys::FILE_DIALOG_SHOW_PREVIEWS),
+            show_previews: settings.bool_setting(keys::FILE_DIALOG_SHOW_PREVIEWS),
             filmstrip: settings.bool_setting(keys::PLAYLIST_FILMSTRIP),
             resume_enabled: settings
                 .get_bool(crate::resume::ENABLED_KEY)
@@ -54,6 +51,7 @@ impl PreferencesDraft {
             scan_recursive: settings.bool_setting("scanRecursive"),
             subtitle: SubtitlePrefs::load(settings),
             visualizer_enabled: settings.bool_setting(keys::VISUALIZER_ENABLED),
+            visualizer_style: settings.str_setting(keys::VISUALIZER_STYLE).to_string(),
             visualizer_theme: settings.str_setting(keys::VISUALIZER_THEME).to_string(),
             visualizer_bands: settings.int_setting(keys::VISUALIZER_BANDS) as i32,
             visualizer_smoothing: settings.f64_setting(keys::VISUALIZER_SMOOTHING) as f32,
@@ -205,6 +203,22 @@ pub(super) fn show_preferences(
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
+                    ui.label("Style:");
+                    egui::ComboBox::from_id_salt("visualizer-style")
+                        .selected_text(
+                            crate::visualizer::config::Style::find(&draft.visualizer_style)
+                                .label(),
+                        )
+                        .show_ui(ui, |ui| {
+                            for style in crate::visualizer::config::Style::ALL {
+                                ui.selectable_value(
+                                    &mut draft.visualizer_style,
+                                    style.id().to_string(),
+                                    style.label(),
+                                );
+                            }
+                        });
+                    ui.end_row();
                     ui.label("Theme:");
                     egui::ComboBox::from_id_salt("visualizer-theme")
                         .selected_text(
@@ -383,8 +397,7 @@ pub(super) fn show_preferences(
                     settings.set("multiInstance", draft.multi_instance);
                     settings.set(keys::PLAYBACK_DEFAULT_SPEED, speed);
                     settings.set(keys::PLAYBACK_SEEK_STEP, draft.seek_step);
-                    let previous_threads =
-                        settings.int_setting(keys::STORYBOARD_THREADS);
+                    let previous_threads = settings.int_setting(keys::STORYBOARD_THREADS);
                     let previous_storyboard_enabled =
                         settings.bool_setting(keys::STORYBOARD_ENABLED);
                     settings.set(keys::STORYBOARD_ENABLED, draft.storyboard_enabled);
@@ -403,6 +416,7 @@ pub(super) fn show_preferences(
                     settings.set(keys::FILE_DIALOG_SHOW_PREVIEWS, draft.show_previews);
                     settings.set(keys::PLAYLIST_FILMSTRIP, draft.filmstrip);
                     settings.set(keys::VISUALIZER_ENABLED, draft.visualizer_enabled);
+                    settings.set(keys::VISUALIZER_STYLE, draft.visualizer_style.clone());
                     settings.set(keys::VISUALIZER_THEME, draft.visualizer_theme.clone());
                     settings.set(keys::VISUALIZER_BANDS, draft.visualizer_bands);
                     settings.set(

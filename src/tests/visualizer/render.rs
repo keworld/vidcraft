@@ -130,3 +130,49 @@ fn band_gradient_is_monotonic_across_the_spectrum() {
     assert_eq!(band_fraction(9, 10), 1.0);
     assert_eq!(band_fraction(0, 1), 0.0);
 }
+
+#[test]
+fn waveform_points_span_the_area_and_center_on_zero() {
+    let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0));
+    let left = waveform_point(area, 0, 11, 0.0);
+    let right = waveform_point(area, 10, 11, 0.0);
+    assert!((left.x - 0.0).abs() < 1e-6);
+    assert!((right.x - 100.0).abs() < 1e-6);
+    assert!((left.y - 25.0).abs() < 1e-6);
+    let up = waveform_point(area, 5, 11, 1.0);
+    let down = waveform_point(area, 5, 11, -1.0);
+    assert!(up.y < 25.0 && down.y > 25.0);
+    // Amplitude is clamped to the area (half height times the fraction).
+    assert!((up.y - (25.0 - 25.0 * WAVE_HEIGHT_FRACTION)).abs() < 1e-6);
+    assert_eq!(waveform_point(area, 0, 1, 0.5).x, area.center().x);
+}
+
+#[test]
+fn radial_rays_start_at_the_top_and_run_clockwise() {
+    let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+    let center = area.center();
+    let (inner, _) = radial_ray(area, 0, 4, 0.0);
+    assert!((inner.x - center.x).abs() < 1e-4);
+    assert!(inner.y < center.y);
+    // A quarter of the way round: to the right.
+    let (inner, _) = radial_ray(area, 1, 4, 0.0);
+    assert!(inner.x > center.x);
+    assert!((inner.y - center.y).abs() < 1e-4);
+    // Half way: below the center.
+    let (inner, _) = radial_ray(area, 2, 4, 0.0);
+    assert!(inner.y > center.y);
+}
+
+#[test]
+fn radial_level_extends_the_ray_outwards() {
+    let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 100.0));
+    let center = area.center();
+    let (inner, quiet) = radial_ray(area, 3, 16, 0.1);
+    let (_, loud) = radial_ray(area, 3, 16, 0.9);
+    assert!(loud.distance(center) > quiet.distance(center));
+    assert!(quiet.distance(center) >= inner.distance(center));
+    // Levels are clamped to the outer radius.
+    let (_, max) = radial_ray(area, 3, 16, 5.0);
+    let expected = area.size().min_elem() * 0.5 * RADIAL_OUTER_FRACTION;
+    assert!((max.distance(center) - expected).abs() < 1e-4);
+}

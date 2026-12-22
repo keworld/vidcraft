@@ -15,11 +15,13 @@ pub const MAX_DRIFT_S: f64 = 5.0;
 /// Hard cap on buffered frames (memory backstop: ~5 s at 60 fps).
 pub const CAPACITY: usize = 300;
 
-/// One analyzed window: its center time (media seconds) and band levels.
+/// One analyzed window: its center time (media seconds), band levels and the
+/// downsampled waveform.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineFrame {
     pub time: f64,
     pub bands: Vec<f32>,
+    pub waveform: Vec<f32>,
 }
 
 /// Ordered buffer of analyzed frames.

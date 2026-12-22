@@ -108,6 +108,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisualizerConfig {
     pub enabled: bool,
+    pub style: Style,
     pub theme: Theme,
     pub bands: usize,
     /// Time-constant multiplier: > 1 is smoother (slower), < 1 snappier.
@@ -123,6 +124,7 @@ impl VisualizerConfig {
         let fps = u32::try_from(fps).unwrap_or(0);
         Self {
             enabled: settings.bool_setting(keys::VISUALIZER_ENABLED),
+            style: Style::find(settings.str_setting(keys::VISUALIZER_STYLE)),
             theme: Theme::find(settings.str_setting(keys::VISUALIZER_THEME)),
             bands: (settings.int_setting(keys::VISUALIZER_BANDS).max(0) as usize)
                 .clamp(MIN_BANDS, MAX_BANDS),
@@ -135,6 +137,50 @@ impl VisualizerConfig {
             },
             peak_hold: settings.bool_setting(keys::VISUALIZER_PEAK_HOLD),
         }
+    }
+}
+
+/// How the analyzed spectrum is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Style {
+    /// Frequency bars, one per band (the MVP default).
+    #[default]
+    Bars,
+    /// Time-domain waveform line.
+    Waveform,
+    /// Bands arranged around a circle.
+    Radial,
+}
+
+impl Style {
+    /// Every style, in menu order.
+    pub const ALL: &'static [Style] = &[Style::Bars, Style::Waveform, Style::Radial];
+
+    /// Stable settings id.
+    pub fn id(self) -> &'static str {
+        match self {
+            Style::Bars => "bars",
+            Style::Waveform => "waveform",
+            Style::Radial => "radial",
+        }
+    }
+
+    /// Human label for menus.
+    pub fn label(self) -> &'static str {
+        match self {
+            Style::Bars => "Bars",
+            Style::Waveform => "Waveform",
+            Style::Radial => "Radial",
+        }
+    }
+
+    /// Parse a settings value, falling back to the default style.
+    pub fn find(id: &str) -> Style {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|style| style.id() == id)
+            .unwrap_or_default()
     }
 }
 

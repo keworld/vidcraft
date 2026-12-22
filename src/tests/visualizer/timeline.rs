@@ -5,6 +5,7 @@ fn frame(time: f64, value: f32) -> TimelineFrame {
     TimelineFrame {
         time,
         bands: vec![value],
+        waveform: vec![],
     }
 }
 
