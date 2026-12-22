@@ -1,5 +1,7 @@
 //! Tests for `src/subtitle`.
+use super::languages::*;
 use super::*;
+use std::path::PathBuf;
 
 fn track(id: i64, source: SubtitleSource, language: Option<&str>) -> SubtitleTrack {
     SubtitleTrack {
