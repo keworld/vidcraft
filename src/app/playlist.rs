@@ -30,6 +30,7 @@ pub(crate) struct DockContext<'a> {
     pub(crate) checkables: &'a mut CheckableState,
     pub(crate) hover_image: Option<HoverImage>,
     pub(crate) overlay_opacity: f32,
+    pub(crate) filmstrip: bool,
 }
 
 /// One deferred action requested by the playlist dock this frame.
@@ -284,6 +285,7 @@ impl PlaylistController {
             checkables,
             hover_image,
             overlay_opacity,
+            filmstrip,
         } = context;
         let mut actions = Vec::new();
         if plan.playlist != PlaylistState::Expanded {
@@ -304,6 +306,7 @@ impl PlaylistController {
             .max_size(plan.playlist_width.max)
             .resizable(true);
         self.panel.hover_image = hover_image;
+        self.panel.filmstrip = filmstrip;
         let shown = panel.show(ui, |ui| {
             let requests = playlist_panel::playlist_panel(
                 ui,

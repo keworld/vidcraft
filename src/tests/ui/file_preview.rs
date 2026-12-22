@@ -126,17 +126,3 @@ fn previews_are_stored_in_the_unified_database() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn filmstrip_edges_are_decorated() {
-    let mut image = egui::ColorImage::filled([64, 64], egui::Color32::RED);
-    draw_filmstrip(&mut image);
-    // Edge columns are painted, the middle is untouched.
-    assert_ne!(image.pixels[32 * 64], egui::Color32::RED);
-    assert_eq!(image.pixels[32 * 64 + 32], egui::Color32::RED);
-    // Both edges get the same pattern.
-    assert_eq!(image.pixels[32 * 64], image.pixels[32 * 64 + 63]);
-    // Too small to decorate: untouched.
-    let mut tiny = egui::ColorImage::filled([8, 8], egui::Color32::RED);
-    draw_filmstrip(&mut tiny);
-    assert!(tiny.pixels.iter().all(|pixel| *pixel == egui::Color32::RED));
-}

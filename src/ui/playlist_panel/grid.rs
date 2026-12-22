@@ -70,6 +70,7 @@ impl Default for PlaylistPanelState {
             captions: std::collections::HashMap::new(),
             hovered: None,
             hover_image: None,
+            filmstrip: false,
         }
     }
 }
@@ -153,6 +154,43 @@ pub(super) struct CellOutcome {
     pub(super) elide_us: u128,
 }
 
+/// Decorative film perforations over a thumbnail: one strip per edge with a
+/// hole every two strip heights (the ffmpegthumbs filmstrip look).
+pub(super) fn draw_filmstrip(painter: &egui::Painter, rect: egui::Rect) {
+    let Some(strip) = filmstrip_strip(rect.width()) else {
+        return;
+    };
+    let painter = painter.with_clip_rect(rect);
+    let pitch = strip * 2.0;
+    for left in [true, false] {
+        let x = if left { rect.left() } else { rect.right() - strip };
+        let strip_rect = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top()),
+            egui::vec2(strip, rect.height()),
+        );
+        painter.rect_filled(strip_rect, 0.0, egui::Color32::from_black_alpha(150));
+        let mut y = rect.top() + pitch / 2.0;
+        while y < rect.bottom() {
+            let hole = egui::Rect::from_min_size(
+                egui::pos2(x + strip * 0.2, y),
+                egui::vec2(strip * 0.6, strip),
+            )
+            .intersect(rect);
+            if hole.width() > 0.0 && hole.height() > 0.0 {
+                painter.rect_filled(hole, strip * 0.15, egui::Color32::from_white_alpha(200));
+            }
+            y += pitch;
+        }
+    }
+}
+
+/// Strip width for a thumbnail width; `None` when the cell is too small to
+/// read as film.
+pub(super) fn filmstrip_strip(width: f32) -> Option<f32> {
+    let strip = (width / 16.0).clamp(2.0, 16.0);
+    (width >= strip * 8.0).then_some(strip)
+}
+
 /// Geometry and timing of one grid cell.
 pub(super) struct CellLayout {
     pub(super) index: usize,
@@ -208,12 +246,11 @@ pub(super) fn draw_cell(
         rect.min,
         egui::vec2(rect.width(), image_height(cell_width)),
     );
+    let mut painted_image = None;
     let texture_started = Instant::now();
-    // The grid shows the real frame: no decorative filmstrip.
-    let texture =
-        state
-            .textures
-            .texture(ui.ctx(), std::path::Path::new(&item.path), false);
+    let texture = state
+        .textures
+        .texture(ui.ctx(), std::path::Path::new(&item.path));
     let texture_us = texture_started.elapsed().as_micros();
     match texture {
         Some(texture) => {
@@ -221,6 +258,7 @@ pub(super) fn draw_cell(
                 image_rect.shrink(2.0),
                 texture.size_vec2(),
             );
+            painted_image = Some(fitted);
             ui.painter().image(
                 texture.id(),
                 fitted,
@@ -262,6 +300,7 @@ pub(super) fn draw_cell(
                 image_rect.shrink(2.0),
                 image.texture.size_vec2(),
             );
+            painted_image = Some(fitted);
             ui.painter().image(
                 image.texture.id(),
                 fitted,
@@ -271,6 +310,12 @@ pub(super) fn draw_cell(
                 ),
                 egui::Color32::WHITE,
             );
+        }
+    }
+    // Decorative film perforations on top of whichever preview is shown.
+    if state.filmstrip {
+        if let Some(rect) = painted_image {
+            draw_filmstrip(ui.painter(), rect);
         }
     }
     let color = if current == Some(index) {

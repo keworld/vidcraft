@@ -357,3 +357,10 @@ fn playlist_layout_benchmark_10k() {
         sorted.last().copied().unwrap_or(0.0)
     );
 }
+
+#[test]
+fn filmstrip_strip_scales_with_the_cell_and_vanishes_when_tiny() {
+    assert_eq!(grid::filmstrip_strip(112.0), Some(7.0));
+    assert_eq!(grid::filmstrip_strip(320.0), Some(16.0));
+    assert_eq!(grid::filmstrip_strip(8.0), None);
+}

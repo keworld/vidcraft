@@ -64,6 +64,8 @@ pub struct PlaylistPanelState {
     /// Item under the pointer this frame (set here, read by the app to drive
     /// the hover preview).
     pub hovered: Option<HoveredItem>,
+    /// Draw decorative film perforations over the item previews.
+    pub filmstrip: bool,
     /// Keyframe animation to draw over one item (set by the app).
     pub hover_image: Option<HoverImage>,
 }

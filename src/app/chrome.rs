@@ -338,11 +338,7 @@ impl WindowChrome {
             self.file_dialog.set_right_panel_width(260.0);
             let preview = &mut self.file_preview;
             let mut right_panel = |ui: &mut egui::Ui, dialog: &mut egui_file_dialog::FileDialog| {
-                preview.show(
-                ui,
-                dialog.selected_entry(),
-                settings.bool_setting(keys::FILE_DIALOG_FILMSTRIP),
-            );
+                preview.show(ui, dialog.selected_entry());
             };
             self.file_dialog
                 .update_with_right_panel_ui(ctx, &mut right_panel);

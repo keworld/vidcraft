@@ -39,7 +39,7 @@ impl PreferencesDraft {
                 as i32,
             show_previews: settings
                 .bool_setting(keys::FILE_DIALOG_SHOW_PREVIEWS),
-            filmstrip: settings.bool_setting(keys::FILE_DIALOG_FILMSTRIP),
+            filmstrip: settings.bool_setting(keys::PLAYLIST_FILMSTRIP),
             resume_enabled: settings
                 .get_bool(crate::resume::ENABLED_KEY)
                 .unwrap_or(true),
@@ -186,7 +186,7 @@ pub(super) fn show_preferences(
             );
             ui.checkbox(
                 &mut draft.filmstrip,
-                "Draw film perforations on previews",
+                "Draw film perforations on playlist thumbnails",
             );
             ui.separator();
             ui.heading("Folder Scan");
@@ -321,7 +321,7 @@ pub(super) fn show_preferences(
                         outcome.resume_history_cleared = true;
                     }
                     settings.set(keys::FILE_DIALOG_SHOW_PREVIEWS, draft.show_previews);
-                    settings.set(keys::FILE_DIALOG_FILMSTRIP, draft.filmstrip);
+                    settings.set(keys::PLAYLIST_FILMSTRIP, draft.filmstrip);
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
                     draft.subtitle.save(settings);

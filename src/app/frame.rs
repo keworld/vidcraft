@@ -32,6 +32,7 @@ struct FrameSettings {
     hide_timeout: Duration,
     advanced_visible: bool,
     storyboard_enabled: bool,
+    playlist_filmstrip: bool,
     seek: crate::ui::seek_bar::SeekBarConfig,
 }
 
@@ -44,6 +45,7 @@ impl FrameSettings {
             ),
             advanced_visible: app.settings.bool_setting(keys::CONTROLS_ADVANCED_VISIBLE),
             storyboard_enabled: app.settings.bool_setting(keys::STORYBOARD_ENABLED),
+            playlist_filmstrip: app.settings.bool_setting(keys::PLAYLIST_FILMSTRIP),
             seek: app.seek.seek_config(&app.settings),
         }
     }
@@ -439,6 +441,7 @@ fn draw_playlist_dock(app: &mut VidCraftApp, ui: &mut egui::Ui, snapshot: &Frame
             checkables: &mut app.checkables,
             hover_image: app.storyboard.hover_image.take(),
             overlay_opacity: snapshot.panel_opacity,
+            filmstrip: snapshot.settings.playlist_filmstrip,
         },
     ) {
         match action {
