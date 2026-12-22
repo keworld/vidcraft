@@ -67,7 +67,72 @@ pub(crate) fn frame(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe
         crate::ui::title_bar::resize_handles(ui);
     }
     draw_menus(app, ui, video_rect, chrome.control_rect);
-    deferred_work(app, ui, now, events_time, chrome.panels_time);
+    let effects = Effects {
+        events_time,
+        panels_time: chrome.panels_time,
+    };
+    // egui may run the frame twice for multi-pass layout: external effects
+    // (mpv commands, file writes, playlist switches) must not repeat.
+    let ctx = ui.ctx().clone();
+    apply_once(&ctx, || effects.apply(app, ui, now));
+}
+
+/// Run `apply` exactly once per displayed frame: discarded passes are skipped.
+fn apply_once<R>(ctx: &egui::Context, apply: impl FnOnce() -> R) -> Option<R> {
+    if ctx.will_discard() {
+        None
+    } else {
+        Some(apply())
+    }
+}
+
+/// Work that must happen exactly once per displayed frame, after drawing.
+struct Effects {
+    events_time: Duration,
+    panels_time: Duration,
+}
+
+impl Effects {
+    /// Apply the deferred phase in its fixed order. Called on the final pass
+    /// only (see [`apply_once`]).
+    fn apply(self, app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) {
+        let Effects {
+            mut events_time,
+            panels_time,
+        } = self;
+        if !app.checkables.fullscreen {
+            app.pump_file_dialog(ui.ctx());
+        }
+        let jobs_start = Instant::now();
+        for index in app.playlist.pump_jobs() {
+            app.play_playlist_index(index);
+        }
+        events_time += jobs_start.elapsed();
+        app.run_commands(ui.ctx());
+        app.seek
+            .pump_seek_queue(&mut app.player, &app.settings, now);
+        // Hand the screen back to the video once mpv reports the seek done.
+        if app.seek.pump_handoff(&mut app.player, now) {
+            // hover_thumbnail is deliberately kept: the tooltip is drawn
+            // before the hover update next frame, so clearing it here blinks
+            // the thumbnail off for one frame when playback starts.
+            app.storyboard.overlay_thumbnail = None;
+        }
+        app.sync_checkable_effects(ui.ctx());
+        app.handle_end_of_file();
+        app.handle_dropped_files(ui.ctx());
+        app.handle_startup_path();
+        for index in app.playlist.poll_forwarded(ui.ctx(), &app.settings) {
+            app.play_playlist_index(index);
+        }
+        app.seek
+            .persist_resume(now, &mut app.settings, &app.player, &app.playlist.playlist);
+        app.persist_ui_state(now);
+        let playlist_rows = app.playlist.playlist.len();
+        if let Some(perf) = &mut app.perf {
+            perf.end_frame(events_time, panels_time, playlist_rows);
+        }
+    }
 }
 
 /// Normalize this frame's input and set up the frame timer.
@@ -580,45 +645,6 @@ fn draw_menus(
     app.chrome.track_window(ui);
 }
 
-/// Work that runs once per frame after every UI surface: dialogs, background
-/// jobs, queued commands and the playlist sequencer.
-fn deferred_work(
-    app: &mut VidCraftApp,
-    ui: &mut egui::Ui,
-    now: Instant,
-    mut events_time: Duration,
-    panels_time: Duration,
-) {
-    if !app.checkables.fullscreen {
-        app.pump_file_dialog(ui.ctx());
-    }
-    let jobs_start = Instant::now();
-    for index in app.playlist.pump_jobs() {
-        app.play_playlist_index(index);
-    }
-    events_time += jobs_start.elapsed();
-    app.run_commands(ui.ctx());
-    app.seek
-        .pump_seek_queue(&mut app.player, &app.settings, now);
-    // Hand the screen back to the video once mpv reports the seek done.
-    if app.seek.pump_handoff(&mut app.player, now) {
-        // hover_thumbnail is deliberately kept: the tooltip is drawn
-        // before the hover update next frame, so clearing it here blinks
-        // the thumbnail off for one frame when playback starts.
-        app.storyboard.overlay_thumbnail = None;
-    }
-    app.sync_checkable_effects(ui.ctx());
-    app.handle_end_of_file();
-    app.handle_dropped_files(ui.ctx());
-    app.handle_startup_path();
-    for index in app.playlist.poll_forwarded(ui.ctx(), &app.settings) {
-        app.play_playlist_index(index);
-    }
-    app.seek
-        .persist_resume(now, &mut app.settings, &app.player, &app.playlist.playlist);
-    app.persist_ui_state(now);
-    let playlist_rows = app.playlist.playlist.len();
-    if let Some(perf) = &mut app.perf {
-        perf.end_frame(events_time, panels_time, playlist_rows);
-    }
-}
+#[cfg(test)]
+#[path = "../tests/app/frame.rs"]
+mod tests;
