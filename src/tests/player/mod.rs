@@ -1,10 +1,14 @@
 //! Tests for `src/player/mod`.
 use super::*;
+use crate::player::mpv::{
+    mpv_event, mpv_event_end_file, MPV_END_FILE_REASON_EOF,
+};
+use std::time::Duration;
 
 #[test]
 fn build_load_args_without_audio() {
     assert_eq!(
-        build_load_args("a.mp4", ""),
+        commands::build_load_args("a.mp4", ""),
         vec!["loadfile", "a.mp4", "replace"]
     );
 }
@@ -12,7 +16,7 @@ fn build_load_args_without_audio() {
 #[test]
 fn build_load_args_with_audio() {
     assert_eq!(
-        build_load_args("v.mp4", "http://x/a.m4a"),
+        commands::build_load_args("v.mp4", "http://x/a.m4a"),
         vec![
             "loadfile",
             "v.mp4",
@@ -26,8 +30,8 @@ fn build_load_args_with_audio() {
 #[test]
 fn play_pause_toggle_targets_the_opposite_state() {
     // Regression: playing must pause and paused must play.
-    assert!(should_pause(0));
-    assert!(!should_pause(1));
+    assert!(commands::should_pause(0));
+    assert!(!commands::should_pause(1));
 }
 
 #[test]
