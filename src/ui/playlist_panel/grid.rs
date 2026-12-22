@@ -169,7 +169,9 @@ pub(super) struct FilmGeometry {
 /// film: 2.794 x 1.854 mm holes, 4.7498 mm pitch, 2 mm from the edge (the
 /// reference drawing's 1.109" is hole center to hole center).
 pub(super) fn film_geometry(width: f32) -> Option<FilmGeometry> {
-    let scale = width / 35.0;
+    // Two thirds of the physical scale: at the exact 35 mm mapping the strip
+    // dominates the thumbnail. Every proportion stays standard.
+    let scale = width / 35.0 * (2.0 / 3.0);
     let geometry = FilmGeometry {
         strip: 4.794 * scale,
         hole: egui::vec2(2.794 * scale, 1.854 * scale),
@@ -177,6 +179,20 @@ pub(super) fn film_geometry(width: f32) -> Option<FilmGeometry> {
     };
     // Below a couple of pixels the drawing reads as noise.
     (geometry.hole.y >= 2.0).then_some(geometry)
+}
+
+/// Vertical offsets of the holes in a strip of `height`: centered as a block
+/// and never touching the top or bottom edge.
+pub(super) fn hole_offsets(height: f32, hole_height: f32, pitch: f32) -> Vec<f32> {
+    if height < hole_height || pitch <= 0.0 {
+        return Vec::new();
+    }
+    let count = (((height - hole_height) / pitch).floor() as usize) + 1;
+    let used = hole_height + (count - 1) as f32 * pitch;
+    let start = (height - used) / 2.0;
+    (0..count)
+        .map(|index| start + index as f32 * pitch)
+        .collect()
 }
 
 /// Decorative film perforations over a thumbnail: the standard hole shape
@@ -188,8 +204,10 @@ pub(super) fn draw_filmstrip(painter: &egui::Painter, rect: egui::Rect) {
     let painter = painter.with_clip_rect(rect);
     let base = egui::Color32::from_black_alpha(140);
     let hole_color = egui::Color32::from_white_alpha(210);
-    // The pattern is centered vertically so both edges look the same.
-    let start = rect.top() + (rect.height() % geometry.pitch) / 2.0;
+    // A rounded rectangle, not a stadium: the corners are a fifth of the
+    // hole height.
+    let radius = geometry.hole.y * 0.2;
+    let offsets = hole_offsets(rect.height(), geometry.hole.y, geometry.pitch);
     for left in [true, false] {
         let strip_x = if left {
             rect.left()
@@ -209,17 +227,15 @@ pub(super) fn draw_filmstrip(painter: &egui::Painter, rect: egui::Rect) {
         } else {
             rect.right() - geometry.strip
         };
-        let mut y = start;
-        while y < rect.bottom() {
-            let hole = egui::Rect::from_min_size(
-                egui::pos2(hole_x, y),
-                geometry.hole,
-            )
-            .intersect(rect);
-            if hole.width() > 0.0 && hole.height() > 0.0 {
-                painter.rect_filled(hole, geometry.hole.y * 0.4, hole_color);
-            }
-            y += geometry.pitch;
+        for offset in &offsets {
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(hole_x, rect.top() + offset),
+                    geometry.hole,
+                ),
+                radius,
+                hole_color,
+            );
         }
     }
 }

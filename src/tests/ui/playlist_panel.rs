@@ -361,11 +361,26 @@ fn playlist_layout_benchmark_10k() {
 #[test]
 fn filmstrip_geometry_matches_35mm_film() {
     let geometry = grid::film_geometry(350.0).expect("standard geometry");
-    // 1 mm of film = 10 px at this width.
-    assert!((geometry.hole.x - 27.94).abs() < 0.01);
-    assert!((geometry.hole.y - 18.54).abs() < 0.01);
-    assert!((geometry.pitch - 47.498).abs() < 0.01);
-    assert!((geometry.strip - 47.94).abs() < 0.01);
+    // 1 mm of film = 10 px, at two thirds of the physical scale.
+    let mm = 10.0 * 2.0 / 3.0;
+    assert!((geometry.hole.x - 2.794 * mm).abs() < 0.01);
+    assert!((geometry.hole.y - 1.854 * mm).abs() < 0.01);
+    assert!((geometry.pitch - 4.7498 * mm).abs() < 0.01);
+    assert!((geometry.strip - 4.794 * mm).abs() < 0.01);
     // Too small to read as film.
     assert!(grid::film_geometry(8.0).is_none());
+}
+
+#[test]
+fn filmstrip_holes_are_centered_and_never_touch_the_edges() {
+    let (height, hole, pitch) = (63.0, 5.9, 15.2);
+    let offsets = grid::hole_offsets(height, hole, pitch);
+    assert!(offsets.len() >= 3);
+    let first = offsets[0];
+    let last = offsets[offsets.len() - 1] + hole;
+    // Equal margins top and bottom, both inside the strip.
+    assert!(first >= 0.0);
+    assert!((first - (height - last)).abs() < 0.01);
+    // A strip shorter than one hole has no holes.
+    assert!(grid::hole_offsets(4.0, hole, pitch).is_empty());
 }
