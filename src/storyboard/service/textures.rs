@@ -78,9 +78,15 @@ pub(super) fn jpeg_to_rgba(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     if width == 0 || height == 0 || rgb.len() != width * height * 3 {
         return None;
     }
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for pixel in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+    // Alpha is constant: fill it once and only copy the RGB triples.
+    let mut rgba = vec![255u8; width * height * 4];
+    for (source, target) in rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0)
+    {
+        target[..3].copy_from_slice(source);
     }
     Some((width, height, rgba))
 }
