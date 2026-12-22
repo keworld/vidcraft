@@ -15,6 +15,7 @@ pub(super) struct PreferencesDraft {
     storyboard_enabled: bool,
     storyboard_threads: i32,
     show_previews: bool,
+    filmstrip: bool,
     resume_enabled: bool,
     clear_resume: bool,
     auto_scan: bool,
@@ -38,6 +39,7 @@ impl PreferencesDraft {
                 as i32,
             show_previews: settings
                 .bool_setting(keys::FILE_DIALOG_SHOW_PREVIEWS),
+            filmstrip: settings.bool_setting(keys::FILE_DIALOG_FILMSTRIP),
             resume_enabled: settings
                 .get_bool(crate::resume::ENABLED_KEY)
                 .unwrap_or(true),
@@ -182,6 +184,10 @@ pub(super) fn show_preferences(
                 &mut draft.show_previews,
                 "Show video previews in the open dialog",
             );
+            ui.checkbox(
+                &mut draft.filmstrip,
+                "Draw film perforations on previews",
+            );
             ui.separator();
             ui.heading("Folder Scan");
             ui.checkbox(&mut draft.auto_scan, "Auto-add folder files on open");
@@ -315,6 +321,7 @@ pub(super) fn show_preferences(
                         outcome.resume_history_cleared = true;
                     }
                     settings.set(keys::FILE_DIALOG_SHOW_PREVIEWS, draft.show_previews);
+                    settings.set(keys::FILE_DIALOG_FILMSTRIP, draft.filmstrip);
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
                     draft.subtitle.save(settings);
