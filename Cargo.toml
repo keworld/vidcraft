@@ -1,6 +1,6 @@
 [package]
 name = "vidcraft"
-version = "0.7.7"
+version = "0.8.0"
 edition = "2021"
 description = "VidCraft: desktop video player (Rust, egui/eframe, libmpv)"
 

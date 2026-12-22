@@ -54,6 +54,7 @@ fn probe_mpris_registers_on_the_session_bus() {
     let _ = std::fs::remove_file(&art_path);
     mpris.publish(NowPlaying {
         title: "Probe title".to_string(),
+        track_id: "/org/vidcraft/track/1".to_string(),
         playback: Playback::Playing,
         length: Some(42.0),
         volume: 0.5,
@@ -79,6 +80,7 @@ fn probe_mpris_registers_on_the_session_bus() {
     ]);
     assert!(metadata.contains("Probe title"), "metadata = {metadata}");
     assert!(metadata.contains("artUrl"), "artwork missing: {metadata}");
+    assert!(metadata.contains("mpris:trackid"), "track id missing: {metadata}");
     // A desktop control sends PlayPause: it must reach the UI as a command.
     busctl(&[
         "call",
@@ -89,6 +91,19 @@ fn probe_mpris_registers_on_the_session_bus() {
     ]);
     std::thread::sleep(std::time::Duration::from_millis(400));
     assert_eq!(mpris.drain(), vec![Command::PlayPause]);
+    // Seeking from the desktop slider: SetPosition(trackid, position in us).
+    busctl(&[
+        "call",
+        "org.mpris.MediaPlayer2.vidcraft",
+        "/org/mpris/MediaPlayer2",
+        "org.mpris.MediaPlayer2.Player",
+        "SetPosition",
+        "ox",
+        "/org/vidcraft/track/1",
+        "5000000",
+    ]);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(mpris.drain(), vec![Command::SetPosition(5.0)]);
 }
 
 #[test]

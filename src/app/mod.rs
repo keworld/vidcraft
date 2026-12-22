@@ -863,8 +863,15 @@ impl VidCraftApp {
             RepeatMode::Off => Loop::None,
         };
         let duration = self.player.duration();
+        let track_id = self
+            .playlist
+            .playlist
+            .current_item()
+            .map(|item| format!("/org/vidcraft/track/{}", item.id))
+            .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string());
         NowPlaying {
             title,
+            track_id,
             playback,
             length: (duration.is_finite() && duration > 0.0).then_some(duration),
             volume: self.player.volume() as f64 / 100.0,

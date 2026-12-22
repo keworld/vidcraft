@@ -33,6 +33,8 @@ pub enum Loop {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NowPlaying {
     pub title: String,
+    /// D-Bus object path identifying the current track.
+    pub track_id: String,
     pub playback: Playback,
     /// Media duration in seconds, when known.
     pub length: Option<f64>,
@@ -259,8 +261,11 @@ fn connect(player: &Player, commands: &Sender<Command>) {
     }
     {
         let tx = commands.clone();
-        player.connect_set_position(move |_, _track, position| {
-            send(&tx, Command::SetPosition(micros_to_secs(position)));
+        player.connect_set_position(move |player, track, position| {
+            // Spec: ignore the request when it names another track.
+            if player.metadata().trackid().as_ref() == Some(track) {
+                send(&tx, Command::SetPosition(micros_to_secs(position)));
+            }
         });
     }
     {
@@ -297,6 +302,9 @@ async fn apply(player: &Player, state: &NowPlaying, art_url: Option<&str>) {
     let _ = player.set_shuffle(state.shuffle).await;
     let _ = player.set_volume(state.volume).await;
     let mut metadata = Metadata::builder().title(state.title.clone());
+    if let Ok(track_id) = mpris_server::TrackId::try_from(state.track_id.as_str()) {
+        metadata = metadata.trackid(track_id);
+    }
     if let Some(length) = state.length {
         metadata = metadata.length(time(length));
     }
