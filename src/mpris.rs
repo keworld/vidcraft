@@ -71,10 +71,14 @@ pub struct Mpris {
     published: Option<NowPlaying>,
     /// Last position sent to MPRIS (it is throttled, not a property change).
     position: f64,
+    /// Current now-playing artwork URI, written next to the temp dir.
+    art_url: Option<String>,
+    /// Throttle for artwork retries while none is available yet.
+    last_art_attempt: Option<std::time::Instant>,
 }
 
 enum Update {
-    State(NowPlaying),
+    State(NowPlaying, Option<String>),
     Position(f64),
     Seeked(f64),
 }
@@ -102,16 +106,50 @@ impl Mpris {
             commands,
             published: None,
             position: f64::NEG_INFINITY,
+            art_url: None,
+            last_art_attempt: None,
         })
     }
 
-    /// Publish the current state; unchanged snapshots are dropped.
-    pub fn publish(&mut self, state: NowPlaying) {
-        if self.published.as_ref() == Some(&state) {
+    /// Whether the caller should try to provide artwork now: on a track
+    /// change, else at most once a second until one is available.
+    pub fn art_needed(&mut self, state: &NowPlaying) -> bool {
+        if self.art_url.is_some() {
+            return self
+                .published
+                .as_ref()
+                .is_none_or(|published| published.title != state.title);
+        }
+        let due = self
+            .last_art_attempt
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if due {
+            self.last_art_attempt = Some(std::time::Instant::now());
+        }
+        due
+    }
+
+    /// Publish the current state; unchanged snapshots are dropped. `art` is a
+    /// keyframe JPEG used as the desktop now-playing artwork.
+    pub fn publish(&mut self, state: NowPlaying, art: Option<Vec<u8>>) {
+        let title_changed = self
+            .published
+            .as_ref()
+            .is_none_or(|published| published.title != state.title);
+        if !title_changed && art.is_none() && self.published.as_ref() == Some(&state) {
             return;
         }
+        if title_changed {
+            // Never show the previous track's artwork.
+            self.art_url = None;
+        }
+        if let Some(art) = art {
+            self.art_url = write_art(&art);
+        }
         self.published = Some(state.clone());
-        let _ = self.updates.try_send(Update::State(state));
+        let _ = self
+            .updates
+            .try_send(Update::State(state, self.art_url.clone()));
     }
 
     /// Keep MPRIS's `Position` roughly current (throttled).
@@ -158,7 +196,9 @@ fn serve(
         let pump = async {
             while let Ok(update) = updates.recv().await {
                 match update {
-                    Update::State(state) => apply(&player, &state).await,
+                    Update::State(state, art_url) => {
+                        apply(&player, &state, art_url.as_deref()).await
+                    }
                     Update::Position(position) => player.set_position(time(position)),
                     Update::Seeked(position) => {
                         player.set_position(time(position));
@@ -172,14 +212,19 @@ fn serve(
     })
 }
 
+/// Send a command to the UI and wake it: it may be idle or minimized, and
+/// nothing else would repaint it (the command would sit unread).
+fn send(tx: &Sender<Command>, command: Command) {
+    let _ = tx.send(command);
+    crate::player::event_loop::request_repaint();
+}
+
 /// Route the player's method calls and property setters to the UI thread.
 fn connect(player: &Player, commands: &Sender<Command>) {
     macro_rules! connect {
         ($method:ident, $command:expr) => {{
             let tx = commands.clone();
-            player.$method(move |_| {
-                let _ = tx.send($command);
-            });
+            player.$method(move |_| send(&tx, $command));
         }};
     }
     connect!(connect_play, Command::Play);
@@ -193,41 +238,44 @@ fn connect(player: &Player, commands: &Sender<Command>) {
     {
         let tx = commands.clone();
         player.connect_seek(move |_, offset| {
-            let _ = tx.send(Command::Seek(micros_to_secs(offset)));
+            send(&tx, Command::Seek(micros_to_secs(offset)));
         });
     }
     {
         let tx = commands.clone();
         player.connect_set_position(move |_, _track, position| {
-            let _ = tx.send(Command::SetPosition(micros_to_secs(position)));
+            send(&tx, Command::SetPosition(micros_to_secs(position)));
         });
     }
     {
         let tx = commands.clone();
         player.connect_set_volume(move |_, volume: Volume| {
-            let _ = tx.send(Command::SetVolume(volume));
+            send(&tx, Command::SetVolume(volume));
         });
     }
     {
         let tx = commands.clone();
         player.connect_set_loop_status(move |_, status| {
-            let _ = tx.send(Command::SetLoop(match status {
-                MprisLoop::None => Loop::None,
-                MprisLoop::Track => Loop::Track,
-                MprisLoop::Playlist => Loop::Playlist,
-            }));
+            send(
+                &tx,
+                Command::SetLoop(match status {
+                    MprisLoop::None => Loop::None,
+                    MprisLoop::Track => Loop::Track,
+                    MprisLoop::Playlist => Loop::Playlist,
+                }),
+            );
         });
     }
     {
         let tx = commands.clone();
         player.connect_set_shuffle(move |_, shuffle| {
-            let _ = tx.send(Command::SetShuffle(shuffle));
+            send(&tx, Command::SetShuffle(shuffle));
         });
     }
 }
 
 /// Push one UI snapshot to the MPRIS properties.
-async fn apply(player: &Player, state: &NowPlaying) {
+async fn apply(player: &Player, state: &NowPlaying, art_url: Option<&str>) {
     let _ = player.set_playback_status(playback_status(state.playback)).await;
     let _ = player.set_loop_status(loop_status(state.loop_status)).await;
     let _ = player.set_shuffle(state.shuffle).await;
@@ -235,6 +283,9 @@ async fn apply(player: &Player, state: &NowPlaying) {
     let mut metadata = Metadata::builder().title(state.title.clone());
     if let Some(length) = state.length {
         metadata = metadata.length(time(length));
+    }
+    if let Some(art_url) = art_url {
+        metadata = metadata.art_url(art_url);
     }
     let _ = player.set_metadata(metadata.build()).await;
 }
@@ -255,6 +306,13 @@ pub fn loop_status(loop_status: Loop) -> MprisLoop {
         Loop::Track => MprisLoop::Track,
         Loop::Playlist => MprisLoop::Playlist,
     }
+}
+
+/// Write the artwork JPEG to the temp dir and return its `file://` URI.
+fn write_art(jpeg: &[u8]) -> Option<String> {
+    let path = std::env::temp_dir().join(format!("vidcraft-art-{}.jpg", std::process::id()));
+    std::fs::write(&path, jpeg).ok()?;
+    Some(format!("file://{}", path.display()))
 }
 
 /// Seconds to MPRIS microsecond time, saturating instead of panicking.

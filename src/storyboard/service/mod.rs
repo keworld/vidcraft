@@ -294,6 +294,18 @@ impl StoryboardService {
         }
     }
 
+    /// One keyframe JPEG (the first of the media) for desktop now-playing
+    /// artwork. Loads it into the lazy window on first use.
+    pub fn artwork_jpeg(&mut self) -> Option<Vec<u8>> {
+        let pts = *self.buffer.pts().first()?;
+        if !self.buffer.has_frame(pts) {
+            let media_key = self.buffer.media_key()?.to_string();
+            let frame = self.cache.as_ref()?.borrow_mut().load_frame(&media_key, pts)?;
+            self.buffer.remember_frame(pts, frame);
+        }
+        Some(self.buffer.frame_at(pts)?.data.clone())
+    }
+
     /// Identity of the media the current storyboard belongs to, if any.
     pub fn media_key(&self) -> Option<&str> {
         self.buffer.media_key()

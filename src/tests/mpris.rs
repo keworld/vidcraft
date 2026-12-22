@@ -51,7 +51,7 @@ fn probe_mpris_registers_on_the_session_bus() {
         volume: 0.5,
         loop_status: Loop::Playlist,
         shuffle: true,
-    });
+    }, Some(vec![0xff, 0xd8, 0xff, 0xd9]));
     mpris.position(12.0);
     std::thread::sleep(std::time::Duration::from_millis(400));
     let status = busctl(&[
@@ -70,6 +70,7 @@ fn probe_mpris_registers_on_the_session_bus() {
         "Metadata",
     ]);
     assert!(metadata.contains("Probe title"), "metadata = {metadata}");
+    assert!(metadata.contains("artUrl"), "artwork missing: {metadata}");
     // A desktop control sends PlayPause: it must reach the UI as a command.
     busctl(&[
         "call",

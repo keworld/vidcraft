@@ -813,8 +813,17 @@ impl VidCraftApp {
         }
         let state = self.now_playing();
         let position = self.player.position();
+        let art_needed = self
+            .mpris
+            .as_mut()
+            .is_some_and(|mpris| mpris.art_needed(&state));
+        let art = if art_needed {
+            self.storyboard.service.artwork_jpeg()
+        } else {
+            None
+        };
         if let Some(mpris) = &mut self.mpris {
-            mpris.publish(state);
+            mpris.publish(state, art);
             mpris.position(position);
         }
     }
