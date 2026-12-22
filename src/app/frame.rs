@@ -257,6 +257,8 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
         .check_resume(&app.player, &mut app.settings, &app.playlist.playlist);
     app.storyboard
         .pump(app.pending_autoplay.is_some(), &app.player, &app.playlist.playlist);
+    app.visualizer
+        .update(ui.ctx(), &app.player, &app.playlist.playlist, &app.settings, now);
     app.handle_shortcuts(ui.ctx());
     // Repaints are driven by mpv events and render updates (they call
     // request_repaint from their threads); autohide schedules its own
@@ -526,6 +528,19 @@ fn draw_video(
     let overlay_texture = app
         .storyboard
         .overlay_texture(app.seek.seek_bar.is_scrubbing(), app.seek.seek_handoff.is_some());
+    // Title shown by the visualizer's fallback panel.
+    let title = app
+        .playlist
+        .playlist
+        .current_item()
+        .map(|item| {
+            if item.title.is_empty() {
+                item.path.clone()
+            } else {
+                item.title.clone()
+            }
+        })
+        .unwrap_or_default();
     let input = video::show(
         ui,
         video::Surface {
@@ -534,6 +549,8 @@ fn draw_video(
             perf: app.perf.as_ref(),
             overlay_texture: overlay_texture.as_ref(),
             pause_indicator: &app.pause_indicator,
+            visualizer: &mut app.visualizer,
+            title: &title,
             last_video_width: &mut app.last_video_width,
             canvas: app.chrome.tokens.canvas,
             panel_background: chrome.panel_background,

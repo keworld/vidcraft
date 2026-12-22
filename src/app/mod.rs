@@ -30,6 +30,7 @@ mod frame;
 mod storyboard;
 mod subtitle;
 mod video;
+mod visualizer;
 
 use chrome::DialogPurpose;
 use crate::settings::keys;
@@ -69,6 +70,7 @@ pub struct VidCraftApp {
     /// Desktop media controls (MPRIS over D-Bus), off if unavailable.
     mpris: Option<crate::mpris::Mpris>,
     subtitle: subtitle::SubtitleController,
+    visualizer: visualizer::VisualizerController,
 }
 
 /// Zoom factor per step (source `DisplayController::kZoomStep`).
@@ -116,6 +118,7 @@ impl VidCraftApp {
         let storyboard = storyboard::StoryboardController::new(&settings);
         let playlist = playlist::PlaylistController::new(&settings, &ui_state);
         let chrome = chrome::WindowChrome::new(&checkables);
+        let visualizer = visualizer::VisualizerController::new(&settings);
         Self {
             renderer: None,
             player,
@@ -141,6 +144,7 @@ impl VidCraftApp {
             perf: crate::perf::PerfRecorder::from_env(),
             mpris: crate::mpris::Mpris::start(),
             subtitle,
+            visualizer,
         }
     }
 
@@ -969,6 +973,8 @@ impl eframe::App for VidCraftApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        // Kill any FFmpeg child of the visualizer before the process ends.
+        self.visualizer.shutdown();
         if let Some(perf) = &mut self.perf {
             perf.finish();
         }

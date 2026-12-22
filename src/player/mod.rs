@@ -16,6 +16,8 @@ mod core;
 mod events;
 mod subtitles;
 
+pub mod media;
+
 pub use core::{Chapter, Player, VideoPicture};
 
 use core::normalize_position;

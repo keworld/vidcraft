@@ -21,6 +21,12 @@ pub(super) struct PreferencesDraft {
     auto_scan: bool,
     scan_recursive: bool,
     subtitle: SubtitlePrefs,
+    visualizer_enabled: bool,
+    visualizer_theme: String,
+    visualizer_bands: i32,
+    visualizer_smoothing: f32,
+    visualizer_fps: i32,
+    visualizer_peak_hold: bool,
 }
 
 impl PreferencesDraft {
@@ -47,6 +53,12 @@ impl PreferencesDraft {
             auto_scan: settings.bool_setting("autoScanFolder"),
             scan_recursive: settings.bool_setting("scanRecursive"),
             subtitle: SubtitlePrefs::load(settings),
+            visualizer_enabled: settings.bool_setting(keys::VISUALIZER_ENABLED),
+            visualizer_theme: settings.str_setting(keys::VISUALIZER_THEME).to_string(),
+            visualizer_bands: settings.int_setting(keys::VISUALIZER_BANDS) as i32,
+            visualizer_smoothing: settings.f64_setting(keys::VISUALIZER_SMOOTHING) as f32,
+            visualizer_fps: settings.int_setting(keys::VISUALIZER_FPS) as i32,
+            visualizer_peak_hold: settings.bool_setting(keys::VISUALIZER_PEAK_HOLD),
         }
     }
 }
@@ -58,6 +70,7 @@ pub(super) enum PreferencesTab {
     Application,
     Playback,
     Storyboard,
+    Visualizer,
     FileFolder,
     Subtitle,
     Others,
@@ -111,6 +124,7 @@ pub(super) fn show_preferences(
                     (PreferencesTab::Application, "Application"),
                     (PreferencesTab::Playback, "Playback"),
                     (PreferencesTab::Storyboard, "Storyboard"),
+                    (PreferencesTab::Visualizer, "Visualizer"),
                     (PreferencesTab::FileFolder, "File & Folder"),
                     (PreferencesTab::Subtitle, "Subtitle"),
                     (PreferencesTab::Others, "Others"),
@@ -178,6 +192,72 @@ pub(super) fn show_preferences(
                 ui.label("(applies immediately)");
             });
             ui.label("Disabling stops storyboard decoding and frees storyboard RAM/VRAM.");
+            }
+            PreferencesTab::Visualizer => {
+            ui.checkbox(
+                &mut draft.visualizer_enabled,
+                "Show the audio visualizer for audio-only files",
+            );
+            ui.label(
+                "A file with a real video track always plays as video; album art counts as audio-only.",
+            );
+            egui::Grid::new("preferences-visualizer")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Theme:");
+                    egui::ComboBox::from_id_salt("visualizer-theme")
+                        .selected_text(
+                            crate::visualizer::config::Theme::find(&draft.visualizer_theme).label,
+                        )
+                        .show_ui(ui, |ui| {
+                            for theme in crate::visualizer::config::THEMES {
+                                ui.selectable_value(
+                                    &mut draft.visualizer_theme,
+                                    theme.id.to_string(),
+                                    theme.label,
+                                );
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Bands:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.visualizer_bands).range(
+                            crate::visualizer::config::MIN_BANDS as i32
+                                ..=crate::visualizer::config::MAX_BANDS as i32,
+                        ),
+                    );
+                    ui.end_row();
+                    ui.label("Smoothing:");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.visualizer_smoothing)
+                            .range(
+                                crate::visualizer::config::MIN_SMOOTHING
+                                    ..=crate::visualizer::config::MAX_SMOOTHING,
+                            )
+                            .speed(0.05),
+                    );
+                    ui.end_row();
+                    ui.label("FPS limit:");
+                    egui::ComboBox::from_id_salt("visualizer-fps")
+                        .selected_text(if draft.visualizer_fps == 0 {
+                            "Unlimited".to_string()
+                        } else {
+                            draft.visualizer_fps.to_string()
+                        })
+                        .show_ui(ui, |ui| {
+                            for fps in [0, 15, 24, 30, 60, 90, 120] {
+                                let label = if fps == 0 {
+                                    "Unlimited".to_string()
+                                } else {
+                                    fps.to_string()
+                                };
+                                ui.selectable_value(&mut draft.visualizer_fps, fps, label);
+                            }
+                        });
+                    ui.end_row();
+                });
+            ui.checkbox(&mut draft.visualizer_peak_hold, "Peak hold markers");
             }
             PreferencesTab::FileFolder => {
             ui.checkbox(
@@ -322,6 +402,15 @@ pub(super) fn show_preferences(
                     }
                     settings.set(keys::FILE_DIALOG_SHOW_PREVIEWS, draft.show_previews);
                     settings.set(keys::PLAYLIST_FILMSTRIP, draft.filmstrip);
+                    settings.set(keys::VISUALIZER_ENABLED, draft.visualizer_enabled);
+                    settings.set(keys::VISUALIZER_THEME, draft.visualizer_theme.clone());
+                    settings.set(keys::VISUALIZER_BANDS, draft.visualizer_bands);
+                    settings.set(
+                        keys::VISUALIZER_SMOOTHING,
+                        f64::from(draft.visualizer_smoothing),
+                    );
+                    settings.set(keys::VISUALIZER_FPS, draft.visualizer_fps);
+                    settings.set(keys::VISUALIZER_PEAK_HOLD, draft.visualizer_peak_hold);
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
                     draft.subtitle.save(settings);

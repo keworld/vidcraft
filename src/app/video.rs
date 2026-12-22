@@ -27,6 +27,9 @@ pub(crate) struct Surface<'a> {
     pub(crate) perf: Option<&'a crate::perf::PerfRecorder>,
     pub(crate) overlay_texture: Option<&'a egui::TextureHandle>,
     pub(crate) pause_indicator: &'a PauseIndicator,
+    pub(crate) visualizer: &'a mut crate::app::visualizer::VisualizerController,
+    /// Song title for the visualizer's fallback panel.
+    pub(crate) title: &'a str,
     pub(crate) last_video_width: &'a mut Option<f32>,
     pub(crate) canvas: egui::Color32,
     pub(crate) panel_background: egui::Color32,
@@ -40,6 +43,8 @@ pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
         perf,
         overlay_texture,
         pause_indicator,
+        visualizer,
+        title,
         last_video_width,
         canvas,
         panel_background,
@@ -89,6 +94,9 @@ pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
                     )
                 }
             }
+            // Audio visualizer: over the (black) video area of an audio-only
+            // file, under the OSD and the control panel drawn afterwards.
+            visualizer.paint(ui, ui.max_rect(), title);
             // Center play indicator (animated) over the video picture.
             let picture = picture
                 .and_then(|picture| {

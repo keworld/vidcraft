@@ -27,6 +27,7 @@ mod subtitle;
 mod resume;
 mod file_id;
 mod storyboard;
+mod visualizer;
 mod instance;
 
 

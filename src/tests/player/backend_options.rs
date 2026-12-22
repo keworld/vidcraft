@@ -13,6 +13,7 @@ fn default_options_match_source() {
             ("input-vo-keyboard", "no"),
             ("osd-level", "0"),
             ("ytdl", "no"),
+            ("audio-display", "no"),
             ("video-sync", "audio"),
             ("video-timing-offset", "0"),
         ]

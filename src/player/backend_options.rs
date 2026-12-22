@@ -12,6 +12,9 @@ pub fn default_options() -> Vec<(&'static str, &'static str)> {
         ("input-vo-keyboard", "no"),
         ("osd-level", "0"),
         ("ytdl", "no"),
+        // Never paint the album art: an audio file's cover image must not
+        // take the video area from the audio visualizer.
+        ("audio-display", "no"),
         // Default sync mode (rule 6).
         ("video-sync", "audio"),
         // The renderer never blocks for the frame target time

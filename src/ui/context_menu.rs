@@ -145,6 +145,12 @@ fn video_rows(
             *close = true;
         }
     }
+    let visualizer = settings.bool_setting(keys::VISUALIZER_ENABLED);
+    if chrome::context_row(ui, "Audio visualizer", Some(visualizer), false).clicked() {
+        settings.set(keys::VISUALIZER_ENABLED, !visualizer);
+        let _ = settings.save();
+        *close = true;
+    }
     placement_submenu(ui, settings, ui_state, close);
     ui.separator();
     if chrome::context_row(ui, "Reset UI layout", None, false).clicked() {

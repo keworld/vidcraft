@@ -49,6 +49,12 @@ pub mod keys {
     pub const SUBTITLE_PREFERRED_LANGUAGES: &str = "subtitle/preferredLanguages";
     pub const SUBTITLE_SDH: &str = "subtitle/sdh";
     pub const SUBTITLE_TEXT_COLOR: &str = "subtitle/textColor";
+    pub const VISUALIZER_BANDS: &str = "visualizer/bands";
+    pub const VISUALIZER_ENABLED: &str = "visualizer/enabled";
+    pub const VISUALIZER_FPS: &str = "visualizer/fpsLimit";
+    pub const VISUALIZER_PEAK_HOLD: &str = "visualizer/peakHold";
+    pub const VISUALIZER_SMOOTHING: &str = "visualizer/smoothing";
+    pub const VISUALIZER_THEME: &str = "visualizer/theme";
     pub const WINDOW_NORMAL_GEOMETRY: &str = "window/normalGeometry";
 }
 
@@ -123,6 +129,13 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         (keys::SUBTITLE_FALLBACK_ENCODING, "windows-1258".to_string()),
         (keys::SUBTITLE_SDH, "false".to_string()),
         (keys::SUBTITLE_OVERRIDE_ASS_STYLE, "false".to_string()),
+        // Audio visualizer (shown when a file has no real video track).
+        (keys::VISUALIZER_ENABLED, "true".to_string()),
+        (keys::VISUALIZER_THEME, "aurora".to_string()),
+        (keys::VISUALIZER_BANDS, "64".to_string()),
+        (keys::VISUALIZER_SMOOTHING, "1.0".to_string()),
+        (keys::VISUALIZER_FPS, "60".to_string()),
+        (keys::VISUALIZER_PEAK_HOLD, "true".to_string()),
         (
             "youtube/preferFormat",
             "bestvideo[height<=1080][fps<=60][vcodec^=avc1]+bestaudio/best[height<=1080][fps<=60][vcodec^=avc1]/best[height<=1080][fps<=60]".to_string(),
