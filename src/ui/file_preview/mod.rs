@@ -9,6 +9,12 @@
 //! 3. A background ffmpeg job that decodes one frame and stores it in (2).
 //!
 //! Textures live in a bounded LRU (VRAM is the limit, not RAM).
+//!
+//! Split by responsibility: [`cache`] (disk caches + image decoders) and
+//! [`command`] (ffmpeg argv and its single spawn point).
+
+mod cache;
+mod command;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,21 +22,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use egui::TextureHandle;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use crate::library::media_types;
 
-/// KDE thumbnail cache sizes, largest (best looking) first.
-const THUMBNAIL_DIRS: [&str; 4] = ["large", "normal", "x-large", "xx-large"];
-/// Width of a self-generated preview (the grid cell is smaller).
-const PREVIEW_WIDTH: u32 = 256;
-/// Where in the video the preview frame is taken.
-const PREVIEW_SEEK_S: &str = "1.0";
+use cache::{decode_jpeg, load_cached_image, save_preview};
+use command::generate_preview;
+
 /// How often the UI wakes while previews are being generated.
 const PENDING_REPAINT: Duration = Duration::from_millis(100);
-/// Stored previews cap (each is a few KB; the database is shared with the
-/// storyboards, which have their own 2 GiB budget).
-const MAX_PREVIEWS: i64 = 20_000;
 /// Texture uploads per frame: a burst of finished previews must not stall
 /// one frame (the rest arrive over the next frames).
 const UPLOAD_BUDGET: usize = 8;
@@ -248,62 +248,6 @@ fn upload(ctx: &egui::Context, path: &Path, image: egui::ColorImage) -> TextureH
     )
 }
 
-/// One cached image for `path`: Dolphin's PNG first, then our own JPEG.
-fn load_cached_image(db: Option<&Connection>, path: &Path) -> Option<egui::ColorImage> {
-    if let Some(png) = dolphin_thumbnail(path) {
-        return decode_png(&png);
-    }
-    let jpeg = load_preview(db?, path)?;
-    decode_jpeg(&jpeg)
-}
-
-/// A preview stored in the unified cache database.
-fn load_preview(db: &Connection, path: &Path) -> Option<Vec<u8>> {
-    let key = crate::file_id::key_for(path);
-    let jpeg: Vec<u8> = db
-        .query_row("SELECT jpeg FROM previews WHERE key = ?1", [&key], |row| {
-            row.get(0)
-        })
-        .optional()
-        .ok()??;
-    let _ = db.execute(
-        "UPDATE previews SET last_used = ?2 WHERE key = ?1",
-        params![key, now_ms()],
-    );
-    Some(jpeg)
-}
-
-/// Store a preview, keeping the table bounded (oldest evicted first).
-fn save_preview(db: &Connection, path: &Path, jpeg: &[u8]) -> Result<(), String> {
-    let key = crate::file_id::key_for(path);
-    db.execute(
-        "INSERT INTO previews (key, jpeg, last_used) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET jpeg = excluded.jpeg,
-                                       last_used = excluded.last_used",
-        params![key, jpeg, now_ms()],
-    )
-    .map_err(|error| format!("store preview: {error}"))?;
-    let count: i64 = db
-        .query_row("SELECT COUNT(*) FROM previews", [], |row| row.get(0))
-        .map_err(|error| format!("count previews: {error}"))?;
-    if count > MAX_PREVIEWS {
-        db.execute(
-            "DELETE FROM previews WHERE key IN
-                (SELECT key FROM previews ORDER BY last_used ASC LIMIT ?1)",
-            [count - MAX_PREVIEWS],
-        )
-        .map_err(|error| format!("evict previews: {error}"))?;
-    }
-    Ok(())
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 /// Background worker: decode one frame per requested file, store it, and
 /// wake the UI.
 fn preview_worker(jobs: Receiver<PathBuf>, results: Sender<PreviewResult>, ctx: egui::Context) {
@@ -337,55 +281,6 @@ fn generate_and_store(db: Option<&Connection>, path: &Path) -> Option<egui::Colo
     Some(image)
 }
 
-/// ffmpeg arguments: one frame one second in, bounded to the preview width.
-pub fn preview_args(path: &Path) -> Vec<String> {
-    vec![
-        "-nostdin".to_string(),
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "error".to_string(),
-        "-ss".to_string(),
-        PREVIEW_SEEK_S.to_string(),
-        "-i".to_string(),
-        format!("file:{}", path.display()),
-        "-frames:v".to_string(),
-        "1".to_string(),
-        "-vf".to_string(),
-        format!("scale={PREVIEW_WIDTH}:{PREVIEW_WIDTH}:force_original_aspect_ratio=decrease"),
-        "-c:v".to_string(),
-        "mjpeg".to_string(),
-        "-q:v".to_string(),
-        "4".to_string(),
-        "-f".to_string(),
-        "image2pipe".to_string(),
-        "pipe:1".to_string(),
-    ]
-}
-
-/// Decode one frame with ffmpeg. A very short video has nothing at the seek
-/// point, so it retries from the start.
-fn generate_preview(path: &Path) -> Option<Vec<u8>> {
-    let run = |seek_zero: bool| -> Option<Vec<u8>> {
-        let args = if seek_zero {
-            let mut args = preview_args(path);
-            if let Some(index) = args.iter().position(|arg| arg == "-ss") {
-                args[index + 1] = "0".to_string();
-            }
-            args
-        } else {
-            preview_args(path)
-        };
-        let output = std::process::Command::new("ffmpeg")
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        (!output.stdout.is_empty()).then_some(output.stdout)
-    };
-    run(false).or_else(|| run(true))
-}
-
 fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -396,125 +291,6 @@ fn is_video(path: &Path) -> bool {
         })
 }
 
-/// Dolphin's cached preview for `path`, if it exists and is fresh (its
-/// `Thumb::MTime` matches the file).
-pub fn dolphin_thumbnail(path: &Path) -> Option<Vec<u8>> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    let hash = md5_hex(thumbnail_uri(path).as_bytes());
-    let modified = std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    for size in THUMBNAIL_DIRS {
-        let candidate = cache
-            .join("thumbnails")
-            .join(size)
-            .join(format!("{hash}.png"));
-        let Ok(data) = std::fs::read(&candidate) else {
-            continue;
-        };
-        if thumbnail_mtime(&data) == Some(modified) {
-            return Some(data);
-        }
-    }
-    None
-}
-
-/// KDE keys the thumbnail cache by the MD5 of the file URL.
-fn thumbnail_uri(path: &Path) -> String {
-    format!("file://{}", percent_encode(&path.to_string_lossy()))
-}
-
-/// QUrl-compatible enough for cache keys: keep the URL path characters,
-/// percent-encode everything else (spaces, non-ASCII, ...).
-fn percent_encode(path: &str) -> String {
-    let mut encoded = String::with_capacity(path.len());
-    for byte in path.as_bytes() {
-        match byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'.'
-            | b'_'
-            | b'~'
-            | b'/'
-            | b':'
-            | b'!'
-            | b'$'
-            | b'&'
-            | b'\''
-            | b'('
-            | b')'
-            | b'*'
-            | b'+'
-            | b','
-            | b';'
-            | b'='
-            | b'@' => encoded.push(*byte as char),
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
-}
-
-fn md5_hex(data: &[u8]) -> String {
-    format!("{:x}", md5::compute(data))
-}
-
-/// `Thumb::MTime` from the PNG tEXt chunks (keyword\0value).
-fn thumbnail_mtime(data: &[u8]) -> Option<u64> {
-    const MARKER: &[u8] = b"Thumb::MTime\x00";
-    let start = data
-        .windows(MARKER.len())
-        .position(|window| window == MARKER)?
-        + MARKER.len();
-    let digits: String = data[start..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .map(|byte| *byte as char)
-        .collect();
-    digits.parse().ok()
-}
-
-/// Decode an 8-bit RGB/RGBA PNG into an egui image.
-fn decode_png(data: &[u8]) -> Option<egui::ColorImage> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(data)).read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    let size = [info.width as usize, info.height as usize];
-    let pixels = &buffer[..info.buffer_size()];
-    match info.color_type {
-        png::ColorType::Rgba => Some(egui::ColorImage::from_rgba_unmultiplied(size, pixels)),
-        png::ColorType::Rgb => {
-            let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
-            for pixel in pixels.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
-            Some(egui::ColorImage::from_rgba_unmultiplied(size, &rgba))
-        }
-        _ => None,
-    }
-}
-
-/// Decode an MJPEG frame into an egui image.
-fn decode_jpeg(data: &[u8]) -> Option<egui::ColorImage> {
-    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(data));
-    let rgb = decoder.decode().ok()?;
-    let info = decoder.info()?;
-    let size = [info.width as usize, info.height as usize];
-    let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
-    for pixel in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-    }
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, &rgba))
-}
-
 #[cfg(test)]
-#[path = "../tests/ui/file_preview.rs"]
+#[path = "../../tests/ui/file_preview.rs"]
 mod tests;

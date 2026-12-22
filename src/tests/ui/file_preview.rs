@@ -1,4 +1,6 @@
 //! Tests for `src/ui/file_preview`.
+use super::cache::*;
+use super::command::*;
 use super::*;
 
 #[test]
