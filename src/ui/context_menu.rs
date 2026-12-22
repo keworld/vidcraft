@@ -163,6 +163,12 @@ fn control_rows(
     let advanced = settings.bool_setting("controls/advancedVisible");
     if chrome::context_row(ui, "Advanced controls", Some(advanced), false).clicked() {
         settings.set("controls/advancedVisible", !advanced);
+        // The UI-state registry is written back to settings on a timer: keep
+        // it in sync or it reverts this toggle within half a second.
+        ui_state.set(
+            ui_state::CONTROL_PANEL_ADVANCED,
+            UiValue::Bool(!advanced),
+        );
         let _ = settings.save();
         *close = true;
     }

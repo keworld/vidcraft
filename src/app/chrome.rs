@@ -330,18 +330,21 @@ impl WindowChrome {
         let size = config.default_size;
         config.default_pos = Some(ctx.content_rect().center() - size / 2.0);
         // Optional poster preview of the selected file (Dolphin's cached
-        // video thumbnails, decoded locally).
+        // video thumbnails, decoded locally). The dialog always draws its
+        // right panel when a custom closure is passed, so disabling the
+        // preview means not passing one at all.
         if settings.bool_setting("fileDialog/showPreviews") {
             self.file_dialog.set_right_panel_width(260.0);
+            let preview = &mut self.file_preview;
+            let mut right_panel = |ui: &mut egui::Ui, dialog: &mut egui_file_dialog::FileDialog| {
+                preview.show(ui, dialog.selected_entry());
+            };
+            self.file_dialog
+                .update_with_right_panel_ui(ctx, &mut right_panel);
         } else {
             self.file_dialog.clear_right_panel_width();
+            self.file_dialog.update(ctx);
         }
-        let preview = &mut self.file_preview;
-        let mut right_panel = |ui: &mut egui::Ui, dialog: &mut egui_file_dialog::FileDialog| {
-            preview.show(ui, dialog.selected_entry());
-        };
-        self.file_dialog
-            .update_with_right_panel_ui(ctx, &mut right_panel);
         // Escape / the window's close button leaves the dialog Closed with
         // nothing picked. Keep the purpose then and every shortcut stays
         // blocked for the rest of the session.
