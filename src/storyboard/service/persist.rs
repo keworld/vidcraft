@@ -18,13 +18,13 @@ pub(super) struct Restored {
 /// Load `media_key`'s cached keyframes into `buffer`. `None` when there is no
 /// cache entry (the caller then starts a scan from zero).
 pub(super) fn restore(
-    cache: &mut Option<StoryboardCache>,
+    cache: &mut Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>>,
     buffer: &mut StoryboardBuffer,
     media_key: &str,
     layout: Layout,
     generation: Generation,
 ) -> Option<Restored> {
-    let cached = cache.as_mut()?.load(media_key, layout)?;
+    let cached = cache.as_mut()?.borrow_mut().load(media_key, layout)?;
     let (thumb_w, thumb_h) = cached.thumb;
     for (pts_ms, frame) in cached.keyframes {
         buffer.store_keyframe(generation, pts_ms, thumb_w, thumb_h, frame);
@@ -41,7 +41,7 @@ pub(super) fn restore(
 /// Persist the keyframes stored since the last checkpoint plus the
 /// metadata/watermark.
 pub(super) fn checkpoint(
-    cache: &mut Option<StoryboardCache>,
+    cache: &mut Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>>,
     buffer: &StoryboardBuffer,
     pending_keyframes: &mut Vec<u64>,
     keyframes_complete: bool,
@@ -55,6 +55,7 @@ pub(super) fn checkpoint(
         pending_keyframes.clear();
         return;
     };
+    let mut cache = cache.borrow_mut();
     let (Some(layout), Some(key), Some(thumb)) = (
         buffer.layout(),
         buffer.media_key(),

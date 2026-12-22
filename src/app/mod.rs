@@ -89,9 +89,10 @@ const ZOOM_STEP: f64 = 1.25;
 const ZOOM_RANGE: std::ops::RangeInclusive<f64> = 0.25..=8.0;
 
 impl VidCraftApp {
-    pub fn new(settings: Settings, mut player: Player) -> Self {
+    /// `ui_state` is loaded once by `run` (it also sizes the viewport) and
+    /// handed over here instead of being read from disk twice.
+    pub fn new(settings: Settings, mut player: Player, ui_state: UiState) -> Self {
         // Restore the persisted UI state into the live widgets/player.
-        let ui_state = UiState::load(&settings);
         let _ = player.set_volume(ui_state.int(ui_state::VOLUME) as i32);
         let _ = player.set_mute(ui_state.bool(ui_state::MUTE));
         let _ = player.set_speed(ui_state.double(ui_state::SPEED));
@@ -925,7 +926,7 @@ pub fn run(
             // mpv events arrive on its own thread; wake the UI so a new file
             // starts rendering even when the pointer is outside the window.
             crate::player::event_loop::set_repaint_context(cc.egui_ctx.clone());
-            let mut app = VidCraftApp::new(settings, player)
+            let mut app = VidCraftApp::new(settings, player, startup_state)
                 .with_paths(paths)
                 .with_forwarded_paths(forwarded_paths)
                 .with_startup_flags(pause_at_startup);

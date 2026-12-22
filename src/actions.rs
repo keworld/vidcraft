@@ -101,6 +101,30 @@ pub const ACTIONS: &[Action] = &[
 ];
 
 /// Look up a stable action id.
+impl Action {
+    /// Tooltip text (`Label (Shortcut)`), built once per action instead of
+    /// on every frame.
+    pub fn tooltip(&self) -> &'static str {
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+
+        static CACHE: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            ACTIONS
+                .iter()
+                .map(|action| {
+                    let text = match action.shortcut {
+                        Some(shortcut) => format!("{} ({shortcut})", action.label),
+                        None => action.label.to_string(),
+                    };
+                    (action.id, text)
+                })
+                .collect()
+        });
+        cache.get(self.id).map(String::as_str).unwrap_or(self.label)
+    }
+}
+
 pub fn metadata(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|a| a.id == id)
 }

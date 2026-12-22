@@ -26,6 +26,15 @@ const TINY_JPEG: &[u8] = &[
     0xd9,
 ];
 
+/// The service now shares one cache handle (Rc<RefCell<..>>) with callers.
+fn shared_cache(
+    path: &std::path::Path,
+) -> Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>> {
+    StoryboardCache::open(path, 1024 * 1024)
+        .ok()
+        .map(|cache| std::rc::Rc::new(std::cell::RefCell::new(cache)))
+}
+
 fn ctx() -> egui::Context {
     egui::Context::default()
 }
@@ -140,7 +149,7 @@ fn active_media_is_pinned_in_the_cache_until_reset() {
     std::fs::create_dir_all(&dir).expect("create dir");
     let cache_path = dir.join("cache.db");
     let mut service = StoryboardService::new();
-    service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+    service.set_cache(shared_cache(&cache_path));
     service.set_pins_active_media(true);
     // No real media needed: the scan child fails its probe and exits.
     service.set_media(
@@ -251,7 +260,7 @@ fn keyframe_completion_persists_meta_and_watermark() {
     std::fs::create_dir_all(&dir).expect("create dir");
     let cache_path = dir.join("cache.db");
     let mut service = service_with(layout, "0123456789abcdef");
-    service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+    service.set_cache(shared_cache(&cache_path));
     service.phase = Phase::Scan;
     service.path = Some("/tmp/in.mp4".to_string());
     service
@@ -310,7 +319,7 @@ fn complete_cache_restores_without_a_scanner() {
             .expect("store");
     }
     let mut service = StoryboardService::new();
-    service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+    service.set_cache(shared_cache(&cache_path));
     service.set_media(
         "/tmp/in.mp4",
         "0123456789abcdef",
@@ -347,7 +356,7 @@ fn legacy_entry_is_treated_as_stale_and_rescanned() {
                 .expect("insert legacy");
     }
     let mut service = StoryboardService::new();
-    service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+    service.set_cache(shared_cache(&cache_path));
     service.set_media(
         "/tmp/in.mp4",
         "0123456789abcdef",
@@ -378,7 +387,7 @@ fn disable_clears_runtime_state_without_writing_cache() {
     std::fs::create_dir_all(&dir).expect("create dir");
     let cache_path = dir.join("cache.db");
     let mut service = service_with(layout, "0123456789abcdef");
-    service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+    service.set_cache(shared_cache(&cache_path));
     service
         .buffer
         .store_keyframe(Generation(1), 0, 16, 9, frame());
@@ -403,7 +412,7 @@ fn incomplete_scan_persists_watermark_for_resume() {
     std::fs::create_dir_all(&dir).expect("create dir");
     let cache_path = dir.join("cache.db");
     let mut service = service_with(layout, "0011223344556677");
-    service.set_cache(StoryboardCache::open(&cache_path, 1024 * 1024).ok());
+    service.set_cache(shared_cache(&cache_path));
     service.phase = Phase::Scan;
     service.path = Some("/tmp/in.mp4".to_string());
     service

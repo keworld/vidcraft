@@ -25,7 +25,7 @@ pub struct StoryboardService {
     pub(super) result_tx: Sender<GeneratedItem>,
     pub(super) next_generation: u64,
     pub(super) textures: TextureWindow,
-    pub(super) cache: Option<StoryboardCache>,
+    pub(super) cache: Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>>,
     /// Keyframes stored since the last cache checkpoint (resume safety).
     pub(super) pending_keyframes: Vec<u64>,
     /// The keyframe scan reached EOF.

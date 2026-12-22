@@ -70,7 +70,10 @@ impl StoryboardService {
 
     /// Attach the persistent cache. The app opens the real one; unit tests
     /// leave it off (they must not touch the user's cache).
-    pub fn set_cache(&mut self, cache: Option<StoryboardCache>) {
+    pub fn set_cache(
+        &mut self,
+        cache: Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>>,
+    ) {
         self.cache = cache;
     }
 
@@ -103,7 +106,7 @@ impl StoryboardService {
         if let Some(layout) = self
             .cache
             .as_ref()
-            .and_then(|cache| cache.stored_layout(media_key))
+            .and_then(|cache| cache.borrow().stored_layout(media_key))
         {
             self.set_media_layout(path, media_key, layout);
             return true;
@@ -123,7 +126,7 @@ impl StoryboardService {
             if let Some(cache) = self.cache.as_ref() {
                 if let Some(old) = self.buffer.media_key() {
                     if old != media_key {
-                        cache.unpin(old);
+                        cache.borrow().unpin(old);
                     }
                 }
             }
@@ -139,7 +142,7 @@ impl StoryboardService {
         self.buffer.reset(media_key.to_string(), layout, generation);
         if self.pin_active_media {
             if let Some(cache) = self.cache.as_ref() {
-                cache.pin(media_key);
+                cache.borrow().pin(media_key);
             }
         }
         self.textures.clear();
@@ -302,7 +305,7 @@ impl StoryboardService {
         if self.pin_active_media {
             if let Some(cache) = self.cache.as_ref() {
                 if let Some(key) = self.buffer.media_key() {
-                    cache.unpin(key);
+                    cache.borrow().unpin(key);
                 }
             }
         }
@@ -333,7 +336,7 @@ impl Drop for StoryboardService {
         if self.pin_active_media {
             if let Some(cache) = self.cache.as_ref() {
                 if let Some(key) = self.buffer.media_key() {
-                    cache.unpin(key);
+                    cache.borrow().unpin(key);
                 }
             }
         }

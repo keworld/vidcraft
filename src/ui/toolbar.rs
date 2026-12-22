@@ -29,11 +29,7 @@ pub fn toolbars_ui(
             for action in actions::toolbar_actions(name) {
                 let icon = icons::action_icon(action.id, playing, state.mute);
                 let active = state.get(action.id).unwrap_or(false);
-                let tooltip = match action.shortcut {
-                    Some(shortcut) => format!("{} ({shortcut})", action.label),
-                    None => action.label.to_string(),
-                };
-                let response = icons::icon_button(ui, icon, 26.0, &tooltip, active);
+                let response = icons::icon_button(ui, icon, 26.0, action.tooltip(), active);
                 if response.clicked() {
                     if let Some(checked) = state.get(action.id) {
                         actions::dispatch(action.id, state, !checked);

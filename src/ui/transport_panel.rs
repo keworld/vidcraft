@@ -53,13 +53,6 @@ fn is_active(id: &str, state: &CheckableState) -> bool {
     }
 }
 
-fn tooltip(action: &actions::Action) -> String {
-    match action.shortcut {
-        Some(shortcut) => format!("{} ({shortcut})", action.label),
-        None => action.label.to_string(),
-    }
-}
-
 /// Volume after `notches` wheel notches (positive turns it up).
 pub fn wheel_volume(volume: i32, notches: i32) -> i32 {
     (volume + notches * VOLUME_STEP).clamp(0, 100)
@@ -90,7 +83,12 @@ fn volume_slider(ui: &mut egui::Ui, volume: i32) -> Option<(egui::Response, i32)
     }
     crate::ui::seek_bar::paint_groove(ui.painter(), rect, fraction);
     let value = (fraction * 100.0).round() as i32;
-    let response = response.on_hover_text(format!("Volume: {value}%"));
+    // Only format the tooltip while the slider is actually hovered.
+    let response = if response.hovered() {
+        response.on_hover_text(format!("Volume: {value}%"))
+    } else {
+        response
+    };
     changed.then_some((response, value))
 }
 
@@ -120,7 +118,7 @@ pub fn transport_panel(
             } else {
                 icons::action_icon(id, playing, state.mute)
             };
-            let response = icons::icon_button(ui, icon, 30.0, &tooltip(action), is_active(id, state));
+            let response = icons::icon_button(ui, icon, 30.0, action.tooltip(), is_active(id, state));
             if response.clicked() {
                 if *id == "playback.repeatAll" {
                     match crate::ui::playlist_panel::next_repeat(state.repeat) {

@@ -306,12 +306,13 @@ impl Player {
             return false;
         }
         event_loop::take_wakeup_pending();
-        let mut events = Vec::new();
-        event_loop::drain(self.handle, |event| events.push(event));
-        let processed = !events.is_empty();
-        for event in events {
+        // Handle each event as it is drained: no per-frame Vec, and
+        // handle_event only reads mpv state (the handle stays valid).
+        let mut processed = false;
+        event_loop::drain(self.handle, |event| {
+            processed = true;
             self.handle_event(event);
-        }
+        });
         processed
     }
 

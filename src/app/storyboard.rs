@@ -37,15 +37,18 @@ impl StoryboardController {
         // Persistent storyboard cache (2 GiB SQLite, LRU): reopening a video
         // restores its thumbnails instead of decoding them again. Failures
         // only disable the cache, never playback.
+        // One SQLite connection shared by both services (UI thread only).
+        let cache = crate::storyboard::cache::StoryboardCache::open_default()
+            .map(|cache| std::rc::Rc::new(std::cell::RefCell::new(cache)));
         let mut service = StoryboardService::new();
-        service.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
+        service.set_cache(cache.clone());
         let threads = settings.int_setting(keys::STORYBOARD_THREADS).max(1) as usize;
         service.set_threads(threads);
         // The playing media's cache entry is pinned: eviction can never
         // remove it while it is in use.
         service.set_pins_active_media(true);
         let mut preview_service = StoryboardService::new();
-        preview_service.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
+        preview_service.set_cache(cache);
         preview_service.set_threads(threads);
         Self {
             service,
