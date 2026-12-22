@@ -218,12 +218,15 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
             .renderer
             .as_ref()
             .is_some_and(|renderer| renderer.take_update());
-        if frame_ready {
-            ui.ctx().request_repaint();
-        }
         if autoplay_ready(frame_ready, now, deadline) {
             app.pending_autoplay = None;
             let _ = app.player.play();
+        } else {
+            // While the first frame is held nothing else may repaint (the
+            // file is paused and the window can be unfocused): wake up at the
+            // deadline so playback is always released, even without input.
+            ui.ctx()
+                .request_repaint_after(deadline.saturating_duration_since(now));
         }
     }
     // Center play indicator: only a deliberate pause, never a media
@@ -257,7 +260,10 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
     // deadline.
     app.sync_ui_state();
     if let Some(renderer) = &app.renderer {
-        if renderer.take_update() {
+        // While a held first frame waits, leave the update signal for the
+        // autoplay release above (it runs first next frame): consuming it here
+        // would strand a paused video with no further frame callback.
+        if app.pending_autoplay.is_none() && renderer.take_update() {
             ui.ctx().request_repaint();
         }
     }
