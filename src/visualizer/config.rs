@@ -109,6 +109,8 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 pub struct VisualizerConfig {
     pub enabled: bool,
     pub style: Style,
+    /// Animated ambience (flowing colors, glow, particles, ripples).
+    pub effects: bool,
     pub theme: Theme,
     pub bands: usize,
     /// Time-constant multiplier: > 1 is smoother (slower), < 1 snappier.
@@ -125,6 +127,7 @@ impl VisualizerConfig {
         Self {
             enabled: settings.bool_setting(keys::VISUALIZER_ENABLED),
             style: Style::find(settings.str_setting(keys::VISUALIZER_STYLE)),
+            effects: settings.bool_setting(keys::VISUALIZER_EFFECTS),
             theme: Theme::find(settings.str_setting(keys::VISUALIZER_THEME)),
             bands: (settings.int_setting(keys::VISUALIZER_BANDS).max(0) as usize)
                 .clamp(MIN_BANDS, MAX_BANDS),

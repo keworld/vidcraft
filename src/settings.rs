@@ -50,6 +50,7 @@ pub mod keys {
     pub const SUBTITLE_SDH: &str = "subtitle/sdh";
     pub const SUBTITLE_TEXT_COLOR: &str = "subtitle/textColor";
     pub const VISUALIZER_BANDS: &str = "visualizer/bands";
+    pub const VISUALIZER_EFFECTS: &str = "visualizer/effects";
     pub const VISUALIZER_ENABLED: &str = "visualizer/enabled";
     pub const VISUALIZER_FPS: &str = "visualizer/fpsLimit";
     pub const VISUALIZER_PEAK_HOLD: &str = "visualizer/peakHold";
@@ -133,6 +134,7 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         // Audio visualizer (shown when a file has no real video track).
         (keys::VISUALIZER_ENABLED, "true".to_string()),
         (keys::VISUALIZER_STYLE, "bars".to_string()),
+        (keys::VISUALIZER_EFFECTS, "true".to_string()),
         (keys::VISUALIZER_THEME, "aurora".to_string()),
         (keys::VISUALIZER_BANDS, "64".to_string()),
         (keys::VISUALIZER_SMOOTHING, "1.0".to_string()),

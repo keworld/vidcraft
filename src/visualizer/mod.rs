@@ -14,6 +14,7 @@ pub mod analyzer;
 pub mod clock;
 pub mod config;
 pub mod decoder;
+pub mod effects;
 pub mod render;
 pub mod timeline;
 pub mod waveform;
@@ -28,6 +29,7 @@ use crate::settings::Settings;
 
 use clock::PlaybackClock;
 use decoder::AudioInput;
+use effects::EffectsState;
 use timeline::Timeline;
 use worker::Worker;
 
@@ -145,6 +147,8 @@ pub struct Visualizer {
     clock: PlaybackClock,
     timeline: Timeline,
     bars: BarsState,
+    /// Animated ambience (flowing colors, glow, particles, ripples).
+    effects: EffectsState,
     /// Waveform of the frame at the clock, for the waveform style.
     waveform: Vec<f32>,
     worker: Option<Worker>,
@@ -168,6 +172,7 @@ impl Visualizer {
             clock: PlaybackClock::default(),
             timeline: Timeline::new(),
             bars: BarsState::default(),
+            effects: EffectsState::default(),
             waveform: Vec::new(),
             worker: None,
             media: None,
@@ -308,6 +313,7 @@ impl Visualizer {
         }
         let target: &[f32] = frame.map(|frame| frame.bands.as_slice()).unwrap_or(&[]);
         let animating = self.bars.update(target, now, &self.config);
+        self.effects.update(target, now, self.config.effects);
         self.state = if input.paused {
             State::Paused
         } else if frame.is_some() {
@@ -343,6 +349,7 @@ impl Visualizer {
                     waveform: &self.waveform,
                     peak_hold: self.config.peak_hold,
                     theme: &self.config.theme,
+                    effects: self.config.effects.then_some(&self.effects),
                 };
                 render::draw(&painter, area, self.config.style, &view);
             }
@@ -359,6 +366,7 @@ impl Visualizer {
         self.stop_worker();
         self.timeline.clear();
         self.bars.reset();
+        self.effects.reset();
         self.waveform.clear();
         self.clock.reset();
         self.budget.reset();
@@ -371,6 +379,7 @@ impl Visualizer {
         self.stop_worker();
         self.timeline.clear();
         self.bars.reset();
+        self.effects.reset();
         self.budget.reset();
         self.state = State::Disabled;
         None

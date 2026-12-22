@@ -72,6 +72,14 @@ fn the_style_setting_is_read() {
 }
 
 #[test]
+fn effects_are_on_by_default_and_follow_the_setting() {
+    assert!(VisualizerConfig::read(&settings()).effects);
+    let mut settings = settings();
+    settings.set(keys::VISUALIZER_EFFECTS, false);
+    assert!(!VisualizerConfig::read(&settings).effects);
+}
+
+#[test]
 fn theme_gradient_hits_both_ends() {
     let theme = THEMES[0];
     assert_eq!(theme.color(0.0), theme.stops[0]);

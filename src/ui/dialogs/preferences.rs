@@ -28,6 +28,7 @@ pub(super) struct PreferencesDraft {
     visualizer_smoothing: f32,
     visualizer_fps: i32,
     visualizer_peak_hold: bool,
+    visualizer_effects: bool,
 }
 
 impl PreferencesDraft {
@@ -57,6 +58,7 @@ impl PreferencesDraft {
             visualizer_smoothing: settings.f64_setting(keys::VISUALIZER_SMOOTHING) as f32,
             visualizer_fps: settings.int_setting(keys::VISUALIZER_FPS) as i32,
             visualizer_peak_hold: settings.bool_setting(keys::VISUALIZER_PEAK_HOLD),
+            visualizer_effects: settings.bool_setting(keys::VISUALIZER_EFFECTS),
         }
     }
 }
@@ -272,6 +274,10 @@ pub(super) fn show_preferences(
                     ui.end_row();
                 });
             ui.checkbox(&mut draft.visualizer_peak_hold, "Peak hold markers");
+            ui.checkbox(
+                &mut draft.visualizer_effects,
+                "Animated effects (flowing colors, glow, particles, ripples)",
+            );
             }
             PreferencesTab::FileFolder => {
             ui.checkbox(
@@ -425,6 +431,7 @@ pub(super) fn show_preferences(
                     );
                     settings.set(keys::VISUALIZER_FPS, draft.visualizer_fps);
                     settings.set(keys::VISUALIZER_PEAK_HOLD, draft.visualizer_peak_hold);
+                    settings.set(keys::VISUALIZER_EFFECTS, draft.visualizer_effects);
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
                     draft.subtitle.save(settings);
