@@ -10,6 +10,7 @@ use crate::playlist::Playlist;
 use crate::settings::Settings;
 use crate::storyboard::preview::{HoverImage, HoverPreview, HoveredItem};
 use crate::storyboard::service::{StoryboardService, ThumbnailHit};
+use crate::settings::keys;
 
 /// Owns every storyboard instance and the preview/overlay images derived from
 /// them.
@@ -38,7 +39,7 @@ impl StoryboardController {
         // only disable the cache, never playback.
         let mut service = StoryboardService::new();
         service.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
-        let threads = settings.int_setting("storyboard/threads").max(1) as usize;
+        let threads = settings.int_setting(keys::STORYBOARD_THREADS).max(1) as usize;
         service.set_threads(threads);
         // The playing media's cache entry is pinned: eviction can never
         // remove it while it is in use.
@@ -66,7 +67,7 @@ impl StoryboardController {
     /// now. The partial storyboard is checkpointed and resumed, so this does
     /// not throw away decoded slots.
     pub(crate) fn restart(&mut self, settings: &Settings, player: &Player, playlist: &Playlist) {
-        if !settings.bool_setting("storyboard/enabled") {
+        if !settings.bool_setting(keys::STORYBOARD_ENABLED) {
             self.service.reset();
             return;
         }
@@ -90,7 +91,7 @@ impl StoryboardController {
         player: &Player,
         playlist: &Playlist,
     ) {
-        settings.set("storyboard/enabled", enabled);
+        settings.set(keys::STORYBOARD_ENABLED, enabled);
         let _ = settings.save();
         if enabled {
             self.pending = true;
@@ -177,7 +178,7 @@ impl StoryboardController {
             playlist.current_item().map(|item| item.path.as_str()),
         ) {
             self.service.reset();
-            self.pending = settings.bool_setting("storyboard/enabled");
+            self.pending = settings.bool_setting(keys::STORYBOARD_ENABLED);
         }
     }
 
@@ -191,7 +192,7 @@ impl StoryboardController {
         playlist: &Playlist,
     ) {
         self.service.set_threads(threads);
-        if settings.bool_setting("storyboard/enabled") {
+        if settings.bool_setting(keys::STORYBOARD_ENABLED) {
             self.restart(settings, player, playlist);
         }
     }
@@ -206,3 +207,7 @@ pub(super) fn storyboard_reusable(storyboard_key: Option<&str>, media_path: Opti
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/app/storyboard.rs"]
+mod tests;

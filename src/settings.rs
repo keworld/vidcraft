@@ -6,9 +6,6 @@
 //! No INI crate: the store is a `BTreeMap<String, String>`; values are
 //! parsed by type at read time.
 
-// The full settings API (set/get_bool/get_f64/save/empty) is part of the
-// port design and is consumed by later phases; it is unreachable in Phase 0.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,12 +13,52 @@ use std::path::{Path, PathBuf};
 /// Schema version (port of pv::app_settings::kSchemaVersion).
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// Canonical setting keys: written once here, referenced by every module.
+pub mod keys {
+    pub const AUDIO_VOLUME_STEP: &str = "audio/volumeStep";
+    pub const CONTROLS_ADVANCED_VISIBLE: &str = "controls/advancedVisible";
+    pub const CONTROLS_AUTOHIDE: &str = "controls/autohide";
+    pub const CONTROLS_HIDE_TIMEOUT_MS: &str = "controls/hideTimeoutMs";
+    pub const CONTROLS_OVERLAY_OPACITY: &str = "controls/overlayOpacity";
+    pub const CONTROLS_OVERLAY_POS: &str = "controls/overlayPos";
+    pub const CONTROLS_PLACEMENT: &str = "controls/placement";
+    pub const CONTROLS_SHOW_REMAINING: &str = "controls/showRemaining";
+    pub const FILE_DIALOG_SHOW_PREVIEWS: &str = "fileDialog/showPreviews";
+    pub const INTERFACE_APPEARANCE_MODE: &str = "interface/appearanceMode";
+    pub const INTERFACE_DARK_THEME: &str = "interface/darkTheme";
+    pub const INTERFACE_LIGHT_THEME: &str = "interface/lightTheme";
+    pub const PLAYBACK_DEFAULT_SPEED: &str = "playback/defaultSpeed";
+    pub const PLAYBACK_RESUME_ENABLED: &str = "playback/resumeEnabled";
+    pub const PLAYBACK_SEEK_STEP: &str = "playback/seekStep";
+    pub const PLAYBACK_SEEK_THROTTLE_MS: &str = "playback/seekThrottleMs";
+    pub const PLAYLIST_REPEAT_MODE: &str = "playlist/repeatMode";
+    pub const PLAYLIST_SHUFFLE: &str = "playlist/shuffle";
+    pub const PLAYLIST_STOP_AFTER_CURRENT: &str = "playlist/stopAfterCurrent";
+    pub const PLAYLIST_WIDTH: &str = "playlist/width";
+    pub const STORYBOARD_ENABLED: &str = "storyboard/enabled";
+    pub const STORYBOARD_THREADS: &str = "storyboard/threads";
+    pub const SUBTITLE_BACKGROUND_OPACITY: &str = "subtitle/backgroundOpacity";
+    pub const SUBTITLE_BOTTOM_MARGIN_PERCENT: &str = "subtitle/bottomMarginPercent";
+    pub const SUBTITLE_FALLBACK_ENCODING: &str = "subtitle/fallbackEncoding";
+    pub const SUBTITLE_FONT: &str = "subtitle/font";
+    pub const SUBTITLE_FONT_SIZE_PERCENT: &str = "subtitle/fontSizePercent";
+    pub const SUBTITLE_OUTLINE_COLOR: &str = "subtitle/outlineColor";
+    pub const SUBTITLE_OUTLINE_PX: &str = "subtitle/outlinePx";
+    pub const SUBTITLE_OVERRIDE_ASS_STYLE: &str = "subtitle/overrideAssStyle";
+    pub const SUBTITLE_PREFERRED_LANGUAGES: &str = "subtitle/preferredLanguages";
+    pub const SUBTITLE_SDH: &str = "subtitle/sdh";
+    pub const SUBTITLE_TEXT_COLOR: &str = "subtitle/textColor";
+    pub const WINDOW_NORMAL_GEOMETRY: &str = "window/normalGeometry";
+}
+
 /// Default registered for `key`, if any.
-fn registered_default(key: &str) -> Option<String> {
-    default_values()
-        .into_iter()
-        .find(|(name, _)| *name == key)
-        .map(|(_, value)| value)
+fn registered_default(key: &str) -> Option<&'static str> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static DEFAULTS: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    let defaults = DEFAULTS.get_or_init(|| default_values().into_iter().collect());
+    defaults.get(key).map(String::as_str)
 }
 
 /// Key under which the schema version is persisted.
@@ -34,56 +71,56 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("mute", "false".to_string()),
         ("speed", "1.0".to_string()),
         ("loopMode", "0".to_string()),
-        ("playback/defaultSpeed", "1.0".to_string()),
-        ("playback/seekStep", "5".to_string()),
-        ("playback/seekThrottleMs", "0".to_string()),
-        ("playback/resumeEnabled", "true".to_string()),
-        ("audio/volumeStep", "5".to_string()),
+        (keys::PLAYBACK_DEFAULT_SPEED, "1.0".to_string()),
+        (keys::PLAYBACK_SEEK_STEP, "5".to_string()),
+        (keys::PLAYBACK_SEEK_THROTTLE_MS, "0".to_string()),
+        (keys::PLAYBACK_RESUME_ENABLED, "true".to_string()),
+        (keys::AUDIO_VOLUME_STEP, "5".to_string()),
         // Multi-window mode (default): off means one window, later launches
         // forward their files to it.
         ("multiInstance", "true".to_string()),
         ("autoScanFolder", "true".to_string()),
-        ("fileDialog/showPreviews", "true".to_string()),
-        ("playlist/width", "260".to_string()),
+        (keys::FILE_DIALOG_SHOW_PREVIEWS, "true".to_string()),
+        (keys::PLAYLIST_WIDTH, "260".to_string()),
         ("scanRecursive", "false".to_string()),
-        ("playlist/repeatMode", "0".to_string()),
-        ("playlist/shuffle", "false".to_string()),
-        ("playlist/stopAfterCurrent", "false".to_string()),
+        (keys::PLAYLIST_REPEAT_MODE, "0".to_string()),
+        (keys::PLAYLIST_SHUFFLE, "false".to_string()),
+        (keys::PLAYLIST_STOP_AFTER_CURRENT, "false".to_string()),
         ("recentFiles", String::new()),
         // PhotoCraft appearance prefs (port of interface.* keys).
-        ("interface/appearanceMode", "dark".to_string()),
-        ("interface/darkTheme", "craft.artcraft".to_string()),
-        ("interface/lightTheme", "craft.pro".to_string()),
+        (keys::INTERFACE_APPEARANCE_MODE, "dark".to_string()),
+        (keys::INTERFACE_DARK_THEME, "craft.artcraft".to_string()),
+        (keys::INTERFACE_LIGHT_THEME, "craft.pro".to_string()),
         // Window / control panel (port of AppSettings.h keys).
         ("window/state", String::new()),
-        ("window/normalGeometry", String::new()),
-        ("controls/placement", "auto".to_string()),
-        ("controls/overlayOpacity", "0.85".to_string()),
-        ("controls/hideTimeoutMs", "5000".to_string()),
-        ("controls/autohide", "true".to_string()),
-        ("controls/overlayPos", "-1,-1".to_string()),
-        ("controls/advancedVisible", "false".to_string()),
-        ("controls/showRemaining", "true".to_string()),
+        (keys::WINDOW_NORMAL_GEOMETRY, String::new()),
+        (keys::CONTROLS_PLACEMENT, "auto".to_string()),
+        (keys::CONTROLS_OVERLAY_OPACITY, "0.85".to_string()),
+        (keys::CONTROLS_HIDE_TIMEOUT_MS, "5000".to_string()),
+        (keys::CONTROLS_AUTOHIDE, "true".to_string()),
+        (keys::CONTROLS_OVERLAY_POS, "-1,-1".to_string()),
+        (keys::CONTROLS_ADVANCED_VISIBLE, "false".to_string()),
+        (keys::CONTROLS_SHOW_REMAINING, "true".to_string()),
         // Storyboard pipeline toggle (default on).
-        ("storyboard/enabled", "true".to_string()),
+        (keys::STORYBOARD_ENABLED, "true".to_string()),
         // Decoder threads for storyboard ffmpeg child.
-        ("storyboard/threads", "1".to_string()),
+        (keys::STORYBOARD_THREADS, "1".to_string()),
         // Kept for config compatibility: the storyboard is RAM-only and the
         // legacy on-disk thumbnail cache is gone.
         ("thumbnail/cacheMb", "500".to_string()),
         // Subtitle preferences (global); per-video state uses
         // `subtitle/video/<key>/...` keys written on demand.
-        ("subtitle/preferredLanguages", "vi".to_string()),
-        ("subtitle/font", String::new()),
-        ("subtitle/fontSizePercent", "5".to_string()),
-        ("subtitle/textColor", "#FFFFFF".to_string()),
-        ("subtitle/outlinePx", "2".to_string()),
-        ("subtitle/outlineColor", "#000000".to_string()),
-        ("subtitle/backgroundOpacity", "0".to_string()),
-        ("subtitle/bottomMarginPercent", "5".to_string()),
-        ("subtitle/fallbackEncoding", "windows-1258".to_string()),
-        ("subtitle/sdh", "false".to_string()),
-        ("subtitle/overrideAssStyle", "false".to_string()),
+        (keys::SUBTITLE_PREFERRED_LANGUAGES, "vi".to_string()),
+        (keys::SUBTITLE_FONT, String::new()),
+        (keys::SUBTITLE_FONT_SIZE_PERCENT, "5".to_string()),
+        (keys::SUBTITLE_TEXT_COLOR, "#FFFFFF".to_string()),
+        (keys::SUBTITLE_OUTLINE_PX, "2".to_string()),
+        (keys::SUBTITLE_OUTLINE_COLOR, "#000000".to_string()),
+        (keys::SUBTITLE_BACKGROUND_OPACITY, "0".to_string()),
+        (keys::SUBTITLE_BOTTOM_MARGIN_PERCENT, "5".to_string()),
+        (keys::SUBTITLE_FALLBACK_ENCODING, "windows-1258".to_string()),
+        (keys::SUBTITLE_SDH, "false".to_string()),
+        (keys::SUBTITLE_OVERRIDE_ASS_STYLE, "false".to_string()),
         (
             "youtube/preferFormat",
             "bestvideo[height<=1080][fps<=60][vcodec^=avc1]+bestaudio/best[height<=1080][fps<=60][vcodec^=avc1]/best[height<=1080][fps<=60]".to_string(),
@@ -177,6 +214,14 @@ impl Settings {
         self.get_f64(key)
             .or_else(|| registered_default(key)?.trim().parse().ok())
             .unwrap_or(0.0)
+    }
+
+    /// String value, falling back to the registered default.
+    pub fn str_setting(&self, key: &str) -> &str {
+        match self.get(key) {
+            Some(value) => value,
+            None => registered_default(key).unwrap_or(""),
+        }
     }
 
     /// The persisted schema version, if recorded.

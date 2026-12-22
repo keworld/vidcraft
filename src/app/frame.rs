@@ -7,6 +7,7 @@
 //! [`apply_video_input`], [`draw_menus`] and [`deferred_work`].
 
 use super::*;
+use crate::settings::keys;
 
 /// Layout decided before the video surface is drawn.
 struct ChromeLayout {
@@ -158,7 +159,7 @@ fn draw_chrome(
     let plan = draw_playlist_dock(app, ui, now);
     // The panel background for this frame: opaque when stacked, the
     // configured alpha when overlaying. Shared with the center indicator.
-    let panel_opacity = app.settings.f64_setting("controls/overlayOpacity") as f32;
+    let panel_opacity = app.settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32;
     let panel_background = control_panel::panel_background(
         app.chrome.tokens.chrome,
         mode,
@@ -231,11 +232,11 @@ fn control_panel_decision(
     // Fullscreen transiently forces autohide; the stored preference is
     // never written and applies again on exit.
     let autohide = control_panel::effective_autohide(
-        app.settings.bool_setting("controls/autohide"),
+        app.settings.bool_setting(keys::CONTROLS_AUTOHIDE),
         app.checkables.fullscreen,
     );
     let hide_timeout = Duration::from_millis(
-        app.settings.int_setting("controls/hideTimeoutMs").max(0) as u64,
+        app.settings.int_setting(keys::CONTROLS_HIDE_TIMEOUT_MS).max(0) as u64,
     );
     let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
     let panel_rect = app.control_panel_state.last_panel_rect();
@@ -338,7 +339,7 @@ fn draw_playlist_dock(
     } else {
         None
     };
-    let storyboard_enabled = app.settings.bool_setting("storyboard/enabled");
+    let storyboard_enabled = app.settings.bool_setting(keys::STORYBOARD_ENABLED);
     app.storyboard
         .update_hover(ui.ctx(), now, hovered.as_ref(), storyboard_enabled);
     plan
@@ -360,7 +361,7 @@ fn draw_stacked_panel(
     if minimal || mode != PlacementMode::Stacked || hidden {
         return egui::Rect::NOTHING;
     }
-    let advanced_visible = app.settings.bool_setting("controls/advancedVisible");
+    let advanced_visible = app.settings.bool_setting(keys::CONTROLS_ADVANCED_VISIBLE);
     // No panel frame or separator: the panel must be exactly the
     // content frame the overlay also draws, so switching placements
     // moves nothing inside.
@@ -390,14 +391,16 @@ fn draw_video(app: &mut VidCraftApp, ui: &mut egui::Ui, chrome: &ChromeLayout) -
         .overlay_texture(app.seek.seek_bar.is_scrubbing(), app.seek.seek_handoff.is_some());
     let input = video::show(
         ui,
-        &app.player,
-        app.renderer.as_ref(),
-        app.perf.as_ref(),
-        overlay_texture.as_ref(),
-        &app.pause_indicator,
-        &mut app.last_video_width,
-        app.chrome.tokens.canvas,
-        chrome.panel_background,
+        video::Surface {
+            player: &app.player,
+            renderer: app.renderer.as_ref(),
+            perf: app.perf.as_ref(),
+            overlay_texture: overlay_texture.as_ref(),
+            pause_indicator: &app.pause_indicator,
+            last_video_width: &mut app.last_video_width,
+            canvas: app.chrome.tokens.canvas,
+            panel_background: chrome.panel_background,
+        },
     );
     let rect = input.rect;
     app.last_video_rect = Some(rect);
@@ -435,7 +438,7 @@ fn draw_overlay_panel(
         let overlay_start = Instant::now();
         let window_rect = ui.ctx().content_rect();
         let offset = egui::vec2(video.rect.min.x, -(window_rect.max.y - video.rect.max.y));
-        let advanced_visible = app.settings.bool_setting("controls/advancedVisible");
+        let advanced_visible = app.settings.bool_setting(keys::CONTROLS_ADVANCED_VISIBLE);
         let background = chrome.panel_background;
         let area = egui::Area::new(egui::Id::new("control-panel-overlay"))
             .order(egui::Order::Middle)
@@ -511,7 +514,7 @@ fn draw_menus(
     if !app.checkables.fullscreen {
         let outcome = app.chrome.show_dialogs(ui.ctx(), &mut app.settings);
         if outcome.preferences_applied {
-            let speed = app.settings.f64_setting("playback/defaultSpeed");
+            let speed = app.settings.f64_setting(keys::PLAYBACK_DEFAULT_SPEED);
             let _ = app.player.set_speed(speed);
             if outcome.resume_history_cleared {
                 app.seek.resume_offer = None;

@@ -5,7 +5,7 @@ use super::super::cache::{StoredMeta, StoryboardCache};
 use super::super::map::Layout;
 use super::super::types::{Frame, Generation};
 use super::buffer::StoryboardBuffer;
-use super::StoryboardService;
+use super::core::StoryboardService;
 
 /// What a cached entry restored into the buffer.
 pub(super) struct Restored {

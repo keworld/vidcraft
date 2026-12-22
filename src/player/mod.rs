@@ -12,8 +12,13 @@ pub mod renderer;
 pub mod types;
 
 mod commands;
+mod core;
 mod events;
 mod subtitles;
+
+pub use core::{Chapter, Player, VideoPicture};
+
+use core::normalize_position;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -25,60 +30,6 @@ use crate::player::mpv::{
 use crate::player::types::{
     EndReason as EndReasonT, PlaybackState as PlaybackStateT, Status as StatusT,
 };
-
-/// Normalize an engine timestamp for display and mapping: non-finite or
-/// negative values become 0, everything else is kept. mpv already reports
-/// file-relative times starting at 0, so nothing is subtracted here.
-pub(super) fn normalize_position(raw: f64) -> f64 {
-    if raw.is_finite() {
-        raw.max(0.0)
-    } else {
-        0.0
-    }
-}
-
-/// One chapter of the current file (mpv `chapter-list`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Chapter {
-    pub time: f64,
-    pub title: String,
-}
-
-/// Video picture geometry inside the render surface, in physical pixels,
-/// exactly as mpv computed it. Margins are integers and can differ by one
-/// pixel per side; an independent float fit cannot reproduce that.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VideoPicture {
-    pub surface_width: i64,
-    pub surface_height: i64,
-    pub margin_top: i64,
-    pub margin_bottom: i64,
-    pub margin_left: i64,
-    pub margin_right: i64,
-}
-
-/// Player: facade over the libmpv handle.
-pub struct Player {
-    handle: *mut c_void,
-    initialized: bool,
-    state: PlaybackStateT,
-    duration: f64,
-    position: f64,
-    volume: i32,
-    mute: bool,
-    speed: f64,
-    title: String,
-    idle: bool,
-    seekable: bool,
-    chapters: Vec<Chapter>,
-    observed: HashMap<u64, String>,
-    next_userdata: u64,
-    last_position_signal: Instant,
-    last_end_reason: Option<EndReasonT>,
-    file_generation: u64,
-    /// A seek command was issued and mpv has not reported playback restart.
-    seeking: bool,
-}
 
 impl Player {
     pub fn new() -> Self {

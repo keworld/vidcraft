@@ -20,19 +20,30 @@ pub(crate) struct VideoInput {
     response: egui::Response,
 }
 
+/// Everything the video surface paints this frame.
+pub(crate) struct Surface<'a> {
+    pub(crate) player: &'a Player,
+    pub(crate) renderer: Option<&'a Renderer>,
+    pub(crate) perf: Option<&'a crate::perf::PerfRecorder>,
+    pub(crate) overlay_texture: Option<&'a egui::TextureHandle>,
+    pub(crate) pause_indicator: &'a PauseIndicator,
+    pub(crate) last_video_width: &'a mut Option<f32>,
+    pub(crate) canvas: egui::Color32,
+    pub(crate) panel_background: egui::Color32,
+}
+
 /// Paint the video surface for one frame and capture its input.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn show(
-    ui: &mut egui::Ui,
-    player: &Player,
-    renderer: Option<&Renderer>,
-    perf: Option<&crate::perf::PerfRecorder>,
-    overlay_texture: Option<&egui::TextureHandle>,
-    pause_indicator: &PauseIndicator,
-    last_video_width: &mut Option<f32>,
-    canvas: egui::Color32,
-    panel_background: egui::Color32,
-) -> VideoInput {
+pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
+    let Surface {
+        player,
+        renderer,
+        perf,
+        overlay_texture,
+        pause_indicator,
+        last_video_width,
+        canvas,
+        panel_background,
+    } = surface;
     let central = egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(canvas))
         .show(ui, |ui| {
@@ -191,3 +202,7 @@ pub(crate) fn gestures(
 pub(super) fn is_resizing(pointer_down: bool, last_width: Option<f32>, width: f32) -> bool {
     pointer_down && last_width.is_some_and(|last| (last - width).abs() > 0.5)
 }
+
+#[cfg(test)]
+#[path = "../tests/app/video.rs"]
+mod tests;

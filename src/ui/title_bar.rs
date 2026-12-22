@@ -174,7 +174,7 @@ pub fn title_bar(
             bar_rect.contains(pos) && !interactive.iter().any(|rect| rect.contains(pos))
         });
         if primary_pressed && on_empty_space {
-            let pos = pointer.unwrap();
+            let pos = pointer.expect("empty title-bar space implies a pointer");
             let now = Instant::now();
             // Double click on empty bar toggles maximize.
             if let Some((last, last_pos)) = bar_state.last_click {

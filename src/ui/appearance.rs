@@ -7,15 +7,16 @@
 use crate::settings::Settings;
 use crate::theme::{AppearanceMode, ThemeId};
 use crate::ui::chrome::{menu_heading, radio_row};
+use crate::settings::keys;
 
 pub fn appearance_rows(ui: &mut egui::Ui, settings: &mut Settings) {
-    let mut mode = AppearanceMode::parse(settings.get("interface/appearanceMode").unwrap_or("dark"))
+    let mut mode = AppearanceMode::parse(settings.str_setting(keys::INTERFACE_APPEARANCE_MODE))
         .unwrap_or(AppearanceMode::Dark);
-    let mut light = ThemeId::parse_in(settings.get("interface/lightTheme").unwrap_or("craft.pro"), false)
+    let mut light = ThemeId::parse_in(settings.str_setting(keys::INTERFACE_LIGHT_THEME), false)
         .unwrap_or(ThemeId::ProLight);
     let mut dark = ThemeId::parse_in(
         settings
-            .get("interface/darkTheme")
+            .get(keys::INTERFACE_DARK_THEME)
             .unwrap_or("craft.artcraft"),
         true,
     )
@@ -25,7 +26,7 @@ pub fn appearance_rows(ui: &mut egui::Ui, settings: &mut Settings) {
     for choice in [AppearanceMode::Auto, AppearanceMode::Light, AppearanceMode::Dark] {
         if radio_row(ui, choice.label(), mode == choice).clicked() {
             mode = choice;
-            settings.set("interface/appearanceMode", mode.name());
+            settings.set(keys::INTERFACE_APPEARANCE_MODE, mode.name());
             let _ = settings.save();
             ui.close();
         }
@@ -38,8 +39,8 @@ pub fn appearance_rows(ui: &mut egui::Ui, settings: &mut Settings) {
         if radio_row(ui, theme.label(), selected).clicked() {
             light = theme;
             mode = AppearanceMode::Light;
-            settings.set("interface/lightTheme", light.id());
-            settings.set("interface/appearanceMode", mode.name());
+            settings.set(keys::INTERFACE_LIGHT_THEME, light.id());
+            settings.set(keys::INTERFACE_APPEARANCE_MODE, mode.name());
             let _ = settings.save();
             ui.close();
         }
@@ -52,8 +53,8 @@ pub fn appearance_rows(ui: &mut egui::Ui, settings: &mut Settings) {
         if radio_row(ui, theme.label(), selected).clicked() {
             dark = theme;
             mode = AppearanceMode::Dark;
-            settings.set("interface/darkTheme", dark.id());
-            settings.set("interface/appearanceMode", mode.name());
+            settings.set(keys::INTERFACE_DARK_THEME, dark.id());
+            settings.set(keys::INTERFACE_APPEARANCE_MODE, mode.name());
             let _ = settings.save();
             ui.close();
         }

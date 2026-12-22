@@ -20,6 +20,7 @@ use crate::ui_state;
 use crate::ui_state::UiState;
 
 use super::{notify_error, notify_info};
+use crate::settings::keys;
 
 /// One deferred action requested by the playlist dock this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,7 @@ impl PlaylistController {
             recent,
             panel,
             // Dock width: restored at startup, saved after the drag.
-            width: settings.f64_setting("playlist/width") as f32,
+            width: settings.f64_setting(keys::PLAYLIST_WIDTH) as f32,
             width_changed_at: None,
             jobs: Jobs::new(),
             startup_paths: Vec::new(),
@@ -224,13 +225,13 @@ impl PlaylistController {
 
     pub(crate) fn persist_order_settings(&mut self, settings: &mut Settings) {
         let repeat = self.order.repeat_mode().as_i32();
-        if settings.get_int("playlist/repeatMode") != Some(i64::from(repeat)) {
-            settings.set("playlist/repeatMode", repeat);
+        if settings.get_int(keys::PLAYLIST_REPEAT_MODE) != Some(i64::from(repeat)) {
+            settings.set(keys::PLAYLIST_REPEAT_MODE, repeat);
             let _ = settings.save();
         }
         let shuffle = self.order.shuffle();
-        if settings.get_bool("playlist/shuffle") != Some(shuffle) {
-            settings.set("playlist/shuffle", shuffle);
+        if settings.get_bool(keys::PLAYLIST_SHUFFLE) != Some(shuffle) {
+            settings.set(keys::PLAYLIST_SHUFFLE, shuffle);
             let _ = settings.save();
         }
     }
@@ -252,7 +253,7 @@ impl PlaylistController {
         // Same for the playlist dock width once the drag stops.
         if let Some(width) = settled_width(now, self.width_changed_at, self.width) {
             self.width_changed_at = None;
-            settings.set("playlist/width", width);
+            settings.set(keys::PLAYLIST_WIDTH, width);
             dirty = true;
         }
         dirty
@@ -295,7 +296,7 @@ impl PlaylistController {
                 &mut self.playlist,
                 &mut self.order,
                 &mut self.panel,
-                settings.f64_setting("controls/overlayOpacity") as f32,
+                settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32,
             );
             for request in requests {
                 match request {
@@ -338,7 +339,7 @@ impl PlaylistController {
         tokens: &Tokens,
         settings: &Settings,
     ) {
-        let opacity = settings.f64_setting("controls/overlayOpacity") as f32;
+        let opacity = settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32;
         let background =
             control_panel::panel_background(tokens.chrome, PlacementMode::Overlay, opacity);
         let size = 26.0;
@@ -377,3 +378,7 @@ pub(super) fn settled_width(now: Instant, changed_at: Option<Instant>, width: f3
     let changed_at = changed_at?;
     (now.saturating_duration_since(changed_at) >= Duration::from_millis(500)).then_some(width)
 }
+
+#[cfg(test)]
+#[path = "../tests/app/playlist.rs"]
+mod tests;

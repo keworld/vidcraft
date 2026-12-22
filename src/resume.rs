@@ -8,10 +8,10 @@
 use std::path::Path;
 
 use crate::file_id;
-use crate::settings::Settings;
+use crate::settings::{keys, Settings};
 
 /// Master switch for the feature.
-pub const ENABLED_KEY: &str = "playback/resumeEnabled";
+pub const ENABLED_KEY: &str = keys::PLAYBACK_RESUME_ENABLED;
 /// Prefix of every stored resume point.
 pub const KEY_PREFIX: &str = "resume/";
 /// Positions below this are not remembered ("mới xem dưới 30 s").

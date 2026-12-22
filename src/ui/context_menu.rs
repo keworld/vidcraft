@@ -10,6 +10,7 @@ use crate::actions::{self, CheckableState};
 use crate::settings::Settings;
 use crate::ui::chrome;
 use crate::ui_state::{self, UiState, UiValue};
+use crate::settings::keys;
 
 /// Which surface the menu was opened on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,9 +161,9 @@ fn control_rows(
 ) {
     placement_submenu(ui, settings, ui_state, close);
     ui.separator();
-    let advanced = settings.bool_setting("controls/advancedVisible");
+    let advanced = settings.bool_setting(keys::CONTROLS_ADVANCED_VISIBLE);
     if chrome::context_row(ui, "Advanced controls", Some(advanced), false).clicked() {
-        settings.set("controls/advancedVisible", !advanced);
+        settings.set(keys::CONTROLS_ADVANCED_VISIBLE, !advanced);
         // The UI-state registry is written back to settings on a timer: keep
         // it in sync or it reverts this toggle within half a second.
         ui_state.set(
@@ -172,9 +173,9 @@ fn control_rows(
         let _ = settings.save();
         *close = true;
     }
-    let autohide = settings.bool_setting("controls/autohide");
+    let autohide = settings.bool_setting(keys::CONTROLS_AUTOHIDE);
     if chrome::context_row(ui, "Autohide panel", Some(autohide), false).clicked() {
-        settings.set("controls/autohide", !autohide);
+        settings.set(keys::CONTROLS_AUTOHIDE, !autohide);
         let _ = settings.save();
         *close = true;
     }
@@ -195,7 +196,7 @@ fn placement_submenu(
                     ui_state::CONTROL_PANEL_PLACEMENT,
                     UiValue::Text(key.to_string()),
                 );
-                settings.set("controls/placement", key);
+                settings.set(keys::CONTROLS_PLACEMENT, key);
                 let _ = settings.save();
                 *close = true;
             }

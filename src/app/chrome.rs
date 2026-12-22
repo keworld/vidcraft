@@ -13,6 +13,7 @@ use crate::ui::dialogs::{self, DialogOutcome, DialogsState};
 use crate::ui::file_preview::FilePreview;
 use crate::ui::title_bar::{self, TitleBarState, TitleBarStyle};
 use crate::ui_state::{self, UiState};
+use crate::settings::keys;
 
 /// What an open file dialog is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,13 +204,13 @@ impl WindowChrome {
     pub(crate) fn resolve_theme(&mut self, ui: &mut egui::Ui, settings: &Settings) {
         let system_light = ui.ctx().system_theme().map(|t| t == egui::Theme::Light);
         let mode =
-            AppearanceMode::parse(settings.get("interface/appearanceMode").unwrap_or("dark"))
+            AppearanceMode::parse(settings.str_setting(keys::INTERFACE_APPEARANCE_MODE))
                 .unwrap_or(AppearanceMode::Dark);
         let light =
-            ThemeId::parse_in(settings.get("interface/lightTheme").unwrap_or("craft.pro"), false)
+            ThemeId::parse_in(settings.str_setting(keys::INTERFACE_LIGHT_THEME), false)
                 .unwrap_or(ThemeId::ProLight);
         let dark = ThemeId::parse_in(
-            settings.get("interface/darkTheme").unwrap_or("craft.artcraft"),
+            settings.str_setting(keys::INTERFACE_DARK_THEME),
             true,
         )
         .unwrap_or(ThemeId::ProMedium);
@@ -333,7 +334,7 @@ impl WindowChrome {
         // video thumbnails, decoded locally). The dialog always draws its
         // right panel when a custom closure is passed, so disabling the
         // preview means not passing one at all.
-        if settings.bool_setting("fileDialog/showPreviews") {
+        if settings.bool_setting(keys::FILE_DIALOG_SHOW_PREVIEWS) {
             self.file_dialog.set_right_panel_width(260.0);
             let preview = &mut self.file_preview;
             let mut right_panel = |ui: &mut egui::Ui, dialog: &mut egui_file_dialog::FileDialog| {
@@ -427,7 +428,7 @@ impl WindowChrome {
         }
         if let Some(rect) = self.last_window_rect {
             settings.set(
-                "window/normalGeometry",
+                keys::WINDOW_NORMAL_GEOMETRY,
                 format!(
                     "{:.0},{:.0},{:.0},{:.0}",
                     rect.min.x,
@@ -460,3 +461,7 @@ pub(super) fn parse_geometry(text: &str) -> Option<(egui::Pos2, egui::Vec2)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/app/chrome.rs"]
+mod tests;

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crate::playlist::{Playlist, SortMode};
 use crate::storyboard::preview::HoveredItem;
 
+use super::captions::CaptionStyle;
 use super::PlaylistPanelState;
 
 /// Grid metrics: cells have a fixed width (Ctrl+wheel zooms it), previews keep
@@ -152,20 +153,32 @@ pub(super) struct CellOutcome {
     pub(super) elide_us: u128,
 }
 
+/// Geometry and timing of one grid cell.
+pub(super) struct CellLayout {
+    pub(super) index: usize,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) caption_deadline: Instant,
+    pub(super) overlay_opacity: f32,
+    pub(super) current: Option<usize>,
+}
+
 /// Draw one playlist cell (preview, hover animation, caption, remove button
 /// and context menu). `None` when the item vanished from the playlist.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_cell(
     ui: &mut egui::Ui,
     playlist: &Playlist,
     state: &mut PlaylistPanelState,
-    index: usize,
-    cell_width: f32,
-    height: f32,
-    caption_deadline: Instant,
-    overlay_opacity: f32,
-    current: Option<usize>,
+    layout: CellLayout,
 ) -> Option<CellOutcome> {
+    let CellLayout {
+        index,
+        width: cell_width,
+        height,
+        caption_deadline,
+        overlay_opacity,
+        current,
+    } = layout;
     let item = playlist.item_at(index)?;
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(cell_width, height),
@@ -278,10 +291,12 @@ pub(super) fn draw_cell(
         ui.ctx(),
         key,
         &item.title,
-        font.clone(),
-        color,
-        rect.width() - 4.0,
-        caption_deadline,
+        CaptionStyle {
+            font: font.clone(),
+            color,
+            max_width: rect.width() - 4.0,
+            deadline: caption_deadline,
+        },
     );
     let elide_us = caption_started.elapsed().as_micros();
     if let Some(caption) = caption {

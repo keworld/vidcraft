@@ -16,6 +16,7 @@ use crate::ui::seek_bar;
 use crate::ui_state::{self, UiState, UiValue};
 
 use super::{notify_error, notify_info};
+use crate::settings::keys;
 
 /// After releasing a scrub, the thumbnail overlay stays until mpv reports the
 /// seek finished (`PLAYBACK_RESTART`), then the video is shown again and
@@ -44,6 +45,20 @@ impl SeekHandoff {
     pub(super) fn ready(&self, now: Instant, seeking: bool) -> bool {
         now >= self.deadline || !seeking
     }
+}
+
+/// Borrowed collaborators of one seek-bar frame.
+pub(crate) struct SeekBarUi<'a> {
+    pub(crate) player: &'a mut Player,
+    pub(crate) settings: &'a Settings,
+    pub(crate) playlist: &'a Playlist,
+    pub(crate) ui_state: &'a mut UiState,
+    pub(crate) input_flow: &'a mut InputFlow,
+    pub(crate) panel_rect: Option<egui::Rect>,
+    pub(crate) last_video_rect: Option<egui::Rect>,
+    pub(crate) storyboard: &'a mut StoryboardService,
+    pub(crate) hover_thumbnail: &'a mut Option<ThumbnailHit>,
+    pub(crate) overlay_thumbnail: &'a mut Option<ThumbnailHit>,
 }
 
 /// Owns the seek bar widget state and every pending/implicit seek.
@@ -86,9 +101,9 @@ impl SeekController {
     /// rest from the spec defaults (single source: SeekBarConfig).
     pub(crate) fn seek_config(&self, settings: &Settings) -> seek_bar::SeekBarConfig {
         seek_bar::SeekBarConfig {
-            wheel_step: settings.f64_setting("playback/seekStep"),
+            wheel_step: settings.f64_setting(keys::PLAYBACK_SEEK_STEP),
             drag_throttle: Duration::from_millis(
-                settings.int_setting("playback/seekThrottleMs").max(0) as u64,
+                settings.int_setting(keys::PLAYBACK_SEEK_THROTTLE_MS).max(0) as u64,
             ),
             ..seek_bar::SeekBarConfig::default()
         }
@@ -190,23 +205,25 @@ impl SeekController {
     /// Draw the seek bar and apply scrubbing, queued seeks, the scrub handoff
     /// and thumbnail overlays. Returns the playlist entry to reload when a
     /// commit happened while nothing was loaded.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn seek_bar_ui(
         &mut self,
         ui: &mut egui::Ui,
         now: Instant,
         facts: InputFacts,
-        player: &mut Player,
-        settings: &Settings,
-        playlist: &Playlist,
-        ui_state: &mut UiState,
-        input_flow: &mut InputFlow,
-        panel_rect: Option<egui::Rect>,
-        last_video_rect: Option<egui::Rect>,
-        storyboard: &mut StoryboardService,
-        hover_thumbnail: &mut Option<ThumbnailHit>,
-        overlay_thumbnail: &mut Option<ThumbnailHit>,
+        context: SeekBarUi<'_>,
     ) -> Option<usize> {
+        let SeekBarUi {
+            player,
+            settings,
+            playlist,
+            ui_state,
+            input_flow,
+            panel_rect,
+            last_video_rect,
+            storyboard,
+            hover_thumbnail,
+            overlay_thumbnail,
+        } = context;
         let mut reload = None;
         let duration = player.duration();
         let known = duration.is_finite() && duration > 0.0;
@@ -240,7 +257,7 @@ impl SeekController {
         // Hover thumbnail for the position under the pointer, resolved before
         // the bar paints: the image drawn this frame matches this frame's
         // cursor (no one-frame lag) and a click commits exactly what is shown.
-        let storyboard_enabled = settings.bool_setting("storyboard/enabled");
+        let storyboard_enabled = settings.bool_setting(keys::STORYBOARD_ENABLED);
         let hover_time = if enabled {
             self.seek_bar.track_rect().and_then(|rect| {
                 ui.input(|input| input.pointer.hover_pos())
@@ -587,3 +604,7 @@ pub(super) fn drag_preview_target(
     }
     preview
 }
+
+#[cfg(test)]
+#[path = "../tests/app/seek.rs"]
+mod tests;

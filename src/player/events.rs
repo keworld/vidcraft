@@ -8,7 +8,7 @@ use super::mpv::{
     MPV_EVENT_FILE_LOADED, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE,
 };
 use super::types::{EndReason as EndReasonT, PlaybackState as PlaybackStateT};
-use super::{normalize_position, Player};
+use super::core::{normalize_position, Player};
 
 impl Player {
     /// Apply one mpv event to the cached state.

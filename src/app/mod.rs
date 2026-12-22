@@ -32,6 +32,7 @@ mod subtitle;
 mod video;
 
 use chrome::DialogPurpose;
+use crate::settings::keys;
 
 /// Plain composition-root struct. `renderer` is declared before `player` so
 /// the render context is freed before the mpv handle (render.h requirement).
@@ -492,7 +493,7 @@ impl VidCraftApp {
     }
 
     fn step_volume(&mut self, direction: i32) {
-        let step = self.settings.int_setting("audio/volumeStep") as i32;
+        let step = self.settings.int_setting(keys::AUDIO_VOLUME_STEP) as i32;
         let volume = (self.player.volume() + direction * step).clamp(0, 100);
         let _ = self.player.set_volume(volume);
         self.settings.set("volume", volume);
@@ -659,16 +660,18 @@ impl VidCraftApp {
             ui,
             now,
             facts,
-            &mut self.player,
-            &self.settings,
-            &self.playlist.playlist,
-            &mut self.ui_state,
-            &mut self.input_flow,
-            self.control_panel_state.last_panel_rect(),
-            self.last_video_rect,
-            &mut self.storyboard.service,
-            &mut self.storyboard.hover_thumbnail,
-            &mut self.storyboard.overlay_thumbnail,
+            seek::SeekBarUi {
+                player: &mut self.player,
+                settings: &self.settings,
+                playlist: &self.playlist.playlist,
+                ui_state: &mut self.ui_state,
+                input_flow: &mut self.input_flow,
+                panel_rect: self.control_panel_state.last_panel_rect(),
+                last_video_rect: self.last_video_rect,
+                storyboard: &mut self.storyboard.service,
+                hover_thumbnail: &mut self.storyboard.hover_thumbnail,
+                overlay_thumbnail: &mut self.storyboard.overlay_thumbnail,
+            },
         );
         if let Some(index) = reload {
             self.play_playlist_index(index);
@@ -887,7 +890,7 @@ pub fn run(
         .with_min_inner_size(crate::ui::layout::MIN_WINDOW_SIZE)
         .with_inner_size([900.0, 600.0]);
     if let Some((position, size)) =
-        chrome::parse_geometry(settings.get("window/normalGeometry").unwrap_or(""))
+        chrome::parse_geometry(settings.get(keys::WINDOW_NORMAL_GEOMETRY).unwrap_or(""))
     {
         viewport = viewport.with_position(position).with_inner_size(size);
     }

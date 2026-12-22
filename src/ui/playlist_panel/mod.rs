@@ -298,12 +298,14 @@ pub fn playlist_panel(
                                         ui,
                                         playlist,
                                         state,
-                                        index,
-                                        cell_width,
-                                        height,
-                                        caption_deadline,
-                                        overlay_opacity,
-                                        current,
+                                        grid::CellLayout {
+                                            index,
+                                            width: cell_width,
+                                            height,
+                                            caption_deadline,
+                                            overlay_opacity,
+                                            current,
+                                        },
                                     ) else {
                                         continue;
                                     };

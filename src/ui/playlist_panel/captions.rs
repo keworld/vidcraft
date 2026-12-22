@@ -15,6 +15,15 @@ pub(super) const CAPTION_BUDGET: Duration = Duration::from_millis(2);
 /// Laid-out captions kept before the cache is dropped.
 const CAPTION_CACHE_LIMIT: usize = 2048;
 
+/// How one caption row is laid out.
+#[derive(Clone)]
+pub(super) struct CaptionStyle {
+    pub(super) font: egui::FontId,
+    pub(super) color: egui::Color32,
+    pub(super) max_width: f32,
+    pub(super) deadline: Instant,
+}
+
 impl PlaylistPanelState {
     /// Drop the caption cache if it piled up.
     pub(super) fn trim_captions(&mut self) {
@@ -25,17 +34,19 @@ impl PlaylistPanelState {
 
     /// Cached one-row caption for `key`, laid out only while before
     /// `deadline`; over budget it asks for the next frame instead.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn caption(
         &mut self,
         ctx: &egui::Context,
         key: (u64, u32, bool),
         text: &str,
-        font: egui::FontId,
-        color: egui::Color32,
-        max_width: f32,
-        deadline: Instant,
+        style: CaptionStyle,
     ) -> Option<Arc<egui::Galley>> {
+        let CaptionStyle {
+            font,
+            color,
+            max_width,
+            deadline,
+        } = style;
         if let Some(cached) = self.captions.get(&key) {
             return Some(cached.clone());
         }

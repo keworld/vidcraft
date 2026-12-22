@@ -7,7 +7,7 @@ use super::types::{
     validate_seek_relative, validate_speed, validate_volume, validate_zoom,
     PlaybackState as PlaybackStateT, Status as StatusT,
 };
-use super::Player;
+use super::core::Player;
 
 /// Port of buildLoadArgs (src/backend/LoadArgs.h): single source of truth for
 /// the mpv loadfile command.

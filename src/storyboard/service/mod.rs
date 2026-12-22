@@ -9,7 +9,7 @@
 //! (bounded GPU texture window and JPEG decode) and [`persist`] (cache
 //! checkpoint/restore); this module owns the scan lifecycle and the lookup.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 
 use super::cache::StoryboardCache;
 use super::generator::{GeneratedItem, KeyframeScanner, MAX_DECODE_THREADS};
@@ -17,11 +17,15 @@ use super::map::Layout;
 use super::types::Generation;
 
 mod buffer;
+mod core;
 mod persist;
 mod textures;
 
 use buffer::StoryboardBuffer;
+use core::Phase;
 use textures::TextureWindow;
+
+pub use core::StoryboardService;
 
 pub use persist::cleanup_legacy_cache;
 pub use textures::ThumbnailHit;
@@ -31,41 +35,6 @@ pub use textures::ThumbnailHit;
 const RESULT_BUDGET: usize = 64;
 /// Checkpoint after this many new keyframes (resume safety).
 const CHECKPOINT_FRAMES: usize = 64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    Scan,
-    /// Scan child stopped on purpose (a hover preview needs the single child);
-    /// the watermark allows resuming later.
-    Paused,
-    Done,
-}
-
-/// Storyboard service: the RAM hub, the scan child and the texture window.
-pub struct StoryboardService {
-    buffer: StoryboardBuffer,
-    scanner: Option<KeyframeScanner>,
-    results: Receiver<GeneratedItem>,
-    result_tx: Sender<GeneratedItem>,
-    next_generation: u64,
-    textures: TextureWindow,
-    cache: Option<StoryboardCache>,
-    /// Keyframes stored since the last cache checkpoint (resume safety).
-    pending_keyframes: Vec<u64>,
-    /// The keyframe scan reached EOF.
-    keyframes_complete: bool,
-    /// Everything before this PTS has been scanned (resume watermark).
-    scanned_to_ms: u64,
-    dirty: bool,
-    path: Option<String>,
-    /// Decoder threads for the ffmpeg child (Preferences; 1 = default).
-    threads: usize,
-    phase: Phase,
-    /// This instance owns the playing media: its cache entry is pinned so
-    /// eviction can never remove it while it is in use.
-    pin_active_media: bool,
-}
 
 impl Default for StoryboardService {
     fn default() -> Self {

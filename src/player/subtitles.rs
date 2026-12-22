@@ -4,7 +4,7 @@ use crate::subtitle::{self, SubtitlePrefs, SubtitleSource, SubtitleTrack};
 
 use super::mpv;
 use super::types::Status as StatusT;
-use super::Player;
+use super::core::Player;
 
 impl Player {
     fn track_count(&self) -> i64 {

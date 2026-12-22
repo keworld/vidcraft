@@ -1,22 +1,8 @@
 //! Global subtitle preferences and their mapping to mpv options.
 
-use crate::settings::Settings;
+use crate::settings::{keys, Settings};
 
 use super::languages::preferred_languages;
-
-// ----- settings keys ---------------------------------------------------------
-
-pub const KEY_LANGUAGES: &str = "subtitle/preferredLanguages";
-pub const KEY_FONT: &str = "subtitle/font";
-pub const KEY_FONT_SIZE: &str = "subtitle/fontSizePercent";
-pub const KEY_TEXT_COLOR: &str = "subtitle/textColor";
-pub const KEY_OUTLINE: &str = "subtitle/outlinePx";
-pub const KEY_OUTLINE_COLOR: &str = "subtitle/outlineColor";
-pub const KEY_BACKGROUND: &str = "subtitle/backgroundOpacity";
-pub const KEY_BOTTOM_MARGIN: &str = "subtitle/bottomMarginPercent";
-pub const KEY_FALLBACK_ENCODING: &str = "subtitle/fallbackEncoding";
-pub const KEY_SDH: &str = "subtitle/sdh";
-pub const KEY_ASS_OVERRIDE: &str = "subtitle/overrideAssStyle";
 
 /// Global subtitle preferences (persisted in Settings).
 #[derive(Debug, Clone, PartialEq)]
@@ -67,56 +53,56 @@ impl SubtitlePrefs {
     pub fn load(settings: &Settings) -> Self {
         let defaults = Self::default();
         Self {
-            languages: settings.get(KEY_LANGUAGES).unwrap_or(&defaults.languages).to_string(),
-            font: settings.get(KEY_FONT).unwrap_or(&defaults.font).to_string(),
+            languages: settings.get(keys::SUBTITLE_PREFERRED_LANGUAGES).unwrap_or(&defaults.languages).to_string(),
+            font: settings.get(keys::SUBTITLE_FONT).unwrap_or(&defaults.font).to_string(),
             font_size_percent: settings
-                .get_f64(KEY_FONT_SIZE)
+                .get_f64(keys::SUBTITLE_FONT_SIZE_PERCENT)
                 .map_or(defaults.font_size_percent, |v| v as f32)
                 .clamp(2.0, 12.0),
             text_color: settings
-                .get(KEY_TEXT_COLOR)
+                .get(keys::SUBTITLE_TEXT_COLOR)
                 .filter(|v| parse_hex_rgb(v).is_some())
                 .unwrap_or(&defaults.text_color)
                 .to_string(),
             outline_px: settings
-                .get_f64(KEY_OUTLINE)
+                .get_f64(keys::SUBTITLE_OUTLINE_PX)
                 .map_or(defaults.outline_px, |v| v as f32)
                 .clamp(0.0, 6.0),
             outline_color: settings
-                .get(KEY_OUTLINE_COLOR)
+                .get(keys::SUBTITLE_OUTLINE_COLOR)
                 .filter(|v| parse_hex_rgb(v).is_some())
                 .unwrap_or(&defaults.outline_color)
                 .to_string(),
             background_opacity: settings
-                .get_int(KEY_BACKGROUND)
+                .get_int(keys::SUBTITLE_BACKGROUND_OPACITY)
                 .map_or(defaults.background_opacity, |v| v.clamp(0, 100) as u8),
             bottom_margin_percent: settings
-                .get_f64(KEY_BOTTOM_MARGIN)
+                .get_f64(keys::SUBTITLE_BOTTOM_MARGIN_PERCENT)
                 .map_or(defaults.bottom_margin_percent, |v| v as f32)
                 .clamp(0.0, 40.0),
             fallback_encoding: settings
-                .get(KEY_FALLBACK_ENCODING)
+                .get(keys::SUBTITLE_FALLBACK_ENCODING)
                 .unwrap_or(&defaults.fallback_encoding)
                 .to_string(),
-            sdh: settings.get_bool(KEY_SDH).unwrap_or(defaults.sdh),
+            sdh: settings.get_bool(keys::SUBTITLE_SDH).unwrap_or(defaults.sdh),
             override_ass_style: settings
-                .get_bool(KEY_ASS_OVERRIDE)
+                .get_bool(keys::SUBTITLE_OVERRIDE_ASS_STYLE)
                 .unwrap_or(defaults.override_ass_style),
         }
     }
 
     pub fn save(&self, settings: &mut Settings) {
-        settings.set(KEY_LANGUAGES, &self.languages);
-        settings.set(KEY_FONT, &self.font);
-        settings.set(KEY_FONT_SIZE, self.font_size_percent);
-        settings.set(KEY_TEXT_COLOR, &self.text_color);
-        settings.set(KEY_OUTLINE, self.outline_px);
-        settings.set(KEY_OUTLINE_COLOR, &self.outline_color);
-        settings.set(KEY_BACKGROUND, self.background_opacity);
-        settings.set(KEY_BOTTOM_MARGIN, self.bottom_margin_percent);
-        settings.set(KEY_FALLBACK_ENCODING, &self.fallback_encoding);
-        settings.set(KEY_SDH, self.sdh);
-        settings.set(KEY_ASS_OVERRIDE, self.override_ass_style);
+        settings.set(keys::SUBTITLE_PREFERRED_LANGUAGES, &self.languages);
+        settings.set(keys::SUBTITLE_FONT, &self.font);
+        settings.set(keys::SUBTITLE_FONT_SIZE_PERCENT, self.font_size_percent);
+        settings.set(keys::SUBTITLE_TEXT_COLOR, &self.text_color);
+        settings.set(keys::SUBTITLE_OUTLINE_PX, self.outline_px);
+        settings.set(keys::SUBTITLE_OUTLINE_COLOR, &self.outline_color);
+        settings.set(keys::SUBTITLE_BACKGROUND_OPACITY, self.background_opacity);
+        settings.set(keys::SUBTITLE_BOTTOM_MARGIN_PERCENT, self.bottom_margin_percent);
+        settings.set(keys::SUBTITLE_FALLBACK_ENCODING, &self.fallback_encoding);
+        settings.set(keys::SUBTITLE_SDH, self.sdh);
+        settings.set(keys::SUBTITLE_OVERRIDE_ASS_STYLE, self.override_ass_style);
     }
 
     /// Preferred languages as a normalized list.

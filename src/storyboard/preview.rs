@@ -128,7 +128,7 @@ impl HoverPreview {
             self.stop(main, preview);
             return None;
         }
-        let item = target.unwrap();
+        let item = target?;
         // Start (or keep) the slideshow for this item.
         let needs_start = match &self.active {
             Some(active) => active.path != item.path,

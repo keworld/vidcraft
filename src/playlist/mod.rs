@@ -182,8 +182,10 @@ impl Playlist {
             self.paths.insert(absolute_path(&item.path));
             self.items.insert(row + offset, item);
         }
-        if self.current_index.is_some_and(|current| current >= row) {
-            self.set_current_index_internal(Some(self.current_index.unwrap() + inserted));
+        if let Some(current) = self.current_index {
+            if current >= row {
+                self.set_current_index_internal(Some(current + inserted));
+            }
         }
         self.bump_revision();
         true

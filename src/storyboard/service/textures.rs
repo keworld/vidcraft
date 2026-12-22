@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use egui::TextureHandle;
 
-use super::{Phase, StoryboardService};
+use super::core::{Phase, StoryboardService};
 
 /// GPU textures kept alive (LRU). The JPEG bytes stay in RAM; only the
 /// uploaded textures are bounded.

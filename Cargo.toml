@@ -1,8 +1,8 @@
 [package]
 name = "vidcraft"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2021"
-description = "VidCraft: Qt6 + libmpv desktop video player, ported to Rust (egui/eframe)"
+description = "VidCraft: desktop video player (Rust, egui/eframe, libmpv)"
 
 [dependencies]
 eframe = { version = "0.36", features = ["glow"] }

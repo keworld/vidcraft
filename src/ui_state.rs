@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::settings::Settings;
+use crate::settings::{keys, Settings};
 
 /// Type of one registry item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,11 +131,11 @@ pub const ITEMS: &[UiItem] = &[
     bool_item(FULLSCREEN, false, "ui/fullscreen"),
     bool_item(ALWAYS_ON_TOP, false, "ui/alwaysOnTop"),
     bool_item(PANSCAN, false, "view/panscan"),
-    text_item(CONTROL_PANEL_PLACEMENT, "auto", "controls/placement"),
-    bool_item(CONTROL_PANEL_ADVANCED, false, "controls/advancedVisible"),
-    bool_item(SHOW_REMAINING, true, "controls/showRemaining"),
-    int_item(REPEAT_MODE, "0", "playlist/repeatMode"),
-    bool_item(SHUFFLE, false, "playlist/shuffle"),
+    text_item(CONTROL_PANEL_PLACEMENT, "auto", keys::CONTROLS_PLACEMENT),
+    bool_item(CONTROL_PANEL_ADVANCED, false, keys::CONTROLS_ADVANCED_VISIBLE),
+    bool_item(SHOW_REMAINING, true, keys::CONTROLS_SHOW_REMAINING),
+    int_item(REPEAT_MODE, "0", keys::PLAYLIST_REPEAT_MODE),
+    bool_item(SHUFFLE, false, keys::PLAYLIST_SHUFFLE),
     int_item(VOLUME, "100", "volume"),
     bool_item(MUTE, false, "mute"),
     UiItem {
@@ -144,13 +144,13 @@ pub const ITEMS: &[UiItem] = &[
         default: "1.0",
         key: "speed",
     },
-    bool_item(STOP_AFTER_CURRENT, false, "playlist/stopAfterCurrent"),
+    bool_item(STOP_AFTER_CURRENT, false, keys::PLAYLIST_STOP_AFTER_CURRENT),
     // (-1, -1) means unset: the overlay uses its default position.
     UiItem {
         id: PANEL_POSITION,
         kind: UiKind::Point,
         default: "-1,-1",
-        key: "controls/overlayPos",
+        key: keys::CONTROLS_OVERLAY_POS,
     },
 ];
 

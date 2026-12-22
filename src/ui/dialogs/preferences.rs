@@ -4,6 +4,7 @@ use crate::settings::Settings;
 use crate::subtitle::SubtitlePrefs;
 
 use super::{centered, DialogOutcome, DialogsState};
+use crate::settings::keys;
 
 /// Preferences draft, edited until OK.
 #[derive(Debug, Clone)]
@@ -26,17 +27,17 @@ impl PreferencesDraft {
         Self {
             default_speed: format!(
                 "{:.2}",
-                settings.f64_setting("playback/defaultSpeed")
+                settings.f64_setting(keys::PLAYBACK_DEFAULT_SPEED)
             ),
-            seek_step: settings.int_setting("playback/seekStep") as i32,
+            seek_step: settings.int_setting(keys::PLAYBACK_SEEK_STEP) as i32,
             multi_instance: settings.bool_setting("multiInstance"),
-            storyboard_enabled: settings.bool_setting("storyboard/enabled"),
+            storyboard_enabled: settings.bool_setting(keys::STORYBOARD_ENABLED),
             storyboard_threads: settings
-                .int_setting("storyboard/threads")
+                .int_setting(keys::STORYBOARD_THREADS)
                 .clamp(1, crate::storyboard::generator::MAX_DECODE_THREADS as i64)
                 as i32,
             show_previews: settings
-                .bool_setting("fileDialog/showPreviews"),
+                .bool_setting(keys::FILE_DIALOG_SHOW_PREVIEWS),
             resume_enabled: settings
                 .get_bool(crate::resume::ENABLED_KEY)
                 .unwrap_or(true),
@@ -294,14 +295,14 @@ pub(super) fn show_preferences(
                     state.preferences = Some(draft);
                 } else {
                     settings.set("multiInstance", draft.multi_instance);
-                    settings.set("playback/defaultSpeed", speed);
-                    settings.set("playback/seekStep", draft.seek_step);
+                    settings.set(keys::PLAYBACK_DEFAULT_SPEED, speed);
+                    settings.set(keys::PLAYBACK_SEEK_STEP, draft.seek_step);
                     let previous_threads =
-                        settings.int_setting("storyboard/threads");
+                        settings.int_setting(keys::STORYBOARD_THREADS);
                     let previous_storyboard_enabled =
-                        settings.bool_setting("storyboard/enabled");
-                    settings.set("storyboard/enabled", draft.storyboard_enabled);
-                    settings.set("storyboard/threads", draft.storyboard_threads);
+                        settings.bool_setting(keys::STORYBOARD_ENABLED);
+                    settings.set(keys::STORYBOARD_ENABLED, draft.storyboard_enabled);
+                    settings.set(keys::STORYBOARD_THREADS, draft.storyboard_threads);
                     if i64::from(draft.storyboard_threads) != previous_threads {
                         outcome.storyboard_threads = Some(draft.storyboard_threads as usize);
                     }
@@ -313,7 +314,7 @@ pub(super) fn show_preferences(
                         crate::resume::clear_all(settings);
                         outcome.resume_history_cleared = true;
                     }
-                    settings.set("fileDialog/showPreviews", draft.show_previews);
+                    settings.set(keys::FILE_DIALOG_SHOW_PREVIEWS, draft.show_previews);
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
                     draft.subtitle.save(settings);
