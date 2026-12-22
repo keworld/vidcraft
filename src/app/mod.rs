@@ -817,7 +817,15 @@ impl VidCraftApp {
             .mpris
             .as_mut()
             .is_some_and(|mpris| mpris.art_needed(&state));
-        let art = if art_needed {
+        // The title changes as soon as the playlist switches, but the
+        // storyboard only follows on FILE_LOADED: taking its first keyframe
+        // now would publish the previous video's image for the new track.
+        let media_ready = self
+            .playlist
+            .playlist
+            .current_item()
+            .is_some_and(|item| self.storyboard.service.is_current_media(&item.path));
+        let art = if art_needed && media_ready {
             self.storyboard.service.artwork_jpeg()
         } else {
             None
