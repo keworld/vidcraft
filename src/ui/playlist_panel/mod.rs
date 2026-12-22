@@ -39,7 +39,6 @@ pub enum PlaylistRequest {
 }
 
 /// View-local state of the panel (kept across frames by the app).
-#[derive(Debug)]
 pub struct PlaylistPanelState {
     pub filter: String,
     pub selected: Option<usize>,
@@ -66,8 +65,23 @@ pub struct PlaylistPanelState {
     pub hovered: Option<HoveredItem>,
     /// Draw decorative film perforations over the item previews.
     pub filmstrip: bool,
+    /// Filmstrip overlay textures by physical pixel size (one shape per cell).
+    filmstrip_textures: std::collections::HashMap<(u32, u32), egui::TextureHandle>,
     /// Keyframe animation to draw over one item (set by the app).
     pub hover_image: Option<HoverImage>,
+}
+
+impl std::fmt::Debug for PlaylistPanelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaylistPanelState")
+            .field("filter", &self.filter)
+            .field("selected", &self.selected)
+            .field("collapsed", &self.collapsed)
+            .field("preview_width", &self.preview_width)
+            .field("hovered", &self.hovered)
+            .field("filmstrip", &self.filmstrip)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Label of the repeat button (Off / Playlist / Current, as the source).

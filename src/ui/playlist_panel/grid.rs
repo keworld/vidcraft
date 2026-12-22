@@ -25,6 +25,34 @@ pub(super) const IMAGE_ASPECT: f32 = 16.0 / 9.0;
 pub(super) const PREVIEW_TEXTURES: usize = 64;
 
 impl PlaylistPanelState {
+    /// Cached filmstrip overlay texture for a thumbnail of `size` (physical
+    /// pixels key, so a resize or a HiDPI change just makes a new one).
+    pub(super) fn filmstrip_texture(
+        &mut self,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) -> egui::TextureHandle {
+        let pixels_per_point = ctx.pixels_per_point();
+        let key = (
+            (size.x * pixels_per_point).round().max(1.0) as u32,
+            (size.y * pixels_per_point).round().max(1.0) as u32,
+        );
+        if self.filmstrip_textures.len() > 8 {
+            // Cell sizes change together; a few entries are plenty.
+            self.filmstrip_textures.clear();
+        }
+        self.filmstrip_textures
+            .entry(key)
+            .or_insert_with(|| {
+                ctx.load_texture(
+                    format!("playlist-filmstrip-{}x{}", key.0, key.1),
+                    filmstrip_image(size, pixels_per_point),
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .clone()
+    }
+
     /// Restore the persisted preview width at startup.
     pub fn with_preview_width(width: Option<f32>) -> Self {
         Self {
@@ -71,6 +99,7 @@ impl Default for PlaylistPanelState {
             hovered: None,
             hover_image: None,
             filmstrip: false,
+            filmstrip_textures: std::collections::HashMap::new(),
         }
     }
 }
@@ -195,44 +224,78 @@ pub(super) fn hole_offsets(height: f32, hole_height: f32, pitch: f32) -> Vec<f32
         .collect()
 }
 
-/// Decorative film perforations over a thumbnail: the standard hole shape
-/// and pitch on both edges, with a dark film base behind them.
-pub(super) fn draw_filmstrip(painter: &egui::Painter, rect: egui::Rect) {
-    let Some(geometry) = film_geometry(rect.width()) else {
-        return;
+/// Filmstrip overlay texture for a thumbnail of `size`: the standard
+/// perforations rasterized once, then drawn as one quad per cell.
+fn filmstrip_image(size: egui::Vec2, pixels_per_point: f32) -> egui::ColorImage {
+    let width = ((size.x * pixels_per_point).round() as usize).max(1);
+    let height = ((size.y * pixels_per_point).round() as usize).max(1);
+    let mut image = egui::ColorImage::filled([width, height], egui::Color32::TRANSPARENT);
+    let Some(geometry) = film_geometry(size.x) else {
+        return image;
     };
-    let painter = painter.with_clip_rect(rect);
+    let strip = geometry.strip * pixels_per_point;
+    let hole = geometry.hole * pixels_per_point;
+    let radius = hole.y * 0.2;
+    let offsets = hole_offsets(size.y, geometry.hole.y, geometry.pitch);
     let base = egui::Color32::from_black_alpha(140);
     let hole_color = egui::Color32::from_white_alpha(210);
-    // A rounded rectangle, not a stadium: the corners are a fifth of the
-    // hole height.
-    let radius = geometry.hole.y * 0.2;
-    let offsets = hole_offsets(rect.height(), geometry.hole.y, geometry.pitch);
     for left in [true, false] {
-        let strip_x = if left {
-            rect.left()
-        } else {
-            rect.right() - geometry.strip
-        };
-        painter.rect_filled(
+        let strip_x = if left { 0.0 } else { width as f32 - strip };
+        fill_rounded(
+            &mut image,
             egui::Rect::from_min_size(
-                egui::pos2(strip_x, rect.top()),
-                egui::vec2(geometry.strip, rect.height()),
+                egui::pos2(strip_x, 0.0),
+                egui::vec2(strip, height as f32),
             ),
             0.0,
             base,
         );
-        // The hole sits in the middle of its band, equal margins each side.
-        let hole_x = strip_x + (geometry.strip - geometry.hole.x) / 2.0;
+        let hole_x = strip_x + (strip - hole.x) / 2.0;
         for offset in &offsets {
-            painter.rect_filled(
+            fill_rounded(
+                &mut image,
                 egui::Rect::from_min_size(
-                    egui::pos2(hole_x, rect.top() + offset),
-                    geometry.hole,
+                    egui::pos2(hole_x, offset * pixels_per_point),
+                    hole,
                 ),
                 radius,
                 hole_color,
             );
+        }
+    }
+    image
+}
+
+/// Fill a rounded rectangle (pixel coordinates) into the image.
+fn fill_rounded(
+    image: &mut egui::ColorImage,
+    rect: egui::Rect,
+    radius: f32,
+    color: egui::Color32,
+) {
+    let width = image.size[0];
+    let height = image.size[1];
+    let radius = radius
+        .max(0.0)
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0);
+    let x0 = rect.left().max(0.0) as usize;
+    let y0 = rect.top().max(0.0) as usize;
+    let x1 = (rect.right().ceil() as usize).min(width);
+    let y1 = (rect.bottom().ceil() as usize).min(height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            if px < rect.left() || px > rect.right() || py < rect.top() || py > rect.bottom() {
+                continue;
+            }
+            let qx = px.clamp(rect.left() + radius, rect.right() - radius);
+            let qy = py.clamp(rect.top() + radius, rect.bottom() - radius);
+            let (dx, dy) = (px - qx, py - qy);
+            if dx * dx + dy * dy <= radius * radius {
+                image.pixels[y * width + x] = color;
+            }
         }
     }
 }
@@ -362,7 +425,14 @@ pub(super) fn draw_cell(
     // Always the cell's image area: the fitted rect of the static preview and
     // of the hover slideshow can differ by a pixel, which made the strip jump.
     if state.filmstrip && has_image {
-        draw_filmstrip(ui.painter(), image_rect.shrink(2.0));
+        let overlay_rect = image_rect.shrink(2.0);
+        let texture = state.filmstrip_texture(ui.ctx(), overlay_rect.size());
+        ui.painter().image(
+            texture.id(),
+            overlay_rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
     }
     let color = if current == Some(index) {
         ui.visuals().selection.bg_fill
