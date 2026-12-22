@@ -292,7 +292,7 @@ pub(super) fn draw_cell(
         rect.min,
         egui::vec2(rect.width(), image_height(cell_width)),
     );
-    let mut painted_image = None;
+    let mut has_image = false;
     let texture_started = Instant::now();
     let texture = state
         .textures
@@ -304,7 +304,7 @@ pub(super) fn draw_cell(
                 image_rect.shrink(2.0),
                 texture.size_vec2(),
             );
-            painted_image = Some(fitted);
+            has_image = true;
             ui.painter().image(
                 texture.id(),
                 fitted,
@@ -346,7 +346,7 @@ pub(super) fn draw_cell(
                 image_rect.shrink(2.0),
                 image.texture.size_vec2(),
             );
-            painted_image = Some(fitted);
+            has_image = true;
             ui.painter().image(
                 image.texture.id(),
                 fitted,
@@ -359,10 +359,10 @@ pub(super) fn draw_cell(
         }
     }
     // Decorative film perforations on top of whichever preview is shown.
-    if state.filmstrip {
-        if let Some(rect) = painted_image {
-            draw_filmstrip(ui.painter(), rect);
-        }
+    // Always the cell's image area: the fitted rect of the static preview and
+    // of the hover slideshow can differ by a pixel, which made the strip jump.
+    if state.filmstrip && has_image {
+        draw_filmstrip(ui.painter(), image_rect.shrink(2.0));
     }
     let color = if current == Some(index) {
         ui.visuals().selection.bg_fill
