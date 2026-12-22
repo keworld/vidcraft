@@ -137,10 +137,7 @@ pub(crate) fn frame(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe
             app.checkables.fullscreen,
         );
         let hide_timeout = Duration::from_millis(
-            app.settings
-                .get_int("controls/hideTimeoutMs")
-                .unwrap_or(5000)
-                .max(0) as u64,
+            app.settings.int_setting("controls/hideTimeoutMs").max(0) as u64,
         );
         let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
         let panel_rect = app.control_panel_state.last_panel_rect();
@@ -238,10 +235,7 @@ pub(crate) fn frame(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe
 
         // The panel background for this frame: opaque when stacked, the
         // configured alpha when overlaying. Shared with the center indicator.
-        let panel_opacity = app
-            .settings
-            .get_f64("controls/overlayOpacity")
-            .unwrap_or(0.85) as f32;
+        let panel_opacity = app.settings.f64_setting("controls/overlayOpacity") as f32;
         let panel_background = control_panel::panel_background(
             app.chrome.tokens.chrome,
             mode,
@@ -253,10 +247,7 @@ pub(crate) fn frame(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe
         );
         let mut control_rect = egui::Rect::NOTHING;
         if !minimal && mode == PlacementMode::Stacked && !decision.hidden {
-            let advanced_visible = app
-                .settings
-                .get_bool("controls/advancedVisible")
-                .unwrap_or(false);
+            let advanced_visible = app.settings.bool_setting("controls/advancedVisible");
             let background = panel_background;
             // No panel frame or separator: the panel must be exactly the
             // content frame the overlay also draws, so switching placements
@@ -319,10 +310,7 @@ pub(crate) fn frame(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe
             let overlay_start = Instant::now();
             let window_rect = ui.ctx().content_rect();
             let offset = egui::vec2(video_rect.min.x, -(window_rect.max.y - video_rect.max.y));
-            let advanced_visible = app
-                .settings
-                .get_bool("controls/advancedVisible")
-                .unwrap_or(false);
+            let advanced_visible = app.settings.bool_setting("controls/advancedVisible");
             let background = panel_background;
             let area = egui::Area::new(egui::Id::new("control-panel-overlay"))
                 .order(egui::Order::Middle)

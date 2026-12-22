@@ -32,13 +32,11 @@ impl PreferencesDraft {
             multi_instance: settings.bool_setting("multiInstance"),
             storyboard_enabled: settings.bool_setting("storyboard/enabled"),
             storyboard_threads: settings
-                .get_int("storyboard/threads")
-                .unwrap_or(1)
+                .int_setting("storyboard/threads")
                 .clamp(1, crate::storyboard::generator::MAX_DECODE_THREADS as i64)
                 as i32,
             show_previews: settings
-                .get_bool("fileDialog/showPreviews")
-                .unwrap_or(true),
+                .bool_setting("fileDialog/showPreviews"),
             resume_enabled: settings
                 .get_bool(crate::resume::ENABLED_KEY)
                 .unwrap_or(true),

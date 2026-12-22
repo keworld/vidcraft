@@ -88,10 +88,7 @@ impl SeekController {
         seek_bar::SeekBarConfig {
             wheel_step: settings.f64_setting("playback/seekStep"),
             drag_throttle: Duration::from_millis(
-                settings
-                    .get_int("playback/seekThrottleMs")
-                    .unwrap_or(0)
-                    .max(0) as u64,
+                settings.int_setting("playback/seekThrottleMs").max(0) as u64,
             ),
             ..seek_bar::SeekBarConfig::default()
         }

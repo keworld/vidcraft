@@ -38,7 +38,7 @@ impl StoryboardController {
         // only disable the cache, never playback.
         let mut service = StoryboardService::new();
         service.set_cache(crate::storyboard::cache::StoryboardCache::open_default());
-        let threads = settings.get_int("storyboard/threads").unwrap_or(1).max(1) as usize;
+        let threads = settings.int_setting("storyboard/threads").max(1) as usize;
         service.set_threads(threads);
         // The playing media's cache entry is pinned: eviction can never
         // remove it while it is in use.

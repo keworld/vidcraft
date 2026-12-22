@@ -295,7 +295,7 @@ impl PlaylistController {
                 &mut self.playlist,
                 &mut self.order,
                 &mut self.panel,
-                settings.get_f64("controls/overlayOpacity").unwrap_or(0.85) as f32,
+                settings.f64_setting("controls/overlayOpacity") as f32,
             );
             for request in requests {
                 match request {
@@ -338,7 +338,7 @@ impl PlaylistController {
         tokens: &Tokens,
         settings: &Settings,
     ) {
-        let opacity = settings.get_f64("controls/overlayOpacity").unwrap_or(0.85) as f32;
+        let opacity = settings.f64_setting("controls/overlayOpacity") as f32;
         let background =
             control_panel::panel_background(tokens.chrome, PlacementMode::Overlay, opacity);
         let size = 26.0;
