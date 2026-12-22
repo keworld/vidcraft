@@ -188,21 +188,28 @@ impl StoryboardService {
     /// on-demand texture upload. Never decodes and never reads the cache.
     pub fn lookup(&mut self, ctx: &egui::Context, time_s: f64) -> Option<ThumbnailHit> {
         let _layout = self.buffer.layout()?;
-        let target_ms = (time_s.max(0.0) * 1000.0).round() as u64;
-        // While the scan runs, do not chase its moving frontier: positions
-        // beyond the watermark have no known nearest keyframe yet, and the
-        // last scanned one would keep changing under a still cursor. Show no
-        // image there (the tooltip stays at the cursor time) until the scan
-        // reaches it.
-        if self.phase == Phase::Scan && !self.keyframes_complete && target_ms > self.scanned_to_ms {
+        if !self.can_preview(time_s) {
             return None;
         }
+        let target_ms = (time_s.max(0.0) * 1000.0).round() as u64;
         let pts_ms = self.buffer.nearest_keyframe(target_ms)?;
         let texture = self.texture_for_keyframe(ctx, pts_ms)?;
         Some(ThumbnailHit {
             time: pts_ms as f64 / 1000.0,
             texture,
         })
+    }
+
+    /// Whether a preview can be shown for this time: the grid exists and
+    /// the scan frontier has passed it. While the scan runs, positions
+    /// beyond the watermark have no known nearest keyframe yet, and the last
+    /// scanned one would keep changing under a still cursor.
+    pub fn can_preview(&self, time_s: f64) -> bool {
+        if self.buffer.layout().is_none() {
+            return false;
+        }
+        let target_ms = (time_s.max(0.0) * 1000.0).round() as u64;
+        !(self.phase == Phase::Scan && !self.keyframes_complete && target_ms > self.scanned_to_ms)
     }
 
     pub(super) fn texture_for_keyframe(

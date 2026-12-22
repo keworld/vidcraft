@@ -155,12 +155,14 @@ fn lookup_does_not_chase_the_moving_scan_frontier() {
     service.scanned_to_ms = 5_000;
     let ctx = ctx();
     // Behind the frontier the answer is already stable.
+    assert!(service.can_preview(3.0));
     assert_eq!(
         lookup_frame(&ctx, &mut service, 3.0).map(|hit| hit.time),
         Some(5.0)
     );
     // Ahead of it: no image while the scan is still moving (the tooltip
     // keeps the cursor time instead of following the frontier).
+    assert!(!service.can_preview(20.0));
     assert!(lookup_frame(&ctx, &mut service, 20.0).is_none());
     // The frontier advancing must not change the answer for a still cursor.
     service
@@ -537,3 +539,4 @@ fn keyframe_decode_is_pipelined_one_frame() {
     // Cached afterwards.
     assert!(lookup(&mut service).is_some());
 }
+

@@ -262,11 +262,20 @@ impl SeekController {
         } else {
             None
         };
-        *hover_thumbnail = if storyboard_enabled {
-            hover_time.and_then(|time| storyboard.lookup(ui.ctx(), time))
+        if storyboard_enabled {
+            match hover_time {
+                Some(time) if storyboard.can_preview(time) => {
+                    // A pending decode is exactly one frame behind: keep the
+                    // previous image instead of blinking it off.
+                    if let Some(hit) = storyboard.lookup(ui.ctx(), time) {
+                        *hover_thumbnail = Some(hit);
+                    }
+                }
+                _ => *hover_thumbnail = None,
+            }
         } else {
-            None
-        };
+            *hover_thumbnail = None;
+        }
         // WYSIWYG: the hit time is exactly where a click will seek, so it is
         // always the current image.
         let tooltip_image = hover_thumbnail.as_ref().map(|hit| seek_bar::TooltipImage {
