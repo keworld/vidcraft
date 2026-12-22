@@ -1,0 +1,272 @@
+//! MPRIS server: VidCraft as a media player that desktop controls can drive
+//! (Cinnamon/KDE sound applets, media keys, Bluetooth headsets, playerctl).
+//!
+//! `mpris-server` is async, so it runs on its own thread with an async-io
+//! executor. The UI thread only exchanges messages: state goes out through an
+//! async channel, commands come back through a std channel.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use mpris_server::{
+    zbus, LoopStatus as MprisLoop, Metadata, PlaybackStatus, Player, Time, Volume,
+};
+
+/// Playback state as MPRIS sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Playback {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// Loop mode as MPRIS sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Loop {
+    #[default]
+    None,
+    Track,
+    Playlist,
+}
+
+/// Snapshot of what the UI is playing, published when it changes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NowPlaying {
+    pub title: String,
+    pub playback: Playback,
+    /// Media duration in seconds, when known.
+    pub length: Option<f64>,
+    /// 0..=1, as MPRIS expects.
+    pub volume: f64,
+    pub loop_status: Loop,
+    pub shuffle: bool,
+}
+
+/// A command sent by a desktop media control.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Command {
+    Play,
+    Pause,
+    PlayPause,
+    Stop,
+    Next,
+    Previous,
+    /// Relative seek in seconds.
+    Seek(f64),
+    /// Absolute position in seconds.
+    SetPosition(f64),
+    /// 0..=1.
+    SetVolume(f64),
+    SetLoop(Loop),
+    SetShuffle(bool),
+    Raise,
+    Quit,
+}
+
+/// UI-side handle of the MPRIS server.
+pub struct Mpris {
+    updates: async_channel::Sender<Update>,
+    commands: Receiver<Command>,
+    /// Last published snapshot: identical states are not re-sent.
+    published: Option<NowPlaying>,
+    /// Last position sent to MPRIS (it is throttled, not a property change).
+    position: f64,
+}
+
+enum Update {
+    State(NowPlaying),
+    Position(f64),
+    Seeked(f64),
+}
+
+/// Position updates are throttled: MPRIS clients poll `Position`, it has no
+/// change signal, so a coarse update is enough and D-Bus stays quiet.
+const POSITION_STEP: f64 = 0.25;
+
+impl Mpris {
+    /// Start the MPRIS server thread. `None` only when the thread cannot be
+    /// spawned; a missing D-Bus session disables the server with a log line.
+    pub fn start() -> Option<Self> {
+        let (updates, update_rx) = async_channel::unbounded();
+        let (command_tx, commands) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("mpris".into())
+            .spawn(move || {
+                if let Err(error) = serve(update_rx, command_tx) {
+                    eprintln!("vidcraft: MPRIS disabled: {error}");
+                }
+            })
+            .ok()?;
+        Some(Self {
+            updates,
+            commands,
+            published: None,
+            position: f64::NEG_INFINITY,
+        })
+    }
+
+    /// Publish the current state; unchanged snapshots are dropped.
+    pub fn publish(&mut self, state: NowPlaying) {
+        if self.published.as_ref() == Some(&state) {
+            return;
+        }
+        self.published = Some(state.clone());
+        let _ = self.updates.try_send(Update::State(state));
+    }
+
+    /// Keep MPRIS's `Position` roughly current (throttled).
+    pub fn position(&mut self, position: f64) {
+        if (position - self.position).abs() < POSITION_STEP {
+            return;
+        }
+        self.position = position;
+        let _ = self.updates.try_send(Update::Position(position));
+    }
+
+    /// Tell MPRIS that the player seeked to `position` seconds.
+    pub fn seeked(&self, position: f64) {
+        let _ = self.updates.try_send(Update::Seeked(position));
+    }
+
+    /// Commands received since the last call.
+    pub fn drain(&mut self) -> Vec<Command> {
+        self.commands.try_iter().collect()
+    }
+}
+
+/// Server thread: build the player, wire its callbacks and run its D-Bus
+/// service while applying UI updates.
+fn serve(
+    updates: async_channel::Receiver<Update>,
+    commands: Sender<Command>,
+) -> zbus::Result<()> {
+    async_io::block_on(async move {
+        let player = Player::builder("vidcraft")
+            .identity("VidCraft")
+            .desktop_entry("vidcraft")
+            .can_quit(true)
+            .can_raise(true)
+            .can_play(true)
+            .can_pause(true)
+            .can_seek(true)
+            .can_go_next(true)
+            .can_go_previous(true)
+            .build()
+            .await?;
+        connect(&player, &commands);
+        let run = player.run();
+        let pump = async {
+            while let Ok(update) = updates.recv().await {
+                match update {
+                    Update::State(state) => apply(&player, &state).await,
+                    Update::Position(position) => player.set_position(time(position)),
+                    Update::Seeked(position) => {
+                        player.set_position(time(position));
+                        let _ = player.seeked(time(position)).await;
+                    }
+                }
+            }
+        };
+        futures_lite::future::or(run, pump).await;
+        Ok::<(), zbus::Error>(())
+    })
+}
+
+/// Route the player's method calls and property setters to the UI thread.
+fn connect(player: &Player, commands: &Sender<Command>) {
+    macro_rules! connect {
+        ($method:ident, $command:expr) => {{
+            let tx = commands.clone();
+            player.$method(move |_| {
+                let _ = tx.send($command);
+            });
+        }};
+    }
+    connect!(connect_play, Command::Play);
+    connect!(connect_pause, Command::Pause);
+    connect!(connect_play_pause, Command::PlayPause);
+    connect!(connect_stop, Command::Stop);
+    connect!(connect_next, Command::Next);
+    connect!(connect_previous, Command::Previous);
+    connect!(connect_raise, Command::Raise);
+    connect!(connect_quit, Command::Quit);
+    {
+        let tx = commands.clone();
+        player.connect_seek(move |_, offset| {
+            let _ = tx.send(Command::Seek(micros_to_secs(offset)));
+        });
+    }
+    {
+        let tx = commands.clone();
+        player.connect_set_position(move |_, _track, position| {
+            let _ = tx.send(Command::SetPosition(micros_to_secs(position)));
+        });
+    }
+    {
+        let tx = commands.clone();
+        player.connect_set_volume(move |_, volume: Volume| {
+            let _ = tx.send(Command::SetVolume(volume));
+        });
+    }
+    {
+        let tx = commands.clone();
+        player.connect_set_loop_status(move |_, status| {
+            let _ = tx.send(Command::SetLoop(match status {
+                MprisLoop::None => Loop::None,
+                MprisLoop::Track => Loop::Track,
+                MprisLoop::Playlist => Loop::Playlist,
+            }));
+        });
+    }
+    {
+        let tx = commands.clone();
+        player.connect_set_shuffle(move |_, shuffle| {
+            let _ = tx.send(Command::SetShuffle(shuffle));
+        });
+    }
+}
+
+/// Push one UI snapshot to the MPRIS properties.
+async fn apply(player: &Player, state: &NowPlaying) {
+    let _ = player.set_playback_status(playback_status(state.playback)).await;
+    let _ = player.set_loop_status(loop_status(state.loop_status)).await;
+    let _ = player.set_shuffle(state.shuffle).await;
+    let _ = player.set_volume(state.volume).await;
+    let mut metadata = Metadata::builder().title(state.title.clone());
+    if let Some(length) = state.length {
+        metadata = metadata.length(time(length));
+    }
+    let _ = player.set_metadata(metadata.build()).await;
+}
+
+/// Map the UI playback state to the MPRIS enum.
+pub fn playback_status(playback: Playback) -> PlaybackStatus {
+    match playback {
+        Playback::Stopped => PlaybackStatus::Stopped,
+        Playback::Playing => PlaybackStatus::Playing,
+        Playback::Paused => PlaybackStatus::Paused,
+    }
+}
+
+/// Map the UI loop mode to the MPRIS enum.
+pub fn loop_status(loop_status: Loop) -> MprisLoop {
+    match loop_status {
+        Loop::None => MprisLoop::None,
+        Loop::Track => MprisLoop::Track,
+        Loop::Playlist => MprisLoop::Playlist,
+    }
+}
+
+/// Seconds to MPRIS microsecond time, saturating instead of panicking.
+fn time(seconds: f64) -> Time {
+    let micros = (seconds * 1_000_000.0).clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+    Time::from_micros(micros)
+}
+
+fn micros_to_secs(time: Time) -> f64 {
+    time.as_micros() as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+#[path = "tests/mpris.rs"]
+mod tests;

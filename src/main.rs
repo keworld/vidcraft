@@ -13,6 +13,7 @@ mod fonts;
 mod input_flow;
 mod jobs;
 mod library;
+mod mpris;
 mod playlist;
 mod app;
 mod perf;

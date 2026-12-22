@@ -16,4 +16,8 @@ tiny-skia-path = "0.12"
 rusqlite = "0.44.0"
 md5 = "0.8.1"
 png = "0.18.1"
+mpris-server = "0.11.0"
+async-io = "2"
+async-channel = "2"
+futures-lite = "2"
 

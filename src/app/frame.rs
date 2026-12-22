@@ -155,6 +155,7 @@ impl Effects {
         app.seek
             .persist_resume(now, &mut app.settings, &app.player, &app.playlist.playlist);
         app.persist_ui_state(now);
+        app.pump_mpris(ui.ctx());
         let playlist_rows = app.playlist.playlist.len();
         if let Some(perf) = &mut app.perf {
             perf.end_frame(events_time, panels_time, playlist_rows);

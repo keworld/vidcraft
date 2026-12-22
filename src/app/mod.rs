@@ -66,6 +66,8 @@ pub struct VidCraftApp {
     /// Per-frame input normalization and focus/shortcut policy.
     input_flow: InputFlow,
     perf: Option<crate::perf::PerfRecorder>,
+    /// Desktop media controls (MPRIS over D-Bus), off if unavailable.
+    mpris: Option<crate::mpris::Mpris>,
     subtitle: subtitle::SubtitleController,
 }
 
@@ -137,6 +139,7 @@ impl VidCraftApp {
             control_panel_state: ControlPanelState::default(),
             input_flow: InputFlow::default(),
             perf: crate::perf::PerfRecorder::from_env(),
+            mpris: crate::mpris::Mpris::start(),
             subtitle,
         }
     }
@@ -797,6 +800,113 @@ impl VidCraftApp {
             // setting it (Ctrl+Shift+M toggles minimal mode).
             let value = crate::keymap::dispatch_value(&self.settings, &self.checkables, &id);
             crate::actions::dispatch(&id, &mut self.checkables, value);
+        }
+    }
+
+    // ----- desktop media controls (MPRIS) -------------------------------------
+
+    /// Apply commands from the desktop media controls and publish our state.
+    fn pump_mpris(&mut self, ctx: &egui::Context) {
+        let commands = self.mpris.as_mut().map(|mpris| mpris.drain()).unwrap_or_default();
+        for command in commands {
+            self.apply_mpris_command(command, ctx);
+        }
+        let state = self.now_playing();
+        let position = self.player.position();
+        if let Some(mpris) = &mut self.mpris {
+            mpris.publish(state);
+            mpris.position(position);
+        }
+    }
+
+    /// What MPRIS should show for the current media.
+    fn now_playing(&self) -> crate::mpris::NowPlaying {
+        use crate::mpris::{Loop, NowPlaying, Playback};
+
+        let title = self
+            .playlist
+            .playlist
+            .current_item()
+            .map(|item| {
+                if item.title.is_empty() {
+                    item.path.clone()
+                } else {
+                    item.title.clone()
+                }
+            })
+            .unwrap_or_default();
+        let playback = match self.player.state() {
+            PlaybackState::Playing => Playback::Playing,
+            PlaybackState::Paused => Playback::Paused,
+            _ => Playback::Stopped,
+        };
+        let loop_status = match self.playlist.order.repeat_mode() {
+            RepeatMode::One => Loop::Track,
+            RepeatMode::All => Loop::Playlist,
+            RepeatMode::Off => Loop::None,
+        };
+        let duration = self.player.duration();
+        NowPlaying {
+            title,
+            playback,
+            length: (duration.is_finite() && duration > 0.0).then_some(duration),
+            volume: self.player.volume() as f64 / 100.0,
+            loop_status,
+            shuffle: self.playlist.order.shuffle(),
+        }
+    }
+
+    /// One command from a desktop media control.
+    fn apply_mpris_command(&mut self, command: crate::mpris::Command, ctx: &egui::Context) {
+        use crate::mpris::{Command, Loop};
+
+        match command {
+            Command::Play => {
+                self.pending_autoplay = None;
+                let _ = self.player.play();
+            }
+            Command::Pause => {
+                let _ = self.player.pause();
+            }
+            Command::PlayPause => self.toggle_play_pause(),
+            Command::Stop => {
+                let _ = self.player.stop();
+            }
+            Command::Next => self.play_next(PlaybackEndReason::Manual),
+            Command::Previous => self.play_previous(),
+            Command::Seek(delta) => self.seek.seek_by(&self.player, delta),
+            Command::SetPosition(position) => {
+                self.seek_and_reload(position);
+                if let Some(mpris) = &self.mpris {
+                    mpris.seeked(position);
+                }
+            }
+            Command::SetVolume(volume) => {
+                let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as i32;
+                let _ = self.player.set_volume(volume);
+                self.settings.set("volume", volume);
+                let _ = self.settings.save();
+            }
+            Command::SetLoop(status) => {
+                let mode = match status {
+                    Loop::None => RepeatMode::Off,
+                    Loop::Track => RepeatMode::One,
+                    Loop::Playlist => RepeatMode::All,
+                };
+                self.checkables.repeat = mode;
+                self.playlist.order.set_repeat_mode(mode);
+                self.playlist.persist_order_settings(&mut self.settings);
+            }
+            Command::SetShuffle(shuffle) => {
+                self.checkables.shuffle = shuffle;
+                self.playlist.order.set_shuffle(shuffle);
+                self.playlist.persist_order_settings(&mut self.settings);
+            }
+            Command::Raise => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 
