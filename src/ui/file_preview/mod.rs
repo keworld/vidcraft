@@ -16,7 +16,7 @@
 mod cache;
 mod command;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -89,8 +89,10 @@ impl FilePreview {
 /// Bounded LRU of preview textures, filled from disk caches or by a
 /// background ffmpeg worker.
 pub struct ThumbnailCache {
-    entries: HashMap<PathBuf, TextureHandle>,
-    order: VecDeque<PathBuf>,
+    /// Texture plus its last-use stamp (higher = younger); the oldest stamp
+    /// is evicted only when the budget is exceeded.
+    entries: HashMap<PathBuf, (TextureHandle, u64)>,
+    clock: u64,
     capacity: usize,
     /// Files queued in the worker (one entry each).
     pending: HashSet<PathBuf>,
@@ -113,7 +115,7 @@ impl ThumbnailCache {
         let (_sender, results) = mpsc::channel();
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            clock: 0,
             capacity: capacity.max(1),
             pending: HashSet::new(),
             failed: HashSet::new(),
@@ -150,9 +152,10 @@ impl ThumbnailCache {
     /// requested from the worker (returns None until it is ready).
     pub fn texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
         self.collect_results(ctx);
-        if let Some(texture) = self.entries.get(path) {
+        if let Some((texture, stamp)) = self.entries.get_mut(path) {
             let texture = texture.clone();
-            self.touch(path);
+            self.clock += 1;
+            *stamp = self.clock;
             return Some(texture);
         }
         if self.pending.contains(path) || self.failed.contains(path) {
@@ -207,20 +210,19 @@ impl ThumbnailCache {
     }
 
     fn insert(&mut self, path: PathBuf, texture: TextureHandle) {
-        self.entries.insert(path.clone(), texture);
-        self.touch(&path);
-        while self.order.len() > self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            }
+        self.clock += 1;
+        self.entries.insert(path, (texture, self.clock));
+        while self.entries.len() > self.capacity {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
         }
-    }
-
-    fn touch(&mut self, path: &Path) {
-        if let Some(index) = self.order.iter().position(|entry| entry == path) {
-            self.order.remove(index);
-        }
-        self.order.push_back(path.to_path_buf());
     }
 }
 
