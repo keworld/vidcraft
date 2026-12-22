@@ -50,7 +50,10 @@ impl SeekHandoff {
 /// Borrowed collaborators of one seek-bar frame.
 pub(crate) struct SeekBarUi<'a> {
     pub(crate) player: &'a mut Player,
-    pub(crate) settings: &'a Settings,
+    /// Seek thresholds, resolved once by the frame snapshot.
+    pub(crate) config: seek_bar::SeekBarConfig,
+    /// Whether storyboard thumbnails are enabled this frame.
+    pub(crate) storyboard_enabled: bool,
     pub(crate) playlist: &'a Playlist,
     pub(crate) ui_state: &'a mut UiState,
     pub(crate) input_flow: &'a mut InputFlow,
@@ -215,7 +218,8 @@ impl SeekController {
     ) -> Option<usize> {
         let SeekBarUi {
             player,
-            settings,
+            config,
+            storyboard_enabled,
             playlist,
             ui_state,
             input_flow,
@@ -237,7 +241,6 @@ impl SeekController {
         } else {
             ""
         };
-        let config = self.seek_config(settings);
         // While dragging the thumb follows the pointer and engine updates are
         // ignored (spec C2); pending shortcuts show their target too.
         let display_position = self
@@ -250,7 +253,6 @@ impl SeekController {
         // Hover thumbnail for the position under the pointer, resolved before
         // the bar paints: the image drawn this frame matches this frame's
         // cursor (no one-frame lag) and a click commits exactly what is shown.
-        let storyboard_enabled = settings.bool_setting(keys::STORYBOARD_ENABLED);
         let hover_time = if enabled {
             self.seek_bar.track_rect().and_then(|rect| {
                 ui.input(|input| input.pointer.hover_pos())

@@ -655,14 +655,22 @@ impl VidCraftApp {
 
     /// Contents shared by the stacked panel and the overlay area: the seek bar
     /// above the transport row, then volume/mute handling.
-    fn control_panel_contents(&mut self, ui: &mut egui::Ui, now: Instant, facts: InputFacts) {
+    fn control_panel_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        now: Instant,
+        facts: InputFacts,
+        seek_config: crate::ui::seek_bar::SeekBarConfig,
+        storyboard_enabled: bool,
+    ) {
         let reload = self.seek.seek_bar_ui(
             ui,
             now,
             facts,
             seek::SeekBarUi {
                 player: &mut self.player,
-                settings: &self.settings,
+                config: seek_config,
+                storyboard_enabled,
                 playlist: &self.playlist.playlist,
                 ui_state: &mut self.ui_state,
                 input_flow: &mut self.input_flow,

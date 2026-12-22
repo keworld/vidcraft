@@ -21,6 +21,32 @@ struct FrameSnapshot {
     panel_opacity: f32,
     /// Horizontal space contract, computed once after the window bars.
     layout: crate::ui::layout::LayoutPlan,
+    /// Settings the draw phase needs, resolved once.
+    settings: FrameSettings,
+}
+
+/// Settings values read on every frame by the draw phase.
+#[derive(Clone, Copy)]
+struct FrameSettings {
+    autohide: bool,
+    hide_timeout: Duration,
+    advanced_visible: bool,
+    storyboard_enabled: bool,
+    seek: crate::ui::seek_bar::SeekBarConfig,
+}
+
+impl FrameSettings {
+    fn read(app: &VidCraftApp) -> Self {
+        Self {
+            autohide: app.settings.bool_setting(keys::CONTROLS_AUTOHIDE),
+            hide_timeout: Duration::from_millis(
+                app.settings.int_setting(keys::CONTROLS_HIDE_TIMEOUT_MS).max(0) as u64,
+            ),
+            advanced_visible: app.settings.bool_setting(keys::CONTROLS_ADVANCED_VISIBLE),
+            storyboard_enabled: app.settings.bool_setting(keys::STORYBOARD_ENABLED),
+            seek: app.seek.seek_config(&app.settings),
+        }
+    }
 }
 
 impl FrameSnapshot {
@@ -31,6 +57,7 @@ impl FrameSnapshot {
             picture: app.player.video_picture(),
             panel_opacity: app.settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32,
             layout: compute_layout(app, ui),
+            settings: FrameSettings::read(app),
         }
     }
 }
@@ -312,9 +339,10 @@ fn compute_layout(app: &VidCraftApp, ui: &mut egui::Ui) -> crate::ui::layout::La
 fn control_panel_decision(
     app: &mut VidCraftApp,
     ui: &mut egui::Ui,
-    now: Instant,
-    facts: InputFacts,
+    snapshot: &FrameSnapshot,
 ) -> (bool, PlacementMode, control_panel::ControlPanelDecision) {
+    let now = snapshot.now;
+    let facts = snapshot.facts;
     // Control panel placement: stacked reserves space in the layout;
     // overlay floats above the video and is drawn after the central panel.
     let minimal = app.checkables.minimal_mode;
@@ -325,11 +353,10 @@ fn control_panel_decision(
     // Fullscreen transiently forces autohide; the stored preference is
     // never written and applies again on exit.
     let autohide = control_panel::effective_autohide(
-        app.settings.bool_setting(keys::CONTROLS_AUTOHIDE),
+        snapshot.settings.autohide,
         app.checkables.fullscreen,
     );
-    let hide_timeout =
-        Duration::from_millis(app.settings.int_setting(keys::CONTROLS_HIDE_TIMEOUT_MS).max(0) as u64);
+    let hide_timeout = snapshot.settings.hide_timeout;
     let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
     let panel_rect = app.control_panel_state.last_panel_rect();
     let interaction_blocked = facts.pointer_down
@@ -361,8 +388,7 @@ fn draw_chrome(
     snapshot: &FrameSnapshot,
 ) -> ChromeLayout {
     let panels_start = Instant::now();
-    let (minimal, mode, decision) =
-        control_panel_decision(app, ui, snapshot.now, snapshot.facts);
+    let (minimal, mode, decision) = control_panel_decision(app, ui, snapshot);
     draw_playlist_dock(app, ui, snapshot);
     // The panel background for this frame: opaque when stacked, the
     // configured alpha when overlaying. Shared with the center indicator.
@@ -430,9 +456,12 @@ fn draw_playlist_dock(app: &mut VidCraftApp, ui: &mut egui::Ui, snapshot: &Frame
     } else {
         None
     };
-    let storyboard_enabled = app.settings.bool_setting(keys::STORYBOARD_ENABLED);
-    app.storyboard
-        .update_hover(ui.ctx(), snapshot.now, hovered, storyboard_enabled);
+    app.storyboard.update_hover(
+        ui.ctx(),
+        snapshot.now,
+        hovered,
+        snapshot.settings.storyboard_enabled,
+    );
 }
 
 /// The bottom (stacked) control panel; returns its rect.
@@ -448,7 +477,7 @@ fn draw_stacked_panel(
     if minimal || mode != PlacementMode::Stacked || hidden {
         return egui::Rect::NOTHING;
     }
-    let advanced_visible = app.settings.bool_setting(keys::CONTROLS_ADVANCED_VISIBLE);
+    let advanced_visible = snapshot.settings.advanced_visible;
     // No panel frame or separator: the panel must be exactly the
     // content frame the overlay also draws, so switching placements
     // moves nothing inside.
@@ -457,7 +486,13 @@ fn draw_stacked_panel(
         .show_separator_line(false)
         .show(ui, |ui| {
             control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                app.control_panel_contents(ui, snapshot.now, snapshot.facts);
+                app.control_panel_contents(
+                    ui,
+                    snapshot.now,
+                    snapshot.facts,
+                    snapshot.settings.seek,
+                    snapshot.settings.storyboard_enabled,
+                );
             });
         });
     // The panel's response rect is its outer content rect, which can
@@ -529,7 +564,7 @@ fn draw_overlay_panel(
         let overlay_start = Instant::now();
         let window_rect = ui.ctx().content_rect();
         let offset = egui::vec2(video.rect.min.x, -(window_rect.max.y - video.rect.max.y));
-        let advanced_visible = app.settings.bool_setting(keys::CONTROLS_ADVANCED_VISIBLE);
+        let advanced_visible = snapshot.settings.advanced_visible;
         let background = chrome.panel_background;
         let area = egui::Area::new(egui::Id::new("control-panel-overlay"))
             .order(egui::Order::Middle)
@@ -537,7 +572,13 @@ fn draw_overlay_panel(
             .show(ui.ctx(), |ui| {
                 ui.set_width(video.rect.width());
                 control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                    app.control_panel_contents(ui, snapshot.now, snapshot.facts);
+                    app.control_panel_contents(
+                        ui,
+                        snapshot.now,
+                        snapshot.facts,
+                        snapshot.settings.seek,
+                        snapshot.settings.storyboard_enabled,
+                    );
                 });
             });
         // The Area is anchored to the video and must stay inside it: the
