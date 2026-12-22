@@ -3,18 +3,43 @@
 //! stays the assembly, not the frame loop.
 //!
 //! One frame runs in phases: [`begin_frame`], [`update_subsystems`],
-//! [`draw_chrome`], [`draw_video`], [`draw_overlay_panel`],
-//! [`apply_video_input`], [`draw_menus`] and [`deferred_work`].
+//! [`draw_window_bars`], [`FrameSnapshot::read`], [`draw_chrome`],
+//! [`draw_video`], [`draw_overlay_panel`], [`apply_video_input`],
+//! [`draw_menus`] and [`deferred_work`]. The snapshot is everything the draw
+//! phase reads, captured once; drawing never re-reads the engine.
 
 use super::*;
 use crate::settings::keys;
+
+/// Everything the draw phase reads, captured once per frame.
+struct FrameSnapshot {
+    now: Instant,
+    facts: InputFacts,
+    /// Exact video picture geometry: one mpv read per frame.
+    picture: Option<crate::player::VideoPicture>,
+    /// `controls/overlayOpacity` resolved once for every panel.
+    panel_opacity: f32,
+    /// Horizontal space contract, computed once after the window bars.
+    layout: crate::ui::layout::LayoutPlan,
+}
+
+impl FrameSnapshot {
+    fn read(app: &VidCraftApp, ui: &mut egui::Ui, now: Instant, facts: InputFacts) -> Self {
+        Self {
+            now,
+            facts,
+            picture: app.player.video_picture(),
+            panel_opacity: app.settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32,
+            layout: compute_layout(app, ui),
+        }
+    }
+}
 
 /// Layout decided before the video surface is drawn.
 struct ChromeLayout {
     minimal: bool,
     mode: PlacementMode,
     hidden: bool,
-    plan: crate::ui::layout::LayoutPlan,
     panel_background: egui::Color32,
     control_rect: egui::Rect,
     panels_time: Duration,
@@ -31,11 +56,13 @@ pub(crate) fn frame(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe
     let now = Instant::now();
     let facts = begin_frame(app, ui, now);
     let events_time = update_subsystems(app, ui, now);
-    let mut chrome = draw_chrome(app, ui, frame, now, facts);
-    let video = draw_video(app, ui, &chrome);
+    draw_window_bars(app, ui, frame);
+    let snapshot = FrameSnapshot::read(app, ui, now, facts);
+    let mut chrome = draw_chrome(app, ui, &snapshot);
+    let video = draw_video(app, ui, &snapshot, &chrome);
     let video_rect = video.rect;
-    draw_overlay_panel(app, ui, &mut chrome, &video, now, facts);
-    apply_video_input(app, ui, video.input, chrome.control_rect, now);
+    draw_overlay_panel(app, ui, &snapshot, &mut chrome, &video);
+    apply_video_input(app, ui, video.input, chrome.control_rect, snapshot.now);
     if !app.checkables.fullscreen {
         crate::ui::title_bar::resize_handles(ui);
     }
@@ -145,52 +172,6 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
     events_time
 }
 
-/// Theme, window chrome, layout, playlist dock and the stacked control panel.
-fn draw_chrome(
-    app: &mut VidCraftApp,
-    ui: &mut egui::Ui,
-    frame: &mut eframe::Frame,
-    now: Instant,
-    facts: InputFacts,
-) -> ChromeLayout {
-    draw_window_bars(app, ui, frame);
-    let panels_start = Instant::now();
-    let (minimal, mode, decision) = control_panel_decision(app, ui, now, facts);
-    let plan = draw_playlist_dock(app, ui, now);
-    // The panel background for this frame: opaque when stacked, the
-    // configured alpha when overlaying. Shared with the center indicator.
-    let panel_opacity = app.settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32;
-    let panel_background = control_panel::panel_background(
-        app.chrome.tokens.chrome,
-        mode,
-        if mode == PlacementMode::Overlay {
-            panel_opacity
-        } else {
-            1.0
-        },
-    );
-    let control_rect = draw_stacked_panel(
-        app,
-        ui,
-        now,
-        facts,
-        minimal,
-        mode,
-        decision.hidden,
-        panel_background,
-        plan.content,
-    );
-    ChromeLayout {
-        minimal,
-        mode,
-        hidden: decision.hidden,
-        plan,
-        panel_background,
-        control_rect,
-        panels_time: panels_start.elapsed(),
-    }
-}
-
 /// Theme resolution plus the self-drawn title bar and toolbar.
 fn draw_window_bars(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
     // Resolve and apply the PhotoCraft-style appearance every time the
@@ -215,59 +196,9 @@ fn draw_window_bars(app: &mut VidCraftApp, ui: &mut egui::Ui, frame: &mut eframe
     );
 }
 
-/// Control panel placement and autohide policy for this frame.
-fn control_panel_decision(
-    app: &mut VidCraftApp,
-    ui: &mut egui::Ui,
-    now: Instant,
-    facts: InputFacts,
-) -> (bool, PlacementMode, control_panel::ControlPanelDecision) {
-    // Control panel placement: stacked reserves space in the layout;
-    // overlay floats above the video and is drawn after the central panel.
-    let minimal = app.checkables.minimal_mode;
-    let mode = control_panel::resolve_mode(
-        app.ui_state.text(ui_state::CONTROL_PANEL_PLACEMENT),
-        app.checkables.fullscreen,
-    );
-    // Fullscreen transiently forces autohide; the stored preference is
-    // never written and applies again on exit.
-    let autohide = control_panel::effective_autohide(
-        app.settings.bool_setting(keys::CONTROLS_AUTOHIDE),
-        app.checkables.fullscreen,
-    );
-    let hide_timeout = Duration::from_millis(
-        app.settings.int_setting(keys::CONTROLS_HIDE_TIMEOUT_MS).max(0) as u64,
-    );
-    let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
-    let panel_rect = app.control_panel_state.last_panel_rect();
-    let interaction_blocked = facts.pointer_down
-        || app.seek.seek_bar.is_scrubbing()
-        || input_flow::panel_has_focus(ui.ctx(), panel_rect)
-        || app.chrome.context_menu.is_some()
-        || app.chrome.dialog_purpose.is_some()
-        || app.chrome.dialogs.any_open();
-    let decision = app.control_panel_state.update(control_panel::AutohideInput {
-        now,
-        pointer,
-        panel_rect,
-        autohide: autohide && !minimal,
-        timeout: hide_timeout,
-        playing: app.player.state() == PlaybackState::Playing,
-        interaction_blocked,
-        window_rect: ui.ctx().content_rect(),
-    });
-    if let Some(after) = decision.request_repaint_after {
-        ui.ctx().request_repaint_after(after);
-    }
-    (minimal, mode, decision)
-}
-
-/// Horizontal layout plan, playlist dock and hover preview.
-fn draw_playlist_dock(
-    app: &mut VidCraftApp,
-    ui: &mut egui::Ui,
-    now: Instant,
-) -> crate::ui::layout::LayoutPlan {
+/// The horizontal space contract for this frame (runs after the window bars
+/// consumed their space, so it cannot be read earlier).
+fn compute_layout(app: &VidCraftApp, ui: &mut egui::Ui) -> crate::ui::layout::LayoutPlan {
     // The playlist dock is laid out BEFORE the control panel in both
     // placements, so it always spans the full height below the title bar
     // and the control panel is pushed to its left (stacked) instead of
@@ -309,13 +240,108 @@ fn draw_playlist_dock(
             plan.degraded,
         );
     }
+    plan
+}
+
+/// Control panel placement and autohide policy for this frame.
+fn control_panel_decision(
+    app: &mut VidCraftApp,
+    ui: &mut egui::Ui,
+    now: Instant,
+    facts: InputFacts,
+) -> (bool, PlacementMode, control_panel::ControlPanelDecision) {
+    // Control panel placement: stacked reserves space in the layout;
+    // overlay floats above the video and is drawn after the central panel.
+    let minimal = app.checkables.minimal_mode;
+    let mode = control_panel::resolve_mode(
+        app.ui_state.text(ui_state::CONTROL_PANEL_PLACEMENT),
+        app.checkables.fullscreen,
+    );
+    // Fullscreen transiently forces autohide; the stored preference is
+    // never written and applies again on exit.
+    let autohide = control_panel::effective_autohide(
+        app.settings.bool_setting(keys::CONTROLS_AUTOHIDE),
+        app.checkables.fullscreen,
+    );
+    let hide_timeout =
+        Duration::from_millis(app.settings.int_setting(keys::CONTROLS_HIDE_TIMEOUT_MS).max(0) as u64);
+    let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+    let panel_rect = app.control_panel_state.last_panel_rect();
+    let interaction_blocked = facts.pointer_down
+        || app.seek.seek_bar.is_scrubbing()
+        || input_flow::panel_has_focus(ui.ctx(), panel_rect)
+        || app.chrome.context_menu.is_some()
+        || app.chrome.dialog_purpose.is_some()
+        || app.chrome.dialogs.any_open();
+    let decision = app.control_panel_state.update(control_panel::AutohideInput {
+        now,
+        pointer,
+        panel_rect,
+        autohide: autohide && !minimal,
+        timeout: hide_timeout,
+        playing: app.player.state() == PlaybackState::Playing,
+        interaction_blocked,
+        window_rect: ui.ctx().content_rect(),
+    });
+    if let Some(after) = decision.request_repaint_after {
+        ui.ctx().request_repaint_after(after);
+    }
+    (minimal, mode, decision)
+}
+
+/// Playlist dock, hover preview and the stacked control panel.
+fn draw_chrome(
+    app: &mut VidCraftApp,
+    ui: &mut egui::Ui,
+    snapshot: &FrameSnapshot,
+) -> ChromeLayout {
+    let panels_start = Instant::now();
+    let (minimal, mode, decision) =
+        control_panel_decision(app, ui, snapshot.now, snapshot.facts);
+    draw_playlist_dock(app, ui, snapshot);
+    // The panel background for this frame: opaque when stacked, the
+    // configured alpha when overlaying. Shared with the center indicator.
+    let panel_background = control_panel::panel_background(
+        app.chrome.tokens.chrome,
+        mode,
+        if mode == PlacementMode::Overlay {
+            snapshot.panel_opacity
+        } else {
+            1.0
+        },
+    );
+    let control_rect = draw_stacked_panel(
+        app,
+        ui,
+        snapshot,
+        minimal,
+        mode,
+        decision.hidden,
+        panel_background,
+    );
+    ChromeLayout {
+        minimal,
+        mode,
+        hidden: decision.hidden,
+        panel_background,
+        control_rect,
+        panels_time: panels_start.elapsed(),
+    }
+}
+
+/// The playlist dock and its hover preview.
+fn draw_playlist_dock(app: &mut VidCraftApp, ui: &mut egui::Ui, snapshot: &FrameSnapshot) {
+    let plan = &snapshot.layout;
     for action in app.playlist.show_dock(
         ui,
-        now,
-        &plan,
-        &mut app.settings,
-        &mut app.checkables,
-        app.storyboard.hover_image.take(),
+        playlist::DockContext {
+            now: snapshot.now,
+            plan,
+            settings: &mut app.settings,
+            checkables: &mut app.checkables,
+            hover_image: app.storyboard.hover_image.take(),
+            overlay_opacity: snapshot.panel_opacity,
+        },
     ) {
         match action {
             playlist::DockAction::Play(index) => app.play_playlist_index(index),
@@ -341,22 +367,18 @@ fn draw_playlist_dock(
     };
     let storyboard_enabled = app.settings.bool_setting(keys::STORYBOARD_ENABLED);
     app.storyboard
-        .update_hover(ui.ctx(), now, hovered, storyboard_enabled);
-    plan
+        .update_hover(ui.ctx(), snapshot.now, hovered, storyboard_enabled);
 }
 
 /// The bottom (stacked) control panel; returns its rect.
-#[allow(clippy::too_many_arguments)]
 fn draw_stacked_panel(
     app: &mut VidCraftApp,
     ui: &mut egui::Ui,
-    now: Instant,
-    facts: InputFacts,
+    snapshot: &FrameSnapshot,
     minimal: bool,
     mode: PlacementMode,
     hidden: bool,
     background: egui::Color32,
-    content_rect: egui::Rect,
 ) -> egui::Rect {
     if minimal || mode != PlacementMode::Stacked || hidden {
         return egui::Rect::NOTHING;
@@ -370,19 +392,24 @@ fn draw_stacked_panel(
         .show_separator_line(false)
         .show(ui, |ui| {
             control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                app.control_panel_contents(ui, now, facts);
+                app.control_panel_contents(ui, snapshot.now, snapshot.facts);
             });
         });
     // The panel's response rect is its outer content rect, which can
     // reach past the space the dock gave it; hit tests and autohide
     // must only ever see the visible part.
-    let control_rect = panel.response.rect.intersect(content_rect);
+    let control_rect = panel.response.rect.intersect(snapshot.layout.content);
     app.control_panel_state.set_panel_rect(control_rect);
     control_rect
 }
 
 /// The video surface and the collapsed-playlist toggle drawn over it.
-fn draw_video(app: &mut VidCraftApp, ui: &mut egui::Ui, chrome: &ChromeLayout) -> VideoFrame {
+fn draw_video(
+    app: &mut VidCraftApp,
+    ui: &mut egui::Ui,
+    snapshot: &FrameSnapshot,
+    chrome: &ChromeLayout,
+) -> VideoFrame {
     // No frame padding: the video surface sits flush against the edges.
     // While scrubbing (and until the exact frame is ready) the thumbnail
     // takes the video's place, covering exactly the same rect.
@@ -392,7 +419,7 @@ fn draw_video(app: &mut VidCraftApp, ui: &mut egui::Ui, chrome: &ChromeLayout) -
     let input = video::show(
         ui,
         video::Surface {
-            player: &app.player,
+            picture: snapshot.picture,
             renderer: app.renderer.as_ref(),
             perf: app.perf.as_ref(),
             overlay_texture: overlay_texture.as_ref(),
@@ -410,12 +437,12 @@ fn draw_video(app: &mut VidCraftApp, ui: &mut egui::Ui, chrome: &ChromeLayout) -
     // content column) and sits above the video like the overlay control
     // panel at the bottom. The icon is flipped from the expanded header's
     // collapse chevron.
-    if chrome.plan.playlist == crate::ui::layout::PlaylistState::Collapsed {
+    if snapshot.layout.playlist == crate::ui::layout::PlaylistState::Collapsed {
         app.playlist.show_collapsed_toggle(
             ui,
             rect,
             &app.chrome.tokens,
-            &app.settings,
+            snapshot.panel_opacity,
         );
     }
     VideoFrame { rect, input }
@@ -426,10 +453,9 @@ fn draw_video(app: &mut VidCraftApp, ui: &mut egui::Ui, chrome: &ChromeLayout) -
 fn draw_overlay_panel(
     app: &mut VidCraftApp,
     ui: &mut egui::Ui,
+    snapshot: &FrameSnapshot,
     chrome: &mut ChromeLayout,
     video: &VideoFrame,
-    now: Instant,
-    facts: InputFacts,
 ) {
     // Overlay control panel: an Area above the video, anchored to the
     // bottom of the video area (above the status bar when visible). Middle
@@ -446,7 +472,7 @@ fn draw_overlay_panel(
             .show(ui.ctx(), |ui| {
                 ui.set_width(video.rect.width());
                 control_panel::control_panel_ui(ui, background, advanced_visible, |ui| {
-                    app.control_panel_contents(ui, now, facts);
+                    app.control_panel_contents(ui, snapshot.now, snapshot.facts);
                 });
             });
         // The Area is anchored to the video and must stay inside it: the

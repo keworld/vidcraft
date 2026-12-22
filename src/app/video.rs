@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use crate::player::renderer::Renderer;
-use crate::player::Player;
+use crate::player::VideoPicture;
 use crate::ui::video_surface::{ClickGestureRecognizer, Gesture, MouseButton, PauseIndicator};
 
 /// Pointer/event data captured from the video surface. It is processed after
@@ -22,7 +22,7 @@ pub(crate) struct VideoInput {
 
 /// Everything the video surface paints this frame.
 pub(crate) struct Surface<'a> {
-    pub(crate) player: &'a Player,
+    pub(crate) picture: Option<VideoPicture>,
     pub(crate) renderer: Option<&'a Renderer>,
     pub(crate) perf: Option<&'a crate::perf::PerfRecorder>,
     pub(crate) overlay_texture: Option<&'a egui::TextureHandle>,
@@ -35,7 +35,7 @@ pub(crate) struct Surface<'a> {
 /// Paint the video surface for one frame and capture its input.
 pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
     let Surface {
-        player,
+        picture,
         renderer,
         perf,
         overlay_texture,
@@ -53,7 +53,7 @@ pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
                     // exactly on the video frame; a float fit can be 1 px
                     // off and the switch flashes. Falls back while mpv's
                     // numbers lag a resize.
-                    let picture = player.video_picture().and_then(|picture| {
+                    let picture = picture.and_then(|picture| {
                         crate::ui::video_surface::picture_rect(
                             ui.max_rect(),
                             picture,
@@ -72,7 +72,7 @@ pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
                     let resizing = is_resizing(pointer_down, *last_video_width, video_width);
                     *last_video_width = Some(video_width);
                     let resize = resizing.then(|| crate::player::renderer::Resize {
-                        margins: player.video_picture().map(|picture| {
+                        margins: picture.map(|picture| {
                             (
                                 picture.margin_top as i32,
                                 picture.margin_bottom as i32,
@@ -90,8 +90,7 @@ pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
                 }
             }
             // Center play indicator (animated) over the video picture.
-            let picture = player
-                .video_picture()
+            let picture = picture
                 .and_then(|picture| {
                     crate::ui::video_surface::picture_rect(
                         ui.max_rect(),

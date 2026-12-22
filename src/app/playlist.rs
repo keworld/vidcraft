@@ -22,6 +22,16 @@ use crate::ui_state::UiState;
 use super::{notify_error, notify_info};
 use crate::settings::keys;
 
+/// Per-frame inputs of the playlist dock.
+pub(crate) struct DockContext<'a> {
+    pub(crate) now: Instant,
+    pub(crate) plan: &'a layout::LayoutPlan,
+    pub(crate) settings: &'a mut Settings,
+    pub(crate) checkables: &'a mut CheckableState,
+    pub(crate) hover_image: Option<HoverImage>,
+    pub(crate) overlay_opacity: f32,
+}
+
 /// One deferred action requested by the playlist dock this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DockAction {
@@ -265,12 +275,16 @@ impl PlaylistController {
     pub(crate) fn show_dock(
         &mut self,
         ui: &mut egui::Ui,
-        now: Instant,
-        plan: &layout::LayoutPlan,
-        settings: &mut Settings,
-        checkables: &mut CheckableState,
-        hover_image: Option<HoverImage>,
+        context: DockContext<'_>,
     ) -> Vec<DockAction> {
+        let DockContext {
+            now,
+            plan,
+            settings,
+            checkables,
+            hover_image,
+            overlay_opacity,
+        } = context;
         let mut actions = Vec::new();
         if plan.playlist != PlaylistState::Expanded {
             return actions;
@@ -296,7 +310,7 @@ impl PlaylistController {
                 &mut self.playlist,
                 &mut self.order,
                 &mut self.panel,
-                settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32,
+                overlay_opacity,
             );
             for request in requests {
                 match request {
@@ -337,11 +351,13 @@ impl PlaylistController {
         ui: &mut egui::Ui,
         video_rect: egui::Rect,
         tokens: &Tokens,
-        settings: &Settings,
+        overlay_opacity: f32,
     ) {
-        let opacity = settings.f64_setting(keys::CONTROLS_OVERLAY_OPACITY) as f32;
-        let background =
-            control_panel::panel_background(tokens.chrome, PlacementMode::Overlay, opacity);
+        let background = control_panel::panel_background(
+            tokens.chrome,
+            PlacementMode::Overlay,
+            overlay_opacity,
+        );
         let size = 26.0;
         let margin = layout::COLLAPSE_BUTTON_MARGIN;
         egui::Area::new(egui::Id::new("playlist-toggle"))
