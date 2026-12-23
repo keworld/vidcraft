@@ -129,6 +129,19 @@ impl Effects {
             mut events_time,
             panels_time,
         } = self;
+        // Start the held media once its first frame is actually on screen
+        // (or the wait is over): the picture is painted by the callback of
+        // the previous pass, so sound never runs ahead of the first frame.
+        if let Some(deadline) = app.pending_autoplay {
+            let shown = app
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.take_rendered_frame());
+            if autoplay_ready(shown, now, deadline) {
+                app.pending_autoplay = None;
+                let _ = app.player.play();
+            }
+        }
         if !app.checkables.fullscreen {
             app.pump_file_dialog(ui.ctx());
         }
@@ -217,20 +230,20 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
     // frame is ready, or after the deadline so a broken file cannot
     // leave playback paused forever.
     if let Some(deadline) = app.pending_autoplay {
-        let frame_ready = app
+        // The frame is decoded: make sure this pass paints it, then the
+        // deferred phase starts playback once the picture has been shown.
+        if app
             .renderer
             .as_ref()
-            .is_some_and(|renderer| renderer.take_update());
-        if autoplay_ready(frame_ready, now, deadline) {
-            app.pending_autoplay = None;
-            let _ = app.player.play();
-        } else {
-            // While the first frame is held nothing else may repaint (the
-            // file is paused and the window can be unfocused): wake up at the
-            // deadline so playback is always released, even without input.
-            ui.ctx()
-                .request_repaint_after(deadline.saturating_duration_since(now));
+            .is_some_and(|renderer| renderer.has_pending_frame())
+        {
+            ui.ctx().request_repaint();
         }
+        // While the first frame is held nothing else may repaint (the file
+        // is paused and the window can be unfocused): wake up at the
+        // deadline so playback is always released, even without input.
+        ui.ctx()
+            .request_repaint_after(deadline.saturating_duration_since(now));
     }
     // Center play indicator: only a deliberate pause, never a media
     // transition or the end of a file.
@@ -257,8 +270,12 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
         .check_resume(&app.player, &mut app.settings, &app.playlist.playlist);
     app.storyboard
         .pump(app.pending_autoplay.is_some(), &app.player, &app.playlist.playlist);
-    app.visualizer
-        .update(ui.ctx(), &app.player, &app.playlist.playlist, &app.settings, now);
+    // Nothing to draw while the first frame is held, and the first
+    // track-list read would block the pass that paints that frame.
+    if app.pending_autoplay.is_none() {
+        app.visualizer
+            .update(ui.ctx(), &app.player, &app.playlist.playlist, &app.settings, now);
+    }
     app.handle_shortcuts(ui.ctx());
     // Repaints are driven by mpv events and render updates (they call
     // request_repaint from their threads); autohide schedules its own

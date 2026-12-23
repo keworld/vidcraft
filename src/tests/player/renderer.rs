@@ -55,8 +55,10 @@ fn redundant_video_renders_are_skipped() {
     assert!(needs_render(false, (900, 555), (910, 555)));
     // Repainting the same frame at the same size does not.
     assert!(!needs_render(false, (900, 555), (900, 555)));
-    // Nothing rendered yet.
-    assert!(needs_render(false, (0, 0), (900, 555)));
+    // Nothing rendered yet: mpv has no frame to draw, so rendering would
+    // only cost time and leave the target undefined.
+    assert!(!needs_render(false, (0, 0), (900, 555)));
+    assert!(!needs_render(false, (0, 0), (0, 0)));
 }
 
 #[test]
@@ -105,4 +107,18 @@ fn update_callback_sets_flag() {
     let flag = AtomicBool::new(false);
     update_callback(&flag as *const AtomicBool as *mut c_void);
     assert!(flag.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_frame_shown_latch_is_consumed_once() {
+    let renderer = Renderer {
+        ctx: std::ptr::null_mut(),
+        update_pending: Arc::new(AtomicBool::new(false)),
+        frames_shown: Arc::new(AtomicBool::new(true)),
+        offscreen: Arc::new(Mutex::new(None)),
+    };
+    assert!(renderer.take_rendered_frame(), "a painted frame is reported");
+    assert!(!renderer.take_rendered_frame(), "and only reported once");
+    // No mpv context: never ask libmpv for frames.
+    assert!(!renderer.has_pending_frame());
 }

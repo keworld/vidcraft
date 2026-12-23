@@ -110,8 +110,12 @@ struct Offscreen {
 
 /// Rendering is only needed for a new mpv frame or a new target size;
 /// repainting the same frame costs ~26 ms on this GPU for nothing.
+///
+/// A target that was never rendered into is NOT a reason to render: mpv has
+/// no frame to draw yet, so the call would leave the undefined texture
+/// content in place, and the caller has nothing valid to show either way.
 fn needs_render(has_frame: bool, rendered: (i32, i32), requested: (i32, i32)) -> bool {
-    has_frame || rendered != requested
+    has_frame || (rendered.0 > 0 && rendered.1 > 0 && rendered != requested)
 }
 
 /// One blit: source rect in the offscreen FBO, destination in the window.
@@ -196,6 +200,9 @@ fn allocation_for(width: i32, height: i32) -> (i32, i32) {
 pub struct Renderer {
     ctx: *mut c_void,
     update_pending: Arc<AtomicBool>,
+    /// Set by the paint callback when it drew a real mpv frame; consumed by
+    /// the autoplay gate so playback starts only once the picture is shown.
+    frames_shown: Arc<AtomicBool>,
     offscreen: Arc<Mutex<Option<Offscreen>>>,
 }
 
@@ -221,6 +228,7 @@ pub struct Resize {
 #[derive(Clone)]
 pub struct RenderHandle {
     ctx_addr: usize,
+    frames_shown: Arc<AtomicBool>,
     offscreen: Arc<Mutex<Option<Offscreen>>>,
 }
 
@@ -274,8 +282,20 @@ impl RenderHandle {
             if let Some(stored) = slot.as_mut() {
                 stored.rendered = render_size;
             }
+            if pending_frame {
+                // The picture exists now: the autoplay gate may start
+                // playback on the next pass.
+                self.frames_shown.store(true, Ordering::SeqCst);
+            }
         }
-        let blit = resize_blit(render_size, (x, y, w, h), margins);
+        // Never present a target mpv has not drawn into: its texture starts
+        // undefined and a blit would show that garbage. The caller already
+        // painted the background behind the video surface.
+        let rendered = slot.as_ref().map(|offscreen| offscreen.rendered).unwrap_or((0, 0));
+        if rendered.0 <= 0 || rendered.1 <= 0 {
+            return Ok(());
+        }
+        let blit = resize_blit(rendered, (x, y, w, h), margins);
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(offscreen.fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
@@ -353,6 +373,12 @@ fn ensure_offscreen(
             0,
         );
         let complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+        if complete {
+            // The texture storage is undefined until something draws into
+            // it; start from black so no garbage can ever be presented.
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         gl.bind_texture(glow::TEXTURE_2D, None);
         if !complete {
@@ -403,6 +429,7 @@ impl Renderer {
     pub fn handle(&self) -> RenderHandle {
         RenderHandle {
             ctx_addr: self.ctx as usize,
+            frames_shown: Arc::clone(&self.frames_shown),
             offscreen: Arc::clone(&self.offscreen),
         }
     }
@@ -441,6 +468,7 @@ impl Renderer {
         Ok(Self {
             ctx,
             update_pending,
+            frames_shown: Arc::new(AtomicBool::new(false)),
             offscreen: Arc::new(Mutex::new(None)),
         })
     }
@@ -450,6 +478,24 @@ impl Renderer {
         self.update_pending.swap(false, Ordering::SeqCst)
     }
 
+    /// Whether mpv has a frame (or redraw) waiting to be rendered.
+    ///
+    /// The update callback alone does not mean a frame is ready: it also
+    /// fires when the video display configuration changes, and once
+    /// immediately when it is registered (render.h). Only
+    /// `MPV_RENDER_UPDATE_FRAME` from `mpv_render_context_update` does.
+    pub fn has_pending_frame(&self) -> bool {
+        if self.ctx.is_null() {
+            return false;
+        }
+        let flags = unsafe { mpv::mpv_render_context_update(self.ctx) };
+        flags & mpv::MPV_RENDER_UPDATE_FRAME != 0
+    }
+
+    /// Consume the "a real mpv frame was painted" latch.
+    pub fn take_rendered_frame(&self) -> bool {
+        self.frames_shown.swap(false, Ordering::SeqCst)
+    }
 }
 
 impl Drop for Renderer {

@@ -208,9 +208,14 @@ impl VidCraftApp {
                     .on_current_changed(index as i32, self.playlist.playlist.len() as i32);
                 // Hold the first frame before starting: unpausing right after
                 // loadfile played audio before the picture and skipped the
-                // first frames. Released in update() once a frame is ready
-                // (or after AUTOPLAY_WAIT); an explicit play/pause wins.
+                // first frames. Released in the deferred phase once a frame
+                // has been painted (or after AUTOPLAY_WAIT); an explicit
+                // play/pause wins.
                 let _ = self.player.pause();
+                if let Some(renderer) = &self.renderer {
+                    // A latch from the previous media must not release this one.
+                    let _ = renderer.take_rendered_frame();
+                }
                 self.pending_autoplay = Some(Instant::now() + AUTOPLAY_WAIT);
                 if self.playlist.recent.add(&path) {
                     self.playlist.persist_recent(&mut self.settings);
