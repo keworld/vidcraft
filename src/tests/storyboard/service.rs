@@ -566,4 +566,28 @@ fn probe_scan_stop_blocking() {
     service.reset();
     let reset = started.elapsed();
     eprintln!("PROBE pause={pause:?} resume={resume:?} reset={reset:?}");
+
+    // Same operations with the persistent cache attached (the real app's
+    // configuration): a pause checkpoints the keyframes decoded so far.
+    let cache_path = std::env::temp_dir().join("vidcraft-probe-storyboard.db");
+    let _ = std::fs::remove_file(&cache_path);
+    let mut service = StoryboardService::new();
+    service.set_threads(1);
+    service.set_cache(shared_cache(&cache_path));
+    service.set_media(path, "probe-key-cached", 40_000, Some(30.0));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let started = std::time::Instant::now();
+    service.pause_scan();
+    let pause_cached = started.elapsed();
+    let started = std::time::Instant::now();
+    service.resume_scan();
+    let resume_cached = started.elapsed();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let started = std::time::Instant::now();
+    service.reset();
+    let reset_cached = started.elapsed();
+    eprintln!(
+        "PROBE cached: pause={pause_cached:?} resume={resume_cached:?} reset={reset_cached:?}"
+    );
+    let _ = std::fs::remove_file(&cache_path);
 }

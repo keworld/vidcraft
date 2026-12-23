@@ -43,4 +43,3 @@ pub struct StoryboardService {
     /// eviction can never remove it while it is in use.
     pub(super) pin_active_media: bool,
 }
-

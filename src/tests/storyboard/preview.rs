@@ -72,3 +72,78 @@ impl HoverPreview {
         self.active.is_some()
     }
 }
+
+#[test]
+fn a_non_file_never_starts_a_preview() {
+    let ctx = egui::Context::default();
+    let mut main = StoryboardService::new();
+    let mut preview = StoryboardService::new();
+    let mut hover = HoverPreview::new();
+    let item = HoveredItem {
+        index: 0,
+        path: "/does/not/exist.mp4".to_string(),
+    };
+    let start = Instant::now();
+    for step in 0..50 {
+        let _ = hover.update(
+            &ctx,
+            start + Duration::from_millis(step * 50),
+            Some(&item),
+            true,
+            &mut main,
+            &mut preview,
+        );
+    }
+    assert!(!hover.is_active());
+    assert_eq!(hover.failed.as_deref(), Some("/does/not/exist.mp4"));
+    assert!(hover.preparing.is_none());
+}
+
+#[test]
+#[ignore] // real media + ffprobe/ffmpeg
+fn probe_hover_start_never_blocks_the_ui_thread() {
+    let path = "/tmp/opencode/vc/gop20_40s.mp4";
+    if !std::path::Path::new(path).exists() {
+        eprintln!("skipping: missing probe media {path}");
+        return;
+    }
+    let ctx = egui::Context::default();
+    let mut main = StoryboardService::new();
+    let mut preview = StoryboardService::new();
+    let mut hover = HoverPreview::new();
+    let item = HoveredItem {
+        index: 0,
+        path: path.to_string(),
+    };
+    let start = Instant::now();
+    let _ = hover.update(&ctx, start, Some(&item), true, &mut main, &mut preview);
+    // Past the intent delay: this call starts the probe, which must only
+    // spawn a thread (two synchronous ffprobe runs were ~140 ms).
+    let measured = Instant::now();
+    let _ = hover.update(
+        &ctx,
+        start + Duration::from_millis(500),
+        Some(&item),
+        true,
+        &mut main,
+        &mut preview,
+    );
+    let probe_start = measured.elapsed();
+    let mut worst_poll = Duration::ZERO;
+    let mut now = start + Duration::from_millis(500);
+    for _ in 0..100 {
+        now += Duration::from_millis(16);
+        let measured = Instant::now();
+        let _ = hover.update(&ctx, now, Some(&item), true, &mut main, &mut preview);
+        worst_poll = worst_poll.max(measured.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "PROBE hover probe_start={probe_start:?} worst_poll={worst_poll:?} active={}",
+        hover.is_active()
+    );
+    assert!(
+        probe_start < Duration::from_millis(20),
+        "ffprobe ran on the UI thread: {probe_start:?}"
+    );
+}

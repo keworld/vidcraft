@@ -71,10 +71,7 @@ impl StoryboardService {
 
     /// Attach the persistent cache. The app opens the real one; unit tests
     /// leave it off (they must not touch the user's cache).
-    pub fn set_cache(
-        &mut self,
-        cache: Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>>,
-    ) {
+    pub fn set_cache(&mut self, cache: Option<std::rc::Rc<std::cell::RefCell<StoryboardCache>>>) {
         self.cache = cache;
     }
 
@@ -103,7 +100,16 @@ impl StoryboardService {
     /// Open a media for a hover preview: reuse the cached layout when the file
     /// was seen before (thumbnails and previews share one keyframe cache),
     /// else probe duration/frame rate once.
-    pub fn set_media_preview(&mut self, path: &str, media_key: &str) -> bool {
+    /// Prepare the spare instance for a playlist hover preview: the caller
+    /// has already probed the media (duration and source fps), so nothing
+    /// blocking runs here.
+    pub fn set_media_preview(
+        &mut self,
+        path: &str,
+        media_key: &str,
+        duration_ms: u64,
+        source_fps: Option<f64>,
+    ) -> bool {
         if let Some(layout) = self
             .cache
             .as_ref()
@@ -112,10 +118,6 @@ impl StoryboardService {
             self.set_media_layout(path, media_key, layout);
             return true;
         }
-        let Some(duration_ms) = super::generator::probe_duration_ms(path) else {
-            return false;
-        };
-        let source_fps = super::generator::probe_source_fps(path);
         self.set_media(path, media_key, duration_ms, source_fps);
         true
     }
@@ -232,7 +234,10 @@ impl StoryboardService {
         if self.pending_keyframes.len() >= CHECKPOINT_FRAMES {
             self.checkpoint();
         }
-        let finished = self.scanner.as_ref().is_some_and(KeyframeScanner::is_finished);
+        let finished = self
+            .scanner
+            .as_ref()
+            .is_some_and(KeyframeScanner::is_finished);
         if finished {
             self.drain_results(usize::MAX);
             if self.phase == Phase::Scan {
@@ -300,7 +305,11 @@ impl StoryboardService {
         let pts = *self.buffer.pts().first()?;
         if !self.buffer.has_frame(pts) {
             let media_key = self.buffer.media_key()?.to_string();
-            let frame = self.cache.as_ref()?.borrow_mut().load_frame(&media_key, pts)?;
+            let frame = self
+                .cache
+                .as_ref()?
+                .borrow_mut()
+                .load_frame(&media_key, pts)?;
             self.buffer.remember_frame(pts, frame);
         }
         Some(self.buffer.frame_at(pts)?.data.clone())

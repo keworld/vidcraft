@@ -52,11 +52,9 @@ pub(super) fn checkpoint(
         return;
     };
     let mut cache = cache.borrow_mut();
-    let (Some(layout), Some(key), Some(thumb)) = (
-        buffer.layout(),
-        buffer.media_key(),
-        buffer.frame_size(),
-    ) else {
+    let (Some(layout), Some(key), Some(thumb)) =
+        (buffer.layout(), buffer.media_key(), buffer.frame_size())
+    else {
         return;
     };
     let meta = StoredMeta {

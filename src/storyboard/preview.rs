@@ -85,7 +85,29 @@ pub struct HoverPreview {
     loaded: Option<String>,
     /// Path whose preview could not be prepared: never retried this session.
     failed: Option<String>,
+    /// A hover preview waiting for its media probe (ffprobe runs in a
+    /// thread: two synchronous spawns were ~140 ms on the UI thread).
+    preparing: Option<Preparing>,
+    /// Probe results by path (bounded): the next hover costs nothing.
+    probes: std::collections::HashMap<String, Option<(u64, Option<f64>)>>,
 }
+
+/// A running media probe: duration and source fps of the hovered file.
+struct Preparing {
+    path: String,
+    rx: std::sync::mpsc::Receiver<Option<(u64, Option<f64>)>>,
+}
+
+/// Answer of [`HoverPreview::probe`].
+enum ProbeResult {
+    Ready(Option<(u64, Option<f64>)>),
+    Pending,
+}
+
+/// Repaint period while a probe runs.
+pub const PREPARE_POLL: Duration = Duration::from_millis(16);
+/// Probe results kept per session before the table is dropped.
+pub const PROBE_CACHE_LIMIT: usize = 256;
 
 impl HoverPreview {
     pub fn new() -> Self {
@@ -146,15 +168,28 @@ impl HoverPreview {
             }
             let uses_main = main.is_current_media(&item.path);
             if !uses_main {
-                // The preview scan takes the single ffmpeg child.
-                main.pause_scan();
+                // Probe first (in a thread), then take the single ffmpeg
+                // child: the main scan is paused only for the real start.
                 let key = crate::file_id::key_for(std::path::Path::new(&item.path));
-                if !preview.set_media_preview(&item.path, &key) {
-                    main.resume_scan();
-                    self.failed = Some(item.path.clone());
-                    return None;
+                match self.probe(&item.path) {
+                    ProbeResult::Pending => {
+                        ctx.request_repaint_after(PREPARE_POLL);
+                        return None;
+                    }
+                    ProbeResult::Ready(None) => {
+                        self.failed = Some(item.path.clone());
+                        return None;
+                    }
+                    ProbeResult::Ready(Some((duration, fps))) => {
+                        main.pause_scan();
+                        if !preview.set_media_preview(&item.path, &key, duration, fps) {
+                            main.resume_scan();
+                            self.failed = Some(item.path.clone());
+                            return None;
+                        }
+                        self.loaded = Some(item.path.clone());
+                    }
                 }
-                self.loaded = Some(item.path.clone());
             }
             self.active = Some(Active {
                 path: item.path.clone(),
@@ -186,8 +221,7 @@ impl HoverPreview {
                 }
             }
             if active.pts.len() >= START_FRAMES || service.keyframes_complete() {
-                (active.trim_start, active.trim_end) =
-                    trim_bounds(active.pts.len(), START_FRAMES);
+                (active.trim_start, active.trim_end) = trim_bounds(active.pts.len(), START_FRAMES);
             }
             if active.trim_end <= active.trim_start {
                 // Not enough keyframes yet: keep the static preview, retry soon.
@@ -225,6 +259,48 @@ impl HoverPreview {
             }
             main.resume_scan();
         }
+    }
+
+    /// Duration and source fps of `path`: from the cache, from a running
+    /// probe, or by starting one. ffprobe never runs on the UI thread.
+    fn probe(&mut self, path: &str) -> ProbeResult {
+        use std::sync::mpsc::TryRecvError;
+
+        if let Some(cached) = self.probes.get(path) {
+            return ProbeResult::Ready(*cached);
+        }
+        if let Some(preparing) = self.preparing.take_if(|preparing| preparing.path == path) {
+            match preparing.rx.try_recv() {
+                Ok(result) => {
+                    self.remember_probe(path, result);
+                    return ProbeResult::Ready(result);
+                }
+                Err(TryRecvError::Empty) => {
+                    self.preparing = Some(preparing);
+                    return ProbeResult::Pending;
+                }
+                Err(TryRecvError::Disconnected) => return ProbeResult::Ready(None),
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owned = path.to_string();
+        std::thread::spawn(move || {
+            let result = super::generator::probe_duration_ms(&owned)
+                .map(|duration| (duration, super::generator::probe_source_fps(&owned)));
+            let _ = tx.send(result);
+        });
+        self.preparing = Some(Preparing {
+            path: path.to_string(),
+            rx,
+        });
+        ProbeResult::Pending
+    }
+
+    fn remember_probe(&mut self, path: &str, result: Option<(u64, Option<f64>)>) {
+        if self.probes.len() >= PROBE_CACHE_LIMIT {
+            self.probes.clear();
+        }
+        self.probes.insert(path.to_string(), result);
     }
 }
 

@@ -133,7 +133,10 @@ impl DecodeWorker {
     /// was settled. The timeout keeps a broken worker from hanging the UI.
     fn settle(&mut self, ctx: &egui::Context, textures: &mut TextureWindow) -> Option<u64> {
         let wanted = self.in_flight.take()?;
-        while let Ok(result) = self.results.recv_timeout(std::time::Duration::from_millis(50)) {
+        while let Ok(result) = self
+            .results
+            .recv_timeout(std::time::Duration::from_millis(50))
+        {
             if let Some(image) = result.image {
                 let texture = ctx.load_texture(
                     format!("storyboard-kf-{}", result.pts_ms),
@@ -165,10 +168,9 @@ impl DecodeWorker {
 
 fn decode_worker(jobs: Receiver<DecodeJob>, results: Sender<DecodeResult>, ctx: egui::Context) {
     for job in jobs {
-        let image = jpeg_to_rgba(&job.data)
-            .map(|(width, height, rgba)| {
-                egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba)
-            });
+        let image = jpeg_to_rgba(&job.data).map(|(width, height, rgba)| {
+            egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba)
+        });
         if results
             .send(DecodeResult {
                 pts_ms: job.pts_ms,
@@ -224,13 +226,21 @@ impl StoryboardService {
         // At most one decode per frame: the second lookup of the same pass
         // gets whatever the first one settled.
         let pass = ctx.cumulative_pass_nr();
-        if self.decoder.as_ref().is_some_and(|worker| worker.last_pass == pass) {
+        if self
+            .decoder
+            .as_ref()
+            .is_some_and(|worker| worker.last_pass == pass)
+        {
             return None;
         }
         // Lazy window: pull the JPEG from the persistent cache on first use.
         if !self.buffer.has_frame(pts_ms) {
             let media_key = self.buffer.media_key()?.to_string();
-            let frame = self.cache.as_ref()?.borrow_mut().load_frame(&media_key, pts_ms)?;
+            let frame = self
+                .cache
+                .as_ref()?
+                .borrow_mut()
+                .load_frame(&media_key, pts_ms)?;
             self.buffer.remember_frame(pts_ms, frame);
         }
         let data = &self.buffer.frame_at(pts_ms)?.data;
