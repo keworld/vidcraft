@@ -3,14 +3,50 @@
 //! the seek tooltip and the scrub overlay.
 
 use std::path::Path;
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use crate::player::Player;
 use crate::playlist::Playlist;
 use crate::settings::Settings;
-use crate::storyboard::preview::{HoverImage, HoverPreview, HoveredItem};
+use crate::storyboard::preview::{HoverImage, HoverPreview, HoveredItem, PREPARE_POLL};
 use crate::storyboard::service::{StoryboardService, ThumbnailHit};
 use crate::settings::keys;
+
+/// A source-fps probe running off the UI thread for the media starting.
+///
+/// ffprobe is an external process: run synchronously it took ~70 ms on the
+/// UI thread, right in the pass that shows the first picture (the hover
+/// preview runs its probe in a thread for the same reason).
+struct PendingProbe {
+    path: String,
+    rx: Receiver<Option<f64>>,
+}
+
+impl PendingProbe {
+    fn start(path: &str) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owned = path.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::storyboard::generator::probe_source_fps(&owned));
+        });
+        Self {
+            path: path.to_string(),
+            rx,
+        }
+    }
+
+    /// The probe's answer once its thread reported; `None` while it runs.
+    fn poll(&self) -> Option<Option<f64>> {
+        use std::sync::mpsc::TryRecvError;
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            // The thread died without an answer: treat as "unknown fps".
+            Err(TryRecvError::Disconnected) => Some(None),
+        }
+    }
+}
 
 /// Owns every storyboard instance and the preview/overlay images derived from
 /// them.
@@ -30,6 +66,8 @@ pub(crate) struct StoryboardController {
     pub(crate) hover_thumbnail: Option<ThumbnailHit>,
     /// Thumbnail painted over the whole video surface while scrubbing.
     pub(crate) overlay_thumbnail: Option<ThumbnailHit>,
+    /// Source-fps probe of the media starting (runs in a thread).
+    probe: Option<PendingProbe>,
 }
 
 impl StoryboardController {
@@ -58,6 +96,7 @@ impl StoryboardController {
             hover_image: None,
             hover_thumbnail: None,
             overlay_thumbnail: None,
+            probe: None,
         }
     }
 
@@ -108,7 +147,13 @@ impl StoryboardController {
     }
 
     /// Once per media, when the duration is known: start storyboard generation.
-    pub(crate) fn pump(&mut self, pending_autoplay: bool, player: &Player, playlist: &Playlist) {
+    pub(crate) fn pump(
+        &mut self,
+        ctx: &egui::Context,
+        pending_autoplay: bool,
+        player: &Player,
+        playlist: &Playlist,
+    ) {
         if !self.pending {
             return;
         }
@@ -127,7 +172,17 @@ impl StoryboardController {
         let key = crate::file_id::key_for(Path::new(&path));
         // One ffprobe at media load: the layout is never denser than the
         // source frame rate (denser slots would repeat the same frame).
-        let source_fps = crate::storyboard::generator::probe_source_fps(&path);
+        // It runs in a thread: synchronously it took ~70 ms on the UI
+        // thread, in the pass that shows the first picture.
+        if self.probe.as_ref().map(|probe| probe.path.as_str()) != Some(path.as_str()) {
+            self.probe = Some(PendingProbe::start(&path));
+        }
+        let Some(source_fps) = self.probe.as_ref().and_then(PendingProbe::poll) else {
+            // Still probing: nothing else would repaint before it answers.
+            ctx.request_repaint_after(PREPARE_POLL);
+            return;
+        };
+        self.probe = None;
         self.service
             .set_media(&path, &key, (duration * 1000.0).round() as u64, source_fps);
         self.pending = false;

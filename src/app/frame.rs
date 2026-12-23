@@ -268,8 +268,12 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
     app.subtitle.pump(&app.player, &mut app.checkables);
     app.seek
         .check_resume(&app.player, &mut app.settings, &app.playlist.playlist);
-    app.storyboard
-        .pump(app.pending_autoplay.is_some(), &app.player, &app.playlist.playlist);
+    app.storyboard.pump(
+        ui.ctx(),
+        app.pending_autoplay.is_some(),
+        &app.player,
+        &app.playlist.playlist,
+    );
     // Nothing to draw while the first frame is held, and the first
     // track-list read would block the pass that paints that frame.
     if app.pending_autoplay.is_none() {
