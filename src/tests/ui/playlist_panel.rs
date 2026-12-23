@@ -1,8 +1,7 @@
 //! Tests for `src/ui/playlist_panel`.
 use super::grid::{
     image_height, remove_button_rect, CAPTION_HEIGHT, CELL_ZOOM_STEP, DEFAULT_CELL_WIDTH,
-    IMAGE_ASPECT, MAX_CELL_WIDTH,
-    MIN_CELL_WIDTH, PREVIEW_PERSIST_DELAY,
+    IMAGE_ASPECT, MAX_CELL_WIDTH, MIN_CELL_WIDTH, PREVIEW_PERSIST_DELAY,
 };
 use super::*;
 
@@ -383,4 +382,61 @@ fn filmstrip_holes_are_centered_and_never_touch_the_edges() {
     assert!((first - (height - last)).abs() < 0.01);
     // A strip shorter than one hole has no holes.
     assert!(grid::hole_offsets(4.0, hole, pitch).is_empty());
+}
+
+/// Performance probe: wheel scrolling through a 10 000-item playlist.
+/// Run: cargo test --release playlist_scroll_benchmark -- --ignored --nocapture
+#[test]
+#[ignore = "performance benchmark"]
+fn playlist_scroll_benchmark_10k() {
+    use std::time::Instant;
+    let mut playlist = Playlist::new();
+    for index in 0..10_000 {
+        let _ = playlist.append_item(
+            &format!("/tmp/clip{index}.mp4"),
+            &format!("Video clip number {index} with a fairly long title"),
+            None,
+        );
+    }
+    let mut order = PlaybackOrder::new(1);
+    let mut state = PlaylistPanelState::default();
+    let ctx = egui::Context::default();
+    let mut times = Vec::new();
+    for frame in 0..300 {
+        // The pointer rests over the grid; every frame after warm-up turns
+        // the wheel one notch.
+        let mut events = vec![egui::Event::PointerMoved(egui::pos2(200.0, 400.0))];
+        if frame >= 30 {
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -40.0),
+                modifiers: egui::Modifiers::default(),
+                phase: egui::TouchPhase::Move,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(400.0);
+            let _ = playlist_panel(ui, &mut playlist, &mut order, &mut state, 0.85);
+        });
+        output.textures_delta.clear();
+        if frame >= 30 {
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "playlist scroll 10k (wheel): p50={:.2} ms p95={:.2} ms max={:.2} ms",
+        crate::perf::percentile(&times, 0.5),
+        crate::perf::percentile(&times, 0.95),
+        times.last().copied().unwrap_or(0.0)
+    );
 }

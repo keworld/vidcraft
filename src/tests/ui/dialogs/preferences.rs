@@ -12,6 +12,7 @@ fn preferences_draft_reads_settings() {
     settings.set("visualizer/style", "radial");
     settings.set("visualizer/bands", 32);
     settings.set("visualizer/effects", false);
+    settings.set("playlist/smoothScroll", false);
     let draft = PreferencesDraft::from_settings(&settings);
     assert_eq!(draft.default_speed, "1.50");
     assert_eq!(draft.seek_step, 5);
@@ -23,4 +24,5 @@ fn preferences_draft_reads_settings() {
     assert_eq!(draft.visualizer_style, "radial");
     assert_eq!(draft.visualizer_bands, 32);
     assert!(!draft.visualizer_effects);
+    assert!(!draft.playlist_smooth_scroll);
 }

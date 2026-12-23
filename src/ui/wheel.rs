@@ -39,6 +39,29 @@ pub fn notches(ui: &egui::Ui, id: egui::Id) -> i32 {
     whole
 }
 
+/// Vertical wheel movement of the current frame in points, positive = up
+/// (egui's scroll-delta sign). Line and page events are converted with
+/// egui's own speeds, so the feel matches the rest of the app.
+pub fn scroll_points(ui: &egui::Ui) -> f32 {
+    let line_speed = ui
+        .ctx()
+        .options(|options| options.input_options.line_scroll_speed);
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                    egui::MouseWheelUnit::Line => delta.y * line_speed,
+                    egui::MouseWheelUnit::Point => delta.y,
+                    egui::MouseWheelUnit::Page => delta.y * input.viewport_rect().height(),
+                }),
+                _ => None,
+            })
+            .sum()
+    })
+}
+
 #[cfg(test)]
 #[path = "../tests/ui/wheel.rs"]
 mod tests;

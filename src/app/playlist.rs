@@ -307,6 +307,8 @@ impl PlaylistController {
             .resizable(true);
         self.panel.hover_image = hover_image;
         self.panel.filmstrip = filmstrip;
+        self.panel.smooth_scroll =
+            settings.bool_setting(crate::settings::keys::PLAYLIST_SMOOTH_SCROLL);
         let shown = panel.show(ui, |ui| {
             let requests = playlist_panel::playlist_panel(
                 ui,
@@ -356,11 +358,8 @@ impl PlaylistController {
         tokens: &Tokens,
         overlay_opacity: f32,
     ) {
-        let background = control_panel::panel_background(
-            tokens.chrome,
-            PlacementMode::Overlay,
-            overlay_opacity,
-        );
+        let background =
+            control_panel::panel_background(tokens.chrome, PlacementMode::Overlay, overlay_opacity);
         let size = 26.0;
         let margin = layout::COLLAPSE_BUTTON_MARGIN;
         egui::Area::new(egui::Id::new("playlist-toggle"))

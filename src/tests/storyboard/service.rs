@@ -540,3 +540,30 @@ fn keyframe_decode_is_pipelined_one_frame() {
     assert!(lookup(&mut service).is_some());
 }
 
+/// Probe: how long the UI thread blocks when a scan is paused, resumed or
+/// dropped (the hover preview does this on every item change).
+/// Run: cargo test --release probe_scan_stop_blocking -- --ignored --nocapture
+#[test]
+#[ignore] // real ffmpeg + prepared probe media
+fn probe_scan_stop_blocking() {
+    let path = "/tmp/opencode/vc/gop20_40s.mp4";
+    if !std::path::Path::new(path).exists() {
+        eprintln!("skipping: missing probe media {path}");
+        return;
+    }
+    let mut service = StoryboardService::new();
+    service.set_threads(1);
+    service.set_media(path, "probe-key", 40_000, Some(30.0));
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    service.pause_scan();
+    let pause = started.elapsed();
+    let started = std::time::Instant::now();
+    service.resume_scan();
+    let resume = started.elapsed();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    service.reset();
+    let reset = started.elapsed();
+    eprintln!("PROBE pause={pause:?} resume={resume:?} reset={reset:?}");
+}

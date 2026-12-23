@@ -25,6 +25,7 @@ pub mod keys {
     pub const CONTROLS_SHOW_REMAINING: &str = "controls/showRemaining";
     pub const FILE_DIALOG_SHOW_PREVIEWS: &str = "fileDialog/showPreviews";
     pub const PLAYLIST_FILMSTRIP: &str = "playlist/filmstrip";
+    pub const PLAYLIST_SMOOTH_SCROLL: &str = "playlist/smoothScroll";
     pub const INTERFACE_APPEARANCE_MODE: &str = "interface/appearanceMode";
     pub const INTERFACE_DARK_THEME: &str = "interface/darkTheme";
     pub const INTERFACE_LIGHT_THEME: &str = "interface/lightTheme";
@@ -91,6 +92,7 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("autoScanFolder", "true".to_string()),
         (keys::FILE_DIALOG_SHOW_PREVIEWS, "true".to_string()),
         (keys::PLAYLIST_FILMSTRIP, "true".to_string()),
+        (keys::PLAYLIST_SMOOTH_SCROLL, "true".to_string()),
         (keys::PLAYLIST_WIDTH, "260".to_string()),
         ("scanRecursive", "false".to_string()),
         (keys::PLAYLIST_REPEAT_MODE, "0".to_string()),

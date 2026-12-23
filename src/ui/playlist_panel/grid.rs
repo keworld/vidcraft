@@ -100,6 +100,9 @@ impl Default for PlaylistPanelState {
             hover_image: None,
             filmstrip: false,
             filmstrip_textures: std::collections::HashMap::new(),
+            smooth_scroll: true,
+            scroll: super::scroll::ScrollAnimation::default(),
+            last_offset: 0.0,
         }
     }
 }
@@ -243,10 +246,7 @@ fn filmstrip_image(size: egui::Vec2, pixels_per_point: f32) -> egui::ColorImage 
         let strip_x = if left { 0.0 } else { width as f32 - strip };
         fill_rounded(
             &mut image,
-            egui::Rect::from_min_size(
-                egui::pos2(strip_x, 0.0),
-                egui::vec2(strip, height as f32),
-            ),
+            egui::Rect::from_min_size(egui::pos2(strip_x, 0.0), egui::vec2(strip, height as f32)),
             0.0,
             base,
         );
@@ -254,10 +254,7 @@ fn filmstrip_image(size: egui::Vec2, pixels_per_point: f32) -> egui::ColorImage 
         for offset in &offsets {
             fill_rounded(
                 &mut image,
-                egui::Rect::from_min_size(
-                    egui::pos2(hole_x, offset * pixels_per_point),
-                    hole,
-                ),
+                egui::Rect::from_min_size(egui::pos2(hole_x, offset * pixels_per_point), hole),
                 radius,
                 hole_color,
             );
@@ -267,12 +264,7 @@ fn filmstrip_image(size: egui::Vec2, pixels_per_point: f32) -> egui::ColorImage 
 }
 
 /// Fill a rounded rectangle (pixel coordinates) into the image.
-fn fill_rounded(
-    image: &mut egui::ColorImage,
-    rect: egui::Rect,
-    radius: f32,
-    color: egui::Color32,
-) {
+fn fill_rounded(image: &mut egui::ColorImage, rect: egui::Rect, radius: f32, color: egui::Color32) {
     let width = image.size[0];
     let height = image.size[1];
     let radius = radius
@@ -327,22 +319,15 @@ pub(super) fn draw_cell(
         current,
     } = layout;
     let item = playlist.item_at(index)?;
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(cell_width, height),
-        egui::Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(cell_width, height), egui::Sense::hover());
     let id = egui::Id::new(("playlist-item", item.id));
     // Click-and-drag: a click selects, a double
     // click plays and a drag reorders.
-    let response =
-        ui.interact(rect, id, egui::Sense::click_and_drag());
+    let response = ui.interact(rect, id, egui::Sense::click_and_drag());
     response.dnd_set_drag_payload(index);
     if response.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            3.0,
-            ui.visuals().widgets.hovered.weak_bg_fill,
-        );
+        ui.painter()
+            .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     if state.selected == Some(index) {
         ui.painter().rect_filled(
@@ -351,10 +336,8 @@ pub(super) fn draw_cell(
             ui.visuals().selection.bg_fill.gamma_multiply(0.35),
         );
     }
-    let image_rect = egui::Rect::from_min_size(
-        rect.min,
-        egui::vec2(rect.width(), image_height(cell_width)),
-    );
+    let image_rect =
+        egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), image_height(cell_width)));
     let mut has_image = false;
     let texture_started = Instant::now();
     let texture = state
@@ -363,42 +346,31 @@ pub(super) fn draw_cell(
     let texture_us = texture_started.elapsed().as_micros();
     match texture {
         Some(texture) => {
-            let fitted = crate::ui::video_surface::fit_contain(
-                image_rect.shrink(2.0),
-                texture.size_vec2(),
-            );
+            let fitted =
+                crate::ui::video_surface::fit_contain(image_rect.shrink(2.0), texture.size_vec2());
             has_image = true;
             ui.painter().image(
                 texture.id(),
                 fitted,
-                egui::Rect::from_min_max(
-                    egui::Pos2::ZERO,
-                    egui::pos2(1.0, 1.0),
-                ),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
         }
         None => {
             let placeholder = image_rect.shrink(2.0);
-            ui.painter().rect_filled(
-                placeholder,
-                3.0,
-                ui.visuals().extreme_bg_color,
-            );
+            ui.painter()
+                .rect_filled(placeholder, 3.0, ui.visuals().extreme_bg_color);
             let center = placeholder.center();
-            let size =
-                (placeholder.height() * 0.12).clamp(3.0, 8.0);
-            ui.painter().add(
-                egui::Shape::convex_polygon(
-                    vec![
-                        center + egui::vec2(-size, -size),
-                        center + egui::vec2(-size, size),
-                        center + egui::vec2(size, 0.0),
-                    ],
-                    ui.visuals().weak_text_color(),
-                    egui::Stroke::NONE,
-                ),
-            );
+            let size = (placeholder.height() * 0.12).clamp(3.0, 8.0);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    center + egui::vec2(-size, -size),
+                    center + egui::vec2(-size, size),
+                    center + egui::vec2(size, 0.0),
+                ],
+                ui.visuals().weak_text_color(),
+                egui::Stroke::NONE,
+            ));
         }
     }
     // Hover animation (keyframe slideshow) drawn
@@ -413,10 +385,7 @@ pub(super) fn draw_cell(
             ui.painter().image(
                 image.texture.id(),
                 fitted,
-                egui::Rect::from_min_max(
-                    egui::Pos2::ZERO,
-                    egui::pos2(1.0, 1.0),
-                ),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
         }
@@ -482,14 +451,12 @@ pub(super) fn draw_cell(
         egui::Id::new(("playlist-remove", item.id)),
         egui::Sense::click(),
     );
-    let remove_hovered = remove_response.hovered()
-        || remove_response.has_focus();
+    let remove_hovered = remove_response.hovered() || remove_response.has_focus();
     let danger = ui.visuals().error_fg_color;
     let background = if remove_hovered {
         danger.gamma_multiply(0.25)
     } else {
-        let [r, g, b, _] =
-            ui.visuals().panel_fill.to_srgba_unmultiplied();
+        let [r, g, b, _] = ui.visuals().panel_fill.to_srgba_unmultiplied();
         egui::Color32::from_rgba_unmultiplied(
             r,
             g,
@@ -497,22 +464,14 @@ pub(super) fn draw_cell(
             (overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
         )
     };
-    ui.painter().circle_filled(
-        remove_rect.center(),
-        remove_size / 2.0,
-        background,
-    );
+    ui.painter()
+        .circle_filled(remove_rect.center(), remove_size / 2.0, background);
     let icon_color = if remove_hovered {
         danger
     } else {
         ui.visuals().text_color()
     };
-    crate::ui::icons::draw_icon(
-        ui,
-        "x",
-        remove_rect.shrink(4.5),
-        icon_color,
-    );
+    crate::ui::icons::draw_icon(ui, "x", remove_rect.shrink(4.5), icon_color);
     let mut play = None;
     let mut remove = None;
     let mut hovered = None;
@@ -523,10 +482,7 @@ pub(super) fn draw_cell(
     {
         remove = Some(index);
     }
-    if response.hovered()
-        && !remove_hovered
-        && !response.dragged()
-    {
+    if response.hovered() && !remove_hovered && !response.dragged() {
         hovered = Some(HoveredItem {
             index,
             path: item.path.clone(),

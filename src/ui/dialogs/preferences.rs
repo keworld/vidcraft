@@ -29,6 +29,7 @@ pub(super) struct PreferencesDraft {
     visualizer_fps: i32,
     visualizer_peak_hold: bool,
     visualizer_effects: bool,
+    playlist_smooth_scroll: bool,
 }
 
 impl PreferencesDraft {
@@ -59,6 +60,7 @@ impl PreferencesDraft {
             visualizer_fps: settings.int_setting(keys::VISUALIZER_FPS) as i32,
             visualizer_peak_hold: settings.bool_setting(keys::VISUALIZER_PEAK_HOLD),
             visualizer_effects: settings.bool_setting(keys::VISUALIZER_EFFECTS),
+            playlist_smooth_scroll: settings.bool_setting(keys::PLAYLIST_SMOOTH_SCROLL),
         }
     }
 }
@@ -71,6 +73,7 @@ pub(super) enum PreferencesTab {
     Playback,
     Storyboard,
     Visualizer,
+    Playlist,
     FileFolder,
     Subtitle,
     Others,
@@ -125,6 +128,7 @@ pub(super) fn show_preferences(
                     (PreferencesTab::Playback, "Playback"),
                     (PreferencesTab::Storyboard, "Storyboard"),
                     (PreferencesTab::Visualizer, "Visualizer"),
+                    (PreferencesTab::Playlist, "Playlist"),
                     (PreferencesTab::FileFolder, "File & Folder"),
                     (PreferencesTab::Subtitle, "Subtitle"),
                     (PreferencesTab::Others, "Others"),
@@ -279,6 +283,13 @@ pub(super) fn show_preferences(
                 "Animated effects (flowing colors, glow, particles, ripples)",
             );
             }
+            PreferencesTab::Playlist => {
+            ui.checkbox(
+                &mut draft.playlist_smooth_scroll,
+                "Smooth scrolling (animate the mouse wheel)",
+            );
+            ui.label("Applies to the playlist grid immediately.");
+            }
             PreferencesTab::FileFolder => {
             ui.checkbox(
                 &mut draft.show_previews,
@@ -421,6 +432,7 @@ pub(super) fn show_preferences(
                     }
                     settings.set(keys::FILE_DIALOG_SHOW_PREVIEWS, draft.show_previews);
                     settings.set(keys::PLAYLIST_FILMSTRIP, draft.filmstrip);
+                    settings.set(keys::PLAYLIST_SMOOTH_SCROLL, draft.playlist_smooth_scroll);
                     settings.set(keys::VISUALIZER_ENABLED, draft.visualizer_enabled);
                     settings.set(keys::VISUALIZER_STYLE, draft.visualizer_style.clone());
                     settings.set(keys::VISUALIZER_THEME, draft.visualizer_theme.clone());

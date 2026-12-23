@@ -14,11 +14,11 @@ use crate::storyboard::preview::{HoverImage, HoveredItem};
 
 mod captions;
 mod grid;
+mod scroll;
 
 use captions::CAPTION_BUDGET;
 use grid::{
-    cell_height, grid_columns, grid_drop_target, matches_filter,
-    preview_capacity, CELL_SPACING,
+    cell_height, grid_columns, grid_drop_target, matches_filter, preview_capacity, CELL_SPACING,
 };
 
 /// Requests the app handles after the panel ran.
@@ -69,6 +69,12 @@ pub struct PlaylistPanelState {
     filmstrip_textures: std::collections::HashMap<(u32, u32), egui::TextureHandle>,
     /// Keyframe animation to draw over one item (set by the app).
     pub hover_image: Option<HoverImage>,
+    /// Animate wheel scrolling of the grid (`playlist/smoothScroll`).
+    pub smooth_scroll: bool,
+    /// Offset animation while smooth scrolling.
+    scroll: scroll::ScrollAnimation,
+    /// Offset the scroll area showed last frame (points).
+    last_offset: f32,
 }
 
 impl std::fmt::Debug for PlaylistPanelState {
@@ -161,7 +167,10 @@ pub fn playlist_panel(
                 (SortMode::Size, "Size"),
                 (SortMode::Creation, "Creation time"),
             ] {
-                if ui.selectable_label(state.sort_mode == mode, label).clicked() {
+                if ui
+                    .selectable_label(state.sort_mode == mode, label)
+                    .clicked()
+                {
                     state.sort_mode = mode;
                     let _ = playlist.sort_items(mode, state.sort_ascending);
                     ui.close();
@@ -249,12 +258,12 @@ pub fn playlist_panel(
         ui.cursor().min,
         egui::vec2(ui.available_width(), list_height),
     );
-    if ui
+    let pointer_over_list = ui
         .ctx()
         .pointer_hover_pos()
-        .is_some_and(|pos| list_rect.contains(pos))
-        && ui.input(|input| input.modifiers.ctrl)
-    {
+        .is_some_and(|pos| list_rect.contains(pos));
+    let ctrl = ui.input(|input| input.modifiers.ctrl);
+    if pointer_over_list && ctrl {
         let notches = crate::ui::wheel::notches(ui, egui::Id::new("playlist-preview-zoom"));
         if notches != 0 {
             ui.input_mut(|input| {
@@ -278,73 +287,107 @@ pub fn playlist_panel(
         .textures
         .reserve(preview_capacity(columns, list_height, height));
     let rows = visible.len().div_ceil(columns);
+    // Smooth scrolling: own the wheel over the grid and animate the offset.
+    // Off (or Ctrl held for zoom) leaves egui's stock behavior.
+    let now = std::time::Instant::now();
+    let content_height =
+        rows as f32 * height + rows.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
+    let max_offset = (content_height - list_height).max(0.0);
+    if state.smooth_scroll && pointer_over_list && !ctrl {
+        let delta = crate::ui::wheel::scroll_points(ui);
+        if delta != 0.0 {
+            state
+                .scroll
+                .wheel(delta, max_offset, state.last_offset, now);
+            // Consumed: the scroll area must not apply the same notch again.
+            ui.input_mut(|input| {
+                input.smooth_scroll_delta.y = 0.0;
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::MouseWheel { .. }));
+            });
+        }
+    }
+    let animated_offset = state.scroll.step(now, max_offset);
     // Probe sub-timers: where a resize frame spends its time.
     let mut texture_us = 0u128;
     let mut elide_us = 0u128;
     let grid_started = std::time::Instant::now();
-    let (_, dropped) = ui
+    let (zone, dropped) = ui
         .allocate_ui(egui::Vec2::new(ui.available_width(), list_height), |ui| {
             ui.dnd_drop_zone::<usize, _>(egui::Frame::NONE, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show_rows(ui, height, rows, |ui, row_range| {
-                        if visible.is_empty() {
-                            ui.label(
-                                egui::RichText::new(if playlist.is_empty() {
-                                    "Playlist is empty"
-                                } else {
-                                    "No items match the filter"
-                                })
-                                .color(ui.visuals().weak_text_color()),
-                            );
-                            return;
-                        }
-                        // Only the rows inside the scroll viewport are laid
-                        // out: a 10k-item playlist costs O(visible), not O(n).
-                        for row in row_range {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = CELL_SPACING;
-                                for column in 0..columns {
-                                    let position = row * columns + column;
-                                    if position >= visible.len() {
-                                        break;
-                                    }
-                                    let index = visible[position];
-                                    let Some(cell) = grid::draw_cell(
-                                        ui,
-                                        playlist,
-                                        state,
-                                        grid::CellLayout {
-                                            index,
-                                            width: cell_width,
-                                            height,
-                                            caption_deadline,
-                                            overlay_opacity,
-                                            current,
-                                        },
-                                    ) else {
-                                        continue;
-                                    };
-                                    texture_us += cell.texture_us;
-                                    elide_us += cell.elide_us;
-                                    if cell.play.is_some() {
-                                        play = cell.play;
-                                    }
-                                    if cell.remove.is_some() {
-                                        remove = cell.remove;
-                                    }
-                                    if cell.hovered.is_some() {
-                                        hovered = cell.hovered;
-                                    }
-                                    cells.push((index, cell.rect));
+                let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if let Some(offset) = animated_offset {
+                    scroll_area = scroll_area.vertical_scroll_offset(offset);
+                }
+                scroll_area.show_rows(ui, height, rows, |ui, row_range| {
+                    if visible.is_empty() {
+                        ui.label(
+                            egui::RichText::new(if playlist.is_empty() {
+                                "Playlist is empty"
+                            } else {
+                                "No items match the filter"
+                            })
+                            .color(ui.visuals().weak_text_color()),
+                        );
+                        return;
+                    }
+                    // Only the rows inside the scroll viewport are laid
+                    // out: a 10k-item playlist costs O(visible), not O(n).
+                    for row in row_range {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = CELL_SPACING;
+                            for column in 0..columns {
+                                let position = row * columns + column;
+                                if position >= visible.len() {
+                                    break;
                                 }
-                            });
-                        }
-                    });
+                                let index = visible[position];
+                                let Some(cell) = grid::draw_cell(
+                                    ui,
+                                    playlist,
+                                    state,
+                                    grid::CellLayout {
+                                        index,
+                                        width: cell_width,
+                                        height,
+                                        caption_deadline,
+                                        overlay_opacity,
+                                        current,
+                                    },
+                                ) else {
+                                    continue;
+                                };
+                                texture_us += cell.texture_us;
+                                elide_us += cell.elide_us;
+                                if cell.play.is_some() {
+                                    play = cell.play;
+                                }
+                                if cell.remove.is_some() {
+                                    remove = cell.remove;
+                                }
+                                if cell.hovered.is_some() {
+                                    hovered = cell.hovered;
+                                }
+                                cells.push((index, cell.rect));
+                            }
+                        });
+                    }
+                })
             })
         })
         .inner;
     state.hovered = hovered;
+    // The offset the scroll area really shows: the user may have dragged the
+    // scrollbar (their position wins over the animation).
+    state.last_offset = zone.inner.state.offset.y;
+    if let Some(offset) = animated_offset {
+        if (state.last_offset - offset).abs() > 2.0 {
+            state.scroll.cancel();
+        } else if state.scroll.is_active() {
+            ui.ctx().request_repaint();
+        }
+    }
     let grid_us = grid_started.elapsed().as_micros();
 
     if let Some(from) = dropped.map(|index| *index) {
