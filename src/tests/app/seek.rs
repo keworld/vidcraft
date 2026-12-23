@@ -36,3 +36,28 @@ fn pending_seek_is_painted_only_for_its_entry() {
     assert_eq!(pending_seek_target(Some((2, 42.0)), Some(3)), None);
     assert_eq!(pending_seek_target(None, Some(2)), None);
 }
+
+#[test]
+fn chapter_marks_rebuild_only_when_the_revision_changes() {
+    let chapters = vec![
+        crate::player::Chapter {
+            time: 0.0,
+            title: "Intro".to_string(),
+        },
+        crate::player::Chapter {
+            time: 60.0,
+            title: "Verse".to_string(),
+        },
+    ];
+    let mut cached = 7;
+    // Same revision: nothing to rebuild.
+    assert_eq!(chapter_marks_if_stale(&mut cached, 7, &chapters), None);
+    // A new revision (chapters arrived after FILE_LOADED): rebuild once.
+    let marks = chapter_marks_if_stale(&mut cached, 8, &chapters).expect("rebuild");
+    assert_eq!(cached, 8);
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[1].time, 60.0);
+    assert_eq!(marks[1].title, "Verse");
+    // And not again.
+    assert_eq!(chapter_marks_if_stale(&mut cached, 8, &chapters), None);
+}

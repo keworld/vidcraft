@@ -2,13 +2,13 @@
 
 use std::time::{Duration, Instant};
 
+use super::core::{normalize_position, Player};
 use super::mpv::{
     self, mpv_event, mpv_event_end_file, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR,
-    MPV_END_FILE_REASON_QUIT, MPV_END_FILE_REASON_STOP, MPV_EVENT_END_FILE,
-    MPV_EVENT_FILE_LOADED, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE,
+    MPV_END_FILE_REASON_QUIT, MPV_END_FILE_REASON_STOP, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
+    MPV_EVENT_GET_PROPERTY_REPLY, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE,
 };
 use super::types::{EndReason as EndReasonT, PlaybackState as PlaybackStateT};
-use super::core::{normalize_position, Player};
 
 impl Player {
     /// Apply one mpv event to the cached state.
@@ -52,11 +52,14 @@ impl Player {
                 self.state = PlaybackStateT::Playing;
                 self.seeking = false;
                 self.file_generation = self.file_generation.wrapping_add(1);
-                let mut flag = 1;
-                if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
-                    self.seekable = flag != 0;
-                }
-                self.chapters = self.read_chapters();
+                // No property read here: while mpv loads a file the core
+                // lock is held and a synchronous read blocked the UI thread
+                // for ~195 ms. Observed properties (seekable included)
+                // arrive as events carrying their values; the chapter list
+                // is requested asynchronously and decoded on its reply.
+                self.chapters.clear();
+                self.chapters_revision = self.chapters_revision.wrapping_add(1);
+                self.request_chapters();
             }
             MPV_EVENT_PROPERTY_CHANGE => {
                 if ev.data.is_null() {
@@ -65,13 +68,14 @@ impl Player {
                 let Some(name) = self.observed.get(&ev.reply_userdata).cloned() else {
                     return;
                 };
+                // The value travels inside the event: never call
+                // mpv_get_property here (it blocks during file loading).
+                let property = unsafe { &*(ev.data as *const mpv::mpv_event_property) };
                 match name.as_str() {
                     "pause" => {
-                        let mut flag = 0;
-                        if mpv::get_property_flag(self.handle, "pause", &mut flag) >= 0 {
-                            let paused = flag != 0;
+                        if let Some(flag) = flag_value(property) {
                             if !self.idle {
-                                self.state = if paused {
+                                self.state = if flag != 0 {
                                     PlaybackStateT::Paused
                                 } else {
                                     PlaybackStateT::Playing
@@ -80,9 +84,8 @@ impl Player {
                         }
                     }
                     "duration" => {
-                        let mut v = 0.0;
-                        if mpv::get_property_double(self.handle, "duration", &mut v) >= 0 {
-                            self.duration = v;
+                        if let Some(value) = double_value(property) {
+                            self.duration = value;
                         }
                     }
                     "time-pos" => {
@@ -93,40 +96,37 @@ impl Player {
                             return;
                         }
                         let now = Instant::now();
-                        if now.duration_since(self.last_position_signal) >= Duration::from_millis(250) {
-                            let mut v = 0.0;
-                            if mpv::get_property_double(self.handle, "time-pos", &mut v) >= 0 {
+                        if now.duration_since(self.last_position_signal)
+                            >= Duration::from_millis(250)
+                        {
+                            if let Some(value) = double_value(property) {
                                 self.last_position_signal = now;
-                                self.position = normalize_position(v);
+                                self.position = normalize_position(value);
                             }
                         }
                     }
                     "volume" => {
-                        let mut v = 0.0;
-                        if mpv::get_property_double(self.handle, "volume", &mut v) >= 0 {
-                            self.volume = v.round() as i32;
+                        if let Some(value) = double_value(property) {
+                            self.volume = value.round() as i32;
                         }
                     }
                     "mute" => {
-                        let mut flag = 0;
-                        if mpv::get_property_flag(self.handle, "mute", &mut flag) >= 0 {
+                        if let Some(flag) = flag_value(property) {
                             self.mute = flag != 0;
                         }
                     }
                     "speed" => {
-                        let mut v = 0.0;
-                        if mpv::get_property_double(self.handle, "speed", &mut v) >= 0 {
-                            self.speed = v;
+                        if let Some(value) = double_value(property) {
+                            self.speed = value;
                         }
                     }
                     "media-title" => {
-                        if let Some(title) = mpv::get_property_string(self.handle, "media-title") {
+                        if let Some(title) = string_value(property) {
                             self.title = title;
                         }
                     }
                     "idle-active" => {
-                        let mut flag = 1;
-                        if mpv::get_property_flag(self.handle, "idle-active", &mut flag) >= 0 {
+                        if let Some(flag) = flag_value(property) {
                             self.idle = flag != 0;
                             if self.idle {
                                 self.state = PlaybackStateT::Idle;
@@ -140,8 +140,7 @@ impl Player {
                         if self.idle {
                             return;
                         }
-                        let mut flag = 1;
-                        if mpv::get_property_flag(self.handle, "seekable", &mut flag) >= 0 {
+                        if let Some(flag) = flag_value(property) {
                             self.seekable = flag != 0;
                         }
                     }
@@ -152,7 +151,64 @@ impl Player {
                 // The seek (or unpause) is complete: the new frame is ready.
                 self.seeking = false;
             }
+            MPV_EVENT_GET_PROPERTY_REPLY => {
+                if ev.data.is_null() {
+                    return;
+                }
+                let Some(generation) = super::chapters::chapter_reply_generation(ev.reply_userdata)
+                else {
+                    return;
+                };
+                // A reply for an older file must not replace the current
+                // file's chapters.
+                if generation != self.file_generation {
+                    return;
+                }
+                let property = unsafe { &*(ev.data as *const mpv::mpv_event_property) };
+                if property.format != mpv::MPV_FORMAT_NODE || property.data.is_null() {
+                    return;
+                }
+                let node = property.data as *mut mpv::mpv_node;
+                let parsed = super::chapters::chapters_from_node(unsafe { &*node });
+                // The node contents are mpv-owned: free them once copied.
+                mpv::free_node_contents(node);
+                self.chapters = parsed;
+                self.chapters_revision = self.chapters_revision.wrapping_add(1);
+            }
             _ => {}
         }
     }
 }
+
+/// FLAG value carried by a property change (no mpv call).
+fn flag_value(property: &mpv::mpv_event_property) -> Option<i32> {
+    (property.format == mpv::MPV_FORMAT_FLAG && !property.data.is_null())
+        .then(|| unsafe { *(property.data as *const i32) })
+}
+
+/// DOUBLE value carried by a property change (no mpv call).
+fn double_value(property: &mpv::mpv_event_property) -> Option<f64> {
+    (property.format == mpv::MPV_FORMAT_DOUBLE && !property.data.is_null())
+        .then(|| unsafe { *(property.data as *const f64) })
+}
+
+/// STRING value carried by a property change (no mpv call): the data points
+/// at a `char*` owned by mpv, valid during the event.
+fn string_value(property: &mpv::mpv_event_property) -> Option<String> {
+    if property.format != mpv::MPV_FORMAT_STRING || property.data.is_null() {
+        return None;
+    }
+    let text = unsafe { *(property.data as *const *const std::os::raw::c_char) };
+    if text.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[cfg(test)]
+#[path = "../tests/player/events.rs"]
+mod tests;

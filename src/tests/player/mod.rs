@@ -1,8 +1,7 @@
 //! Tests for `src/player/mod`.
+use super::core::normalize_position;
 use super::*;
-use crate::player::mpv::{
-    mpv_event, mpv_event_end_file, MPV_END_FILE_REASON_EOF,
-};
+use crate::player::mpv::{mpv_event, mpv_event_end_file, MPV_END_FILE_REASON_EOF};
 use std::time::Duration;
 
 #[test]
@@ -183,7 +182,56 @@ impl Player {
         }
         let mut value = 0.0;
         if super::mpv::get_property_double(self.handle, "time-pos", &mut value) >= 0 {
-            self.position = super::normalize_position(value);
+            self.position = normalize_position(value);
         }
     }
+}
+
+/// Manual probe: where the UI thread blocks on a file switch.
+/// Run: cargo test --release probe_file_switch_blocking -- --ignored --nocapture
+#[test]
+#[ignore = "manual probe: needs /tmp/opencode/vc media"]
+fn probe_file_switch_blocking() {
+    let path = "/tmp/opencode/vc/gop20_40s.mp4";
+    if !std::path::Path::new(path).exists() {
+        eprintln!("skipping: missing probe media {path}");
+        return;
+    }
+    let mut player = Player::new();
+    player.initialize(true).expect("headless init");
+    player.load(path, "").expect("load");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while player.duration() <= 0.0 && Instant::now() < deadline {
+        player.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    player.process_events();
+    // Switch files exactly like the playlist does (load + pause).
+    player.load(path, "").expect("load");
+    let _ = player.pause();
+    let started = Instant::now();
+    let mut events = 0;
+    let mut worst = Duration::ZERO;
+    while started.elapsed() < Duration::from_secs(5) {
+        let measured = Instant::now();
+        let event = mpv::wait_event(player.handle, 0.0);
+        let wait = measured.elapsed();
+        let Some(event) = event else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let measured = Instant::now();
+        player.handle_event(event);
+        let handle = measured.elapsed();
+        events += 1;
+        worst = worst.max(wait + handle);
+        if wait + handle > Duration::from_millis(5) {
+            eprintln!(
+                "PROBE event_id={} wait={wait:?} handle={handle:?}",
+                event.event_id
+            );
+        }
+    }
+    eprintln!("PROBE events={events} worst={worst:?}");
 }

@@ -17,6 +17,7 @@ pub type mpv_format = i32;
 
 // Event ids (client.h).
 pub const MPV_EVENT_NONE: mpv_event_id = 0;
+pub const MPV_EVENT_GET_PROPERTY_REPLY: mpv_event_id = 3;
 pub const MPV_EVENT_END_FILE: mpv_event_id = 7;
 pub const MPV_EVENT_FILE_LOADED: mpv_event_id = 8;
 pub const MPV_EVENT_PLAYBACK_RESTART: mpv_event_id = 21;
@@ -29,10 +30,57 @@ pub const MPV_END_FILE_REASON_QUIT: mpv_end_file_reason = 3;
 pub const MPV_END_FILE_REASON_ERROR: mpv_end_file_reason = 4;
 
 // Property formats (client.h).
-pub const MPV_FORMAT_NONE: mpv_format = 0;
+pub const MPV_FORMAT_STRING: mpv_format = 1;
 pub const MPV_FORMAT_FLAG: mpv_format = 3;
 pub const MPV_FORMAT_INT64: mpv_format = 4;
 pub const MPV_FORMAT_DOUBLE: mpv_format = 5;
+pub const MPV_FORMAT_NODE: mpv_format = 6;
+pub const MPV_FORMAT_NODE_ARRAY: mpv_format = 7;
+pub const MPV_FORMAT_NODE_MAP: mpv_format = 8;
+
+/// Tagged union value delivered for MPV_FORMAT_NODE replies (client.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mpv_node {
+    pub u: mpv_node_union,
+    pub format: mpv_format,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union mpv_node_union {
+    pub string: *mut c_char,
+    pub flag: c_int,
+    pub int64: i64,
+    pub double_: f64,
+    pub list: *mut mpv_node_list,
+    pub ba: *mut mpv_byte_array,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct mpv_node_list {
+    pub num: c_int,
+    pub values: *mut mpv_node,
+    /// Key of each value for MPV_FORMAT_NODE_MAP (null for arrays).
+    pub keys: *mut *mut c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct mpv_byte_array {
+    pub data: *mut c_void,
+    pub size: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct mpv_event_property {
+    pub name: *const c_char,
+    pub format: mpv_format,
+    /// Points at the value when `format` is not NONE (null if unavailable).
+    pub data: *mut c_void,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +136,13 @@ extern "C" {
         name: *const c_char,
         format: mpv_format,
     ) -> c_int;
+    pub fn mpv_get_property_async(
+        mpv_handle: *mut c_void,
+        reply_userdata: u64,
+        name: *const c_char,
+        format: mpv_format,
+    ) -> c_int;
+    pub fn mpv_free_node_contents(node: *mut mpv_node);
     pub fn mpv_request_event(mpv_handle: *mut c_void, event: mpv_event_id, enable: c_int) -> c_int;
     pub fn mpv_wait_event(mpv_handle: *mut c_void, timeout: c_double) -> *mut mpv_event;
     pub fn mpv_set_wakeup_callback(
@@ -253,6 +308,23 @@ pub fn observe_property(
 
 pub fn request_event(handle: *mut c_void, event: mpv_event_id, enable: c_int) -> c_int {
     unsafe { mpv_request_event(handle, event, enable) }
+}
+
+/// Read a property without blocking: the value arrives later as
+/// MPV_EVENT_GET_PROPERTY_REPLY with `reply_userdata`.
+pub fn get_property_async(
+    handle: *mut c_void,
+    reply_userdata: u64,
+    name: &str,
+    format: mpv_format,
+) -> c_int {
+    let name = cstr(name);
+    unsafe { mpv_get_property_async(handle, reply_userdata, name.as_ptr(), format) }
+}
+
+/// Free the contents of a node delivered by mpv (the node itself is ours).
+pub fn free_node_contents(node: *mut mpv_node) {
+    unsafe { mpv_free_node_contents(node) };
 }
 
 pub fn wait_event(handle: *mut c_void, timeout: c_double) -> Option<mpv_event> {

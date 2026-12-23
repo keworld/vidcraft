@@ -11,6 +11,7 @@ pub mod mpv;
 pub mod renderer;
 pub mod types;
 
+mod chapters;
 mod commands;
 mod core;
 mod events;
@@ -20,15 +21,11 @@ pub mod media;
 
 pub use core::{Chapter, Player, VideoPicture};
 
-use core::normalize_position;
-
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::Instant;
 
-use crate::player::mpv::{
-    MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE, MPV_FORMAT_DOUBLE,
-};
+use crate::player::mpv::{MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE};
 use crate::player::types::{
     EndReason as EndReasonT, PlaybackState as PlaybackStateT, Status as StatusT,
 };
@@ -48,6 +45,7 @@ impl Player {
             idle: true,
             seekable: true,
             chapters: Vec::new(),
+            chapters_revision: 0,
             observed: HashMap::new(),
             next_userdata: 1,
             last_position_signal: Instant::now(),
@@ -110,24 +108,21 @@ impl Player {
                 format!("mpv_initialize failed: {message}"),
             ));
         }
-        // Observe properties.
+        // Observe properties with their real format: mpv then delivers the
+        // value inside the change event and the UI never has to call
+        // mpv_get_property (which blocks while the core loads a file).
         let props = [
-            "pause",
-            "duration",
-            "time-pos",
-            "volume",
-            "mute",
-            "speed",
-            "media-title",
-            "idle-active",
-            "seekable",
+            ("pause", mpv::MPV_FORMAT_FLAG),
+            ("duration", mpv::MPV_FORMAT_DOUBLE),
+            ("time-pos", mpv::MPV_FORMAT_DOUBLE),
+            ("volume", mpv::MPV_FORMAT_DOUBLE),
+            ("mute", mpv::MPV_FORMAT_FLAG),
+            ("speed", mpv::MPV_FORMAT_DOUBLE),
+            ("media-title", mpv::MPV_FORMAT_STRING),
+            ("idle-active", mpv::MPV_FORMAT_FLAG),
+            ("seekable", mpv::MPV_FORMAT_FLAG),
         ];
-        for name in props {
-            let format = if name == "time-pos" {
-                MPV_FORMAT_DOUBLE
-            } else {
-                mpv::MPV_FORMAT_NONE
-            };
+        for (name, format) in props {
             if mpv::observe_property(handle, self.next_userdata, name, format) < 0 {
                 mpv::destroy(handle);
                 return Err(StatusT::error(
@@ -138,7 +133,13 @@ impl Player {
             self.next_userdata += 1;
         }
         // Request events.
-        for event in [MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE] {
+        for event in [
+            MPV_EVENT_END_FILE,
+            MPV_EVENT_FILE_LOADED,
+            MPV_EVENT_PROPERTY_CHANGE,
+            mpv::MPV_EVENT_PLAYBACK_RESTART,
+            mpv::MPV_EVENT_GET_PROPERTY_REPLY,
+        ] {
             if mpv::request_event(handle, event, 1) < 0 {
                 mpv::destroy(handle);
                 return Err(StatusT::error(
@@ -191,36 +192,18 @@ impl Player {
         }
     }
 
-    /// Read the chapter list through the per-index property paths
-    /// (`chapter-list/count`, `chapter-list/N/time|title`), which the mpv
-    /// property system exposes without node parsing.
-    pub(super) fn read_chapters(&self) -> Vec<Chapter> {
-        let mut count: i64 = 0;
-        if mpv::get_property_int64(self.handle, "chapter-list/count", &mut count) < 0 || count <= 0 {
-            return Vec::new();
+    /// Ask mpv for the chapter list without blocking: the reply arrives as
+    /// MPV_EVENT_GET_PROPERTY_REPLY (see player::chapters).
+    pub(super) fn request_chapters(&mut self) {
+        if self.handle.is_null() || !self.initialized {
+            return;
         }
-        let mut chapters = Vec::new();
-        for index in 0..count.min(2000) {
-            let mut time = 0.0;
-            if mpv::get_property_double(
-                self.handle,
-                &format!("chapter-list/{index}/time"),
-                &mut time,
-            ) < 0
-            {
-                continue;
-            }
-            let title = mpv::get_property_string(
-                self.handle,
-                &format!("chapter-list/{index}/title"),
-            )
-            .unwrap_or_default();
-            chapters.push(Chapter {
-                time: normalize_position(time),
-                title,
-            });
-        }
-        chapters
+        mpv::get_property_async(
+            self.handle,
+            chapters::chapter_request_id(self.file_generation),
+            "chapter-list",
+            mpv::MPV_FORMAT_NODE,
+        );
     }
 
     // ----- subtitles ---------------------------------------------------------
@@ -279,6 +262,12 @@ impl Player {
     /// Chapters of the loaded file, in playback order.
     pub fn chapters(&self) -> &[Chapter] {
         &self.chapters
+    }
+
+    /// Revision of the chapter list: changes when a file's chapters arrive,
+    /// so UI caches rebuild only then.
+    pub fn chapters_revision(&self) -> u64 {
+        self.chapters_revision
     }
 
     pub fn volume(&self) -> i32 {

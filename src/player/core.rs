@@ -40,6 +40,8 @@ pub struct Player {
     pub(super) idle: bool,
     pub(super) seekable: bool,
     pub(super) chapters: Vec<Chapter>,
+    /// Bumped whenever the chapter list changes (UI caches key on it).
+    pub(super) chapters_revision: u64,
     pub(super) observed: HashMap<u64, String>,
     pub(super) next_userdata: u64,
     pub(super) last_position_signal: Instant,
@@ -59,4 +61,3 @@ pub(super) fn normalize_position(raw: f64) -> f64 {
         0.0
     }
 }
-

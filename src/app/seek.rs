@@ -76,8 +76,11 @@ pub(crate) struct SeekController {
     /// Play state before a cursor drag paused the file (`Some` while dragging).
     pub(crate) scrub_resume: Option<bool>,
     pub(crate) ab_loop: Option<seek_bar::AbLoop>,
-    /// Chapter ticks for the bar, rebuilt only when a file loads.
+    /// Chapter ticks for the bar, rebuilt only when the player's chapter
+    /// revision changes (a file's chapters may arrive after FILE_LOADED).
     pub(crate) chapter_marks: Vec<seek_bar::ChapterMark>,
+    /// Revision the marks were built from.
+    chapter_revision: u64,
     pub(crate) resume_offer: Option<f64>,
     pub(crate) resume_check_pending: bool,
     pub(crate) last_resume_save: Instant,
@@ -93,6 +96,7 @@ impl SeekController {
             scrub_resume: None,
             ab_loop: None,
             chapter_marks: Vec::new(),
+            chapter_revision: 0,
             resume_offer: None,
             resume_check_pending: false,
             last_resume_save: Instant::now(),
@@ -229,6 +233,7 @@ impl SeekController {
             hover_thumbnail,
             overlay_thumbnail,
         } = context;
+        self.sync_chapters(player);
         let mut reload = None;
         let duration = player.duration();
         let known = duration.is_finite() && duration > 0.0;
@@ -572,22 +577,48 @@ impl SeekController {
         }
     }
 
+    /// Rebuild the chapter marks when the player's chapter list changed.
+    pub(crate) fn sync_chapters(&mut self, player: &Player) {
+        if let Some(marks) = chapter_marks_if_stale(
+            &mut self.chapter_revision,
+            player.chapters_revision(),
+            player.chapters(),
+        ) {
+            self.chapter_marks = marks;
+        }
+    }
+
     /// A new video is loaded: chapter marks and resume memory belong to it.
     pub(crate) fn on_video_loaded(&mut self, player: &Player) {
-        self.chapter_marks = player
-            .chapters()
-            .iter()
-            .map(|chapter| seek_bar::ChapterMark {
-                time: chapter.time,
-                title: chapter.title.clone(),
-            })
-            .collect();
+        self.sync_chapters(player);
         self.resume_offer = None;
         self.resume_check_pending = true;
         self.last_resume_save = Instant::now();
         self.scrub_resume = None;
         self.seek_handoff = None;
     }
+}
+
+/// Marks for the current chapter list, or `None` while the cached revision
+/// is still current.
+fn chapter_marks_if_stale(
+    cached_revision: &mut u64,
+    revision: u64,
+    chapters: &[crate::player::Chapter],
+) -> Option<Vec<seek_bar::ChapterMark>> {
+    if *cached_revision == revision {
+        return None;
+    }
+    *cached_revision = revision;
+    Some(
+        chapters
+            .iter()
+            .map(|chapter| seek_bar::ChapterMark {
+                time: chapter.time,
+                title: chapter.title.clone(),
+            })
+            .collect(),
+    )
 }
 
 /// Playlist entry to reload when an action needs a loaded file again
