@@ -95,6 +95,9 @@ impl Mpris {
     /// Start the MPRIS server thread. `None` only when the thread cannot be
     /// spawned; a missing D-Bus session disables the server with a log line.
     pub fn start() -> Option<Self> {
+        // Remove leftover artwork files from previous runs that exited
+        // abnormally (kill/crash) and therefore could not clean up.
+        cleanup_stale_art_in(&std::env::temp_dir(), std::process::id());
         let (updates, update_rx) = async_channel::unbounded();
         let (command_tx, commands) = mpsc::channel();
         std::thread::Builder::new()
@@ -187,6 +190,16 @@ impl Mpris {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+}
+
+// The app drops the Mpris handle when it exits; removing the artwork file
+// here also covers a normal exit (files were only removed on track change).
+impl Drop for Mpris {
+    fn drop(&mut self) {
+        self.drop_art();
+        // Also sweep stale leftovers from previous crashed/killed runs.
+        cleanup_stale_art_in(&std::env::temp_dir(), std::process::id());
     }
 }
 
@@ -340,6 +353,32 @@ fn write_art(png: &[u8], serial: u64) -> Option<String> {
     ));
     std::fs::write(&path, png).ok()?;
     Some(format!("file://{}", path.display()))
+}
+
+/// Remove leftover `vidcraft-art-<pid>-<serial>.png` files in `dir` that belong
+/// to dead processes. Files owned by the current process or a still-running
+/// process are left alone.
+fn cleanup_stale_art_in(dir: &std::path::Path, current_pid: u32) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("vidcraft-art-") else { continue };
+        let Some(rest) = rest.strip_suffix(".png") else { continue };
+        let Some((pid_str, _serial)) = rest.rsplit_once('-') else { continue };
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        if pid == current_pid {
+            continue;
+        }
+        // Linux: a live process has /proc/<pid>. Leave other running instances'
+        // artwork alone; remove only files whose owner is no longer running.
+        if std::path::Path::new("/proc").join(pid.to_string()).exists() {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
 }
 
 /// Center RGB pixels on a square RGBA canvas (opaque black bars).
