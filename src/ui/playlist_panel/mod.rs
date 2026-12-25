@@ -173,6 +173,7 @@ pub fn playlist_panel(
                 {
                     state.sort_mode = mode;
                     let _ = playlist.sort_items(mode, state.sort_ascending);
+                    requests.push(PlaylistRequest::Persist);
                     ui.close();
                 }
             }
@@ -184,6 +185,7 @@ pub fn playlist_panel(
                 {
                     state.sort_ascending = ascending;
                     let _ = playlist.sort_items(state.sort_mode, ascending);
+                    requests.push(PlaylistRequest::Persist);
                     ui.close();
                 }
             }

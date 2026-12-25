@@ -35,6 +35,24 @@ pub enum SortMode {
     Creation,
 }
 
+impl SortMode {
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Creation => "creation",
+        }
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "size" => Self::Size,
+            "creation" => Self::Creation,
+            _ => Self::Name,
+        }
+    }
+}
+
 /// The playlist: ordered items plus the current id.
 #[derive(Debug, Default)]
 pub struct Playlist {

@@ -35,6 +35,8 @@ pub mod keys {
     pub const PLAYBACK_SEEK_THROTTLE_MS: &str = "playback/seekThrottleMs";
     pub const PLAYLIST_REPEAT_MODE: &str = "playlist/repeatMode";
     pub const PLAYLIST_SHUFFLE: &str = "playlist/shuffle";
+    pub const PLAYLIST_SORT_MODE: &str = "playlist/sortMode";
+    pub const PLAYLIST_SORT_ASCENDING: &str = "playlist/sortAscending";
     pub const PLAYLIST_STOP_AFTER_CURRENT: &str = "playlist/stopAfterCurrent";
     pub const PLAYLIST_WIDTH: &str = "playlist/width";
     pub const STORYBOARD_ENABLED: &str = "storyboard/enabled";
@@ -97,6 +99,8 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         ("scanRecursive", "false".to_string()),
         (keys::PLAYLIST_REPEAT_MODE, "0".to_string()),
         (keys::PLAYLIST_SHUFFLE, "false".to_string()),
+        (keys::PLAYLIST_SORT_MODE, "name".to_string()),
+        (keys::PLAYLIST_SORT_ASCENDING, "true".to_string()),
         (keys::PLAYLIST_STOP_AFTER_CURRENT, "false".to_string()),
         ("recentFiles", String::new()),
         // PhotoCraft appearance prefs (port of interface.* keys).

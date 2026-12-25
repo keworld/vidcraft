@@ -68,11 +68,18 @@ impl PlaylistController {
         let recent =
             RecentFiles::from_setting(settings.get(recent_files::SETTINGS_KEY).unwrap_or(""));
         // Preview width is persisted (Ctrl+wheel zoom in the playlist).
-        let panel = PlaylistPanelState::with_preview_width(
+        let mut panel = PlaylistPanelState::with_preview_width(
             settings
                 .get_f64("playlist/previewWidth")
                 .map(|width| width as f32),
         );
+        // Restore the sort selection (default: name, ascending).
+        panel.sort_mode = crate::playlist::SortMode::from_setting(
+            settings
+                .get(keys::PLAYLIST_SORT_MODE)
+                .unwrap_or("name"),
+        );
+        panel.sort_ascending = settings.bool_setting(keys::PLAYLIST_SORT_ASCENDING);
         Self {
             playlist: Playlist::new(),
             order,
@@ -243,6 +250,16 @@ impl PlaylistController {
         let shuffle = self.order.shuffle();
         if settings.get_bool(keys::PLAYLIST_SHUFFLE) != Some(shuffle) {
             settings.set(keys::PLAYLIST_SHUFFLE, shuffle);
+            let _ = settings.save();
+        }
+        let sort_mode = self.panel.sort_mode.as_setting();
+        if settings.get(keys::PLAYLIST_SORT_MODE) != Some(sort_mode) {
+            settings.set(keys::PLAYLIST_SORT_MODE, sort_mode);
+            let _ = settings.save();
+        }
+        let sort_ascending = self.panel.sort_ascending;
+        if settings.get_bool(keys::PLAYLIST_SORT_ASCENDING) != Some(sort_ascending) {
+            settings.set(keys::PLAYLIST_SORT_ASCENDING, sort_ascending);
             let _ = settings.save();
         }
     }
