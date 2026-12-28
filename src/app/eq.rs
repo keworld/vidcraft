@@ -163,9 +163,12 @@ impl EqController {
             .is_none_or(|at| now.saturating_duration_since(at) >= SYNC_INTERVAL);
         if media_changed || seek_done || due {
             self.last_sync = Some(now);
-            if media_changed || seek_done {
-                // Seek / file load rebuilds mpv's filter graph: re-commit the
-                // full configuration so values survive (spec §5.1).
+            if media_changed {
+                // File load rebuilds mpv's filter graph: re-commit the full
+                // configuration so values survive. Do NOT re-commit on seek:
+                // mpv keeps the filter graph across seeks, and re-adding the
+                // EQ filter resets audio playback position (causes mp3 seeks
+                // to jump audio back to start).
                 self.commit();
             }
             if self.eq_applies(playlist, player) {

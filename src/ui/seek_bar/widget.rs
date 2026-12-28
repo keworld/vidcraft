@@ -200,10 +200,12 @@ pub fn seek_bar_ui_ex(
                 if let Some(pos) = pointer {
                     // Commit to what the tooltip showed: an image that is still
                     // current decides the time, the cursor is the fallback.
+                    // Ignore static cover art frames (e.g. mp3 attached picture at
+                    // t=0) that are far from the actual pointer position.
                     let cursor = target_from_pointer(pos.x, rect, duration);
                     let target = input
                         .preview_image
-                        .filter(|image| image.current)
+                        .filter(|image| image.current && (image.time - cursor).abs() <= 30.0)
                         .map(|image| image.time)
                         .unwrap_or(cursor);
                     output.commit = Some(clamp_seek_target(target, duration));
@@ -370,9 +372,14 @@ pub fn seek_bar_ui_ex(
                         output.preview = Some(SeekPreview { time });
                     }
                     // Only a current image is shown, and its time is what the
-                    // label claims: what you see is what a click gets.
+                    // label claims: what you see is what a click gets. Static
+                    // cover art (single frame far from the hover position) must
+                    // not override the actual hover time.
                     let image = input.preview_image;
-                    let label_time = image.map(|image| image.time).unwrap_or(time);
+                    let label_time = image
+                        .filter(|image| (image.time - time).abs() <= 30.0)
+                        .map(|image| image.time)
+                        .unwrap_or(time);
                     // The app tracks the real pointer time (to request the
                     // image under it) - never the image's own time, which
                     // would pin the preview to the first image forever.

@@ -209,6 +209,10 @@ impl Runner {
 
     fn commit_state(&mut self, state: EqState) {
         let spec = self.effective_spec(&state);
+        // Replace the labeled filter instead of stacking duplicates. Removing a
+        // missing filter is harmless (error ignored); this keeps the graph clean
+        // across file loads and avoids repeated add-on-seek regressions.
+        let _ = self.backend.command(&["af", "remove", crate::eq::graph::FILTER_LABEL]);
         match self.ok(self.backend.command(&["af", "add", &spec]), "apply failed") {
             Ok(()) => {
                 self.state = Some(state);

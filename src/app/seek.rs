@@ -382,10 +382,10 @@ impl SeekController {
             // image is this frame's; a one-frame-old overlay would commit a
             // stale keyframe, so the exact pointer target wins then.
             let target = if (output.drag_released || output.wheel_released) && overlay_fresh {
-                overlay_thumbnail
-                    .as_ref()
-                    .map(|hit| hit.time)
-                    .unwrap_or(target)
+                let hit_time = overlay_thumbnail.as_ref().map(|hit| hit.time).unwrap_or(target);
+                // WYSIWYG only for real nearby keyframes. Static cover art (a
+                // single frame at t=0, common for mp3) must not hijack seeks.
+                if (hit_time - target).abs() <= 30.0 { hit_time } else { target }
             } else {
                 target
             };
