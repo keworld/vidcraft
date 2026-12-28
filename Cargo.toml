@@ -24,3 +24,7 @@ async-io = "2"
 async-channel = "2"
 futures-lite = "2"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+
