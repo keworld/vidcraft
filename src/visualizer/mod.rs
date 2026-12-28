@@ -207,19 +207,7 @@ impl Visualizer {
         }
 
         self.clock.set_rate(input.speed, input.paused, now);
-        // During a seek (or while audio pts lags far behind the new position),
-        // prefer the container/seek position. Stale audio_pts would anchor the
-        // clock to the old position and restart the decoder there, so audio
-        // visualization appears not to seek.
-        let sampled = match input.audio_pts {
-            Some(pts)
-                if !input.seeking
-                    && (pts - input.position).abs() <= clock::DISCONTINUITY_S =>
-            {
-                Some(pts)
-            }
-            _ => Some(input.position),
-        };
+        let sampled = input.audio_pts.or(Some(input.position));
         let jump = match sampled {
             Some(pts) => self.clock.sample(pts, now),
             None => false,
