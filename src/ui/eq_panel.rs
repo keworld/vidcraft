@@ -35,9 +35,10 @@ pub fn show(
     let state = eq.state().clone();
     egui::Window::new("Equalizer")
         .open(open)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_pos([120.0, 120.0])
         .default_size([760.0, 420.0])
         .resizable(true)
+        .collapsible(false)
         .show(ctx, |ui| {
             action = panel_ui(ui, &state, eq, playlist, player);
         });
@@ -72,11 +73,13 @@ fn panel_ui(
         }
         ui.separator();
         ui.label("Preset:");
+        let preset_name = eq.preset_name().to_string();
         egui::ComboBox::from_id_salt("eq-preset")
-            .selected_text("Preset…")
+            .selected_text(&preset_name)
             .show_ui(ui, |ui| {
                 for (name, _) in PRESETS {
-                    if ui.selectable_label(false, *name).clicked() {
+                    let selected = preset_name == *name;
+                    if ui.selectable_label(selected, *name).clicked() {
                         set(EqPanelAction::Preset((*name).to_string()), &mut action);
                     }
                 }
@@ -218,7 +221,10 @@ fn draw_sliders(ui: &mut egui::Ui, state: &EqState) -> EqPanelAction {
                         .step_by(GAIN_STEP_DB as f64)
                         .show_value(false);
                     let resp = ui.add_sized([28.0, 180.0], slider);
-                    if resp.double_clicked() {
+                    let double_clicked = resp.double_clicked()
+                        || (resp.hovered()
+                            && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)));
+                    if double_clicked {
                         action = EqPanelAction::ResetBand(index);
                     } else if resp.drag_stopped() {
                         action = EqPanelAction::CommitBand { index, gain_db: value };

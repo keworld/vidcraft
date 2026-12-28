@@ -64,6 +64,7 @@ pub(crate) struct EqController {
     settings_auto_preamp: bool,
     settings_bands: usize,
     state_dirty_at: Option<Instant>,
+    preset_name: String,
 }
 
 impl EqController {
@@ -85,6 +86,12 @@ impl EqController {
                 }
             }
         }
+        let preset_name = settings.str_setting(keys::EQ_PRESET);
+        let preset_name = if preset_name.is_empty() {
+            "Flat".to_string()
+        } else {
+            preset_name.to_string()
+        };
         let worker = (!player.raw_handle().is_null()).then(|| Worker::spawn(player.raw_handle()));
         if let Some(worker) = &worker {
             worker.send(EqMsg::Commit(state.clone()));
@@ -102,6 +109,7 @@ impl EqController {
             error: None,
             passthrough: false,
             state_dirty_at: None,
+            preset_name,
         }
     }
 
@@ -191,6 +199,10 @@ impl EqController {
         &self.state
     }
 
+    pub(crate) fn preset_name(&self) -> &str {
+        &self.preset_name
+    }
+
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -238,6 +250,7 @@ impl EqController {
     /// Slider drag: preview live, update the source curve and mark Custom.
     pub(crate) fn preview_band(&mut self, index: usize, gain_db: f32, settings: &mut Settings) {
         if let Some(gain) = self.state.set_band_gain(index, gain_db) {
+            self.preset_name = "Custom".to_string();
             settings.set(keys::EQ_PRESET, "Custom");
             persist_state(&self.state, settings);
             self.mark_state_dirty();
@@ -248,6 +261,7 @@ impl EqController {
     /// Slider release / keyboard change: full commit.
     pub(crate) fn commit_band(&mut self, index: usize, gain_db: f32, settings: &mut Settings) {
         if self.state.set_band_gain(index, gain_db).is_some() {
+            self.preset_name = "Custom".to_string();
             settings.set(keys::EQ_PRESET, "Custom");
             persist_state(&self.state, settings);
             self.commit();
@@ -290,6 +304,7 @@ impl EqController {
         if !self.state.apply_preset(name) {
             return false;
         }
+        self.preset_name = name.to_string();
         settings.set(keys::EQ_PRESET, name);
         persist_state(&self.state, settings);
         self.commit();
@@ -298,6 +313,7 @@ impl EqController {
 
     pub(crate) fn reset(&mut self, settings: &mut Settings) {
         self.state.apply_preset("Flat");
+        self.preset_name = "Flat".to_string();
         settings.set(keys::EQ_PRESET, "Flat");
         persist_state(&self.state, settings);
         self.commit();
@@ -326,6 +342,7 @@ impl EqController {
         self.settings_auto_preamp = self.state.auto_preamp;
         self.settings_bands = self.state.bands.len();
         if let Some(name) = name {
+            self.preset_name = name.to_string();
             settings.set(keys::EQ_PRESET, name);
         }
         persist_state(&self.state, settings);
