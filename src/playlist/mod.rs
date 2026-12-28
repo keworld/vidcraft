@@ -352,10 +352,17 @@ impl Playlist {
     /// Shuffle items in place (Fisher-Yates) so display order and playback
     /// order match; the current item stays current by id.
     pub fn shuffle_items(&mut self, rng: &mut Rng) -> bool {
-        if self.items.len() < 2 {
+        self.shuffle_from(0, rng)
+    }
+
+    /// Shuffle only the tail range `items[start..]` (used when new items are
+    /// appended while shuffle is on, without churning rows already in the
+    /// queue). The current item stays current by id.
+    pub fn shuffle_from(&mut self, start: usize, rng: &mut Rng) -> bool {
+        if start >= self.items.len() || self.items.len() - start < 2 {
             return true;
         }
-        rng.shuffle(&mut self.items);
+        rng.shuffle(&mut self.items[start..]);
         self.bump_revision();
         if self.current_id != 0 {
             let index = self.index_of_id(self.current_id);

@@ -204,8 +204,6 @@ impl VidCraftApp {
         match self.player.load(&path, &audio_url) {
             Ok(()) => {
                 self.playlist.playlist.set_current_index(Some(index));
-                self.playlist.order
-                    .on_current_changed(index as i32, self.playlist.playlist.len() as i32);
                 // Hold the first frame before starting: unpausing right after
                 // loadfile played audio before the picture and skipped the
                 // first frames. Released in the deferred phase once a frame
@@ -314,11 +312,7 @@ impl VidCraftApp {
             Some(FileAction::OpenMedia(path)) => self.open_paths(vec![path], true),
             Some(FileAction::AddFiles(paths)) => self.open_paths(paths, false),
             Some(FileAction::OpenFolder(path)) => {
-                self.playlist.start_scan(
-                    path.to_string_lossy().into_owned(),
-                    true,
-                    &self.settings,
-                );
+                self.playlist.start_open_paths(vec![path], &self.settings);
             }
             Some(FileAction::OpenSubtitle(path)) => self.subtitle.add_external(
                 &path,
@@ -456,10 +450,9 @@ impl VidCraftApp {
                 }
                 "playlist.clear" => self.playlist.playlist.clear(),
                 "playlist.sort" => {
-                    let _ = self.playlist.playlist.sort_items(
-                        self.playlist.panel.sort_mode,
-                        self.playlist.panel.sort_ascending,
-                    );
+                    self.playlist.apply_sort();
+                    self.checkables.shuffle = self.playlist.order.shuffle();
+                    self.playlist.persist_order_settings(&mut self.settings);
                 }
                 "tools.customizeToolbar" => {
                     self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
@@ -550,8 +543,9 @@ impl VidCraftApp {
             self.playlist.order.set_repeat_mode(self.checkables.repeat);
         }
         if self.playlist.order.shuffle() != self.checkables.shuffle {
-            self.playlist.order.set_shuffle(self.checkables.shuffle);
+            self.playlist.set_shuffle(self.checkables.shuffle);
         }
+        self.checkables.shuffle = self.playlist.order.shuffle();
         self.playlist.persist_order_settings(&mut self.settings);
     }
 
@@ -595,7 +589,7 @@ impl VidCraftApp {
             .unwrap_or(RepeatMode::Off);
         self.checkables.shuffle = state.bool(ui_state::SHUFFLE);
         self.playlist.order.set_repeat_mode(self.checkables.repeat);
-        self.playlist.order.set_shuffle(self.checkables.shuffle);
+        self.playlist.set_shuffle(self.checkables.shuffle);
         self.playlist.order
             .set_stop_after_current(state.bool(ui_state::STOP_AFTER_CURRENT));
         let _ = self.player.set_volume(state.int(ui_state::VOLUME) as i32);
@@ -656,8 +650,9 @@ impl VidCraftApp {
             return;
         }
         self.open_paths(paths, true);
-        // PV_PAUSE applies once the startup file is loaded.
-        if self.pause_at_startup {
+        // PV_PAUSE applies once the startup file is loaded; a startup folder
+        // scans asynchronously and is paused by the scan-completion handler.
+        if self.pause_at_startup && !self.playlist.has_pending_scans() {
             self.pause_at_startup = false;
             self.pending_autoplay = None;
             let _ = self.player.pause();
@@ -932,7 +927,7 @@ impl VidCraftApp {
             }
             Command::SetShuffle(shuffle) => {
                 self.checkables.shuffle = shuffle;
-                self.playlist.order.set_shuffle(shuffle);
+                self.playlist.set_shuffle(shuffle);
                 self.playlist.persist_order_settings(&mut self.settings);
             }
             Command::Raise => {

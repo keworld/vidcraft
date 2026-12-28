@@ -146,8 +146,22 @@ impl Effects {
             app.pump_file_dialog(ui.ctx());
         }
         let jobs_start = Instant::now();
-        for index in app.playlist.pump_jobs() {
+        // Apply any same-frame Shuffle toggle (menu/toolbar/shortcut) before
+        // a completed folder scan orders its playlist.
+        if app.playlist.order.shuffle() != app.checkables.shuffle {
+            app.playlist.set_shuffle(app.checkables.shuffle);
+        }
+        let job_play = app.playlist.pump_jobs();
+        let scan_started_playback = !job_play.is_empty();
+        for index in job_play {
             app.play_playlist_index(index);
+        }
+        // PV_PAUSE with a startup folder: the scan finished and started index
+        // 0 above, so hold/pause it now.
+        if scan_started_playback && app.pause_at_startup {
+            app.pause_at_startup = false;
+            app.pending_autoplay = None;
+            let _ = app.player.pause();
         }
         events_time += jobs_start.elapsed();
         app.run_commands(ui.ctx());

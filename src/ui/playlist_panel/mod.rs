@@ -34,7 +34,11 @@ pub enum PlaylistRequest {
     Load,
     /// Hide the playlist dock (the header's close button).
     Hide,
-    /// Repeat/shuffle changed: persist and sync the action state.
+    /// Sort selection changed: apply `PlaylistPanelState` sort and persist.
+    Sort,
+    /// Shuffle checkbox in the sort popup changed to this value.
+    Shuffle(bool),
+    /// Repeat changed: persist and sync the action state.
     Persist,
 }
 
@@ -172,8 +176,7 @@ pub fn playlist_panel(
                     .clicked()
                 {
                     state.sort_mode = mode;
-                    let _ = playlist.sort_items(mode, state.sort_ascending);
-                    requests.push(PlaylistRequest::Persist);
+                    requests.push(PlaylistRequest::Sort);
                     ui.close();
                 }
             }
@@ -184,16 +187,14 @@ pub fn playlist_panel(
                     .clicked()
                 {
                     state.sort_ascending = ascending;
-                    let _ = playlist.sort_items(state.sort_mode, ascending);
-                    requests.push(PlaylistRequest::Persist);
+                    requests.push(PlaylistRequest::Sort);
                     ui.close();
                 }
             }
             ui.separator();
             let mut shuffle = order.shuffle();
             if ui.checkbox(&mut shuffle, "Shuffle playback").changed() {
-                order.set_shuffle(shuffle);
-                requests.push(PlaylistRequest::Persist);
+                requests.push(PlaylistRequest::Shuffle(shuffle));
             }
         });
 

@@ -6,16 +6,19 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::AtomicBool;
 
-use crate::library::folder_scan::{self, ScanError, ScanItem};
+use crate::library::folder_scan::{self, ScanError};
 use crate::playlist::{io, PlaylistItem};
 
 /// Work the app hands to a background thread.
 #[derive(Debug)]
 pub enum JobRequest {
+    /// Collect one Open Folder batch on a single thread: every folder in
+    /// `folders` plus the loose `files` given alongside them. Running all of
+    /// them in one job avoids parallel scans replacing each other's results.
     ScanFolder {
-        folder: String,
+        folders: Vec<String>,
+        files: Vec<PlaylistItem>,
         recursive: bool,
-        replace: bool,
     },
     LoadPlaylist {
         path: String,
@@ -30,9 +33,8 @@ pub enum JobRequest {
 #[derive(Debug)]
 pub enum JobResult {
     Scanned {
-        folder: String,
-        replace: bool,
-        result: Result<Vec<ScanItem>, ScanError>,
+        label: String,
+        result: Result<Vec<PlaylistItem>, ScanError>,
     },
     PlaylistLoaded {
         path: String,
@@ -83,16 +85,44 @@ impl Default for Jobs {
 fn run(request: JobRequest) -> JobResult {
     match request {
         JobRequest::ScanFolder {
-            folder,
+            folders,
+            files,
             recursive,
-            replace,
         } => {
-            let result = folder_scan::scan(&folder, recursive, &AtomicBool::new(false));
-            JobResult::Scanned {
-                folder,
-                replace,
-                result,
+            let label = match folders.len() {
+                0 => "files".to_string(),
+                1 => folders[0].clone(),
+                n => format!("{n} folders"),
+            };
+            let cancellation = AtomicBool::new(false);
+            let mut items = files;
+            let mut first_error = None;
+            for folder in &folders {
+                match folder_scan::scan(folder, recursive, &cancellation) {
+                    Ok(scanned) => {
+                        items.extend(scanned.into_iter().map(|item| PlaylistItem {
+                            path: item.path,
+                            title: item.title,
+                            ..PlaylistItem::default()
+                        }));
+                    }
+                    Err(ScanError::Cancelled) => {
+                        first_error = Some(ScanError::Cancelled);
+                        break;
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
             }
+            let result = match first_error {
+                Some(ScanError::Cancelled) => Err(ScanError::Cancelled),
+                Some(err) if items.is_empty() => Err(err),
+                _ => Ok(items),
+            };
+            JobResult::Scanned { label, result }
         }
         JobRequest::LoadPlaylist { path } => {
             let result = io::read(&path);

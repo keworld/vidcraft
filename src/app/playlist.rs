@@ -52,6 +52,8 @@ pub(crate) struct PlaylistController {
     pub(crate) width: f32,
     pub(crate) width_changed_at: Option<Instant>,
     pub(crate) jobs: Jobs,
+    /// Background folder scan batches not yet drained by `pump_jobs`.
+    pending_scans: usize,
     pub(crate) startup_paths: Vec<String>,
     /// Paths forwarded by later launches in one-instance mode (empty = focus).
     pub(crate) forwarded_paths: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
@@ -89,6 +91,7 @@ impl PlaylistController {
             width: settings.f64_setting(keys::PLAYLIST_WIDTH) as f32,
             width_changed_at: None,
             jobs: Jobs::new(),
+            pending_scans: 0,
             startup_paths: Vec::new(),
             forwarded_paths: None,
         }
@@ -96,34 +99,47 @@ impl PlaylistController {
 
     // ----- opening files ---------------------------------------------------
 
-    /// Append paths (folders are scanned) and return the playlist indexes
+    /// Append file/URL paths (no folders) and return the playlist indexes
     /// they resolve to, in order. A file already in the playlist resolves to
-    /// its existing item instead of being added twice.
-    fn append_paths(&mut self, paths: Vec<PathBuf>, settings: &Settings) -> Vec<usize> {
-        let mut targets = Vec::new();
+    /// its existing item instead of being added twice. When shuffle is on,
+    /// only the newly appended tail is shuffled among itself.
+    fn append_file_paths(&mut self, paths: Vec<PathBuf>) -> Vec<usize> {
+        let old_len = self.playlist.len();
+        let mut target_ids = Vec::new();
         for path in paths {
-            if path.is_dir() {
-                self.start_scan(path.to_string_lossy().into_owned(), false, settings);
-            } else {
-                let text = path.to_string_lossy().into_owned();
-                if let Some(existing) = self.playlist.index_of_path(&text) {
-                    targets.push(existing);
-                } else if self.playlist.append_item(&text, "", None).is_some() {
-                    targets.push(self.playlist.len() - 1);
+            let text = path.to_string_lossy().into_owned();
+            if let Some(existing) = self.playlist.index_of_path(&text) {
+                if let Some(item) = self.playlist.item_at(existing) {
+                    target_ids.push(item.id);
                 }
+            } else if let Some(id) = self.playlist.append_item(&text, "", None) {
+                target_ids.push(id);
             }
         }
-        targets
+        if self.order.shuffle() && self.playlist.len() > old_len {
+            let _ = self.playlist.shuffle_from(old_len, self.order.rng());
+        }
+        target_ids
+            .into_iter()
+            .filter_map(|id| self.playlist.index_of_id(id))
+            .collect()
     }
 
-    /// Append paths and return the entry to start when `play_first`.
+    /// Open paths from Open/CLI/drag-drop/forward: any folder turns the batch
+    /// into an Open Folder (scanned async, replacing the playlist and starting
+    /// playback once ordered). File-only batches keep Add semantics and
+    /// return the entry to start when `play_first`.
     pub(crate) fn open_paths(
         &mut self,
         paths: Vec<PathBuf>,
         play_first: bool,
         settings: &Settings,
     ) -> Option<usize> {
-        let added = self.append_paths(paths, settings);
+        if paths.iter().any(|path| path.is_dir()) {
+            self.start_open_paths(paths, settings);
+            return None;
+        }
+        let added = self.append_file_paths(paths);
         if play_first {
             added.first().copied()
         } else {
@@ -131,23 +147,51 @@ impl PlaylistController {
         }
     }
 
-    /// Append paths and return the newest (last added) item.
+    /// Open paths keeping one-window behavior for files (play the last added
+    /// file); a batch containing a folder behaves like Open Folder.
     pub(crate) fn open_paths_play_newest(
         &mut self,
         paths: Vec<PathBuf>,
         settings: &Settings,
     ) -> Option<usize> {
-        let added = self.append_paths(paths, settings);
+        if paths.iter().any(|path| path.is_dir()) {
+            self.start_open_paths(paths, settings);
+            return None;
+        }
+        let added = self.append_file_paths(paths);
         added.last().copied()
     }
 
-    pub(crate) fn start_scan(&mut self, folder: String, replace: bool, settings: &Settings) {
-        let recursive = settings.bool_setting("scanRecursive");
+    /// Start one background scan for an Open Folder batch (folders plus any
+    /// loose files passed with them); playback starts in `pump_jobs` once all
+    /// of them are collected, ordered and put in place.
+    pub(crate) fn start_open_paths(&mut self, paths: Vec<PathBuf>, settings: &Settings) {
+        let mut folders = Vec::new();
+        let mut files = Vec::new();
+        for path in paths {
+            let text = path.to_string_lossy().into_owned();
+            if path.is_dir() {
+                folders.push(text);
+            } else {
+                files.push(PlaylistItem {
+                    path: text,
+                    ..PlaylistItem::default()
+                });
+            }
+        }
+        if folders.is_empty() && files.is_empty() {
+            return;
+        }
+        self.pending_scans += 1;
         self.jobs.spawn(JobRequest::ScanFolder {
-            folder,
-            recursive,
-            replace,
+            folders,
+            files,
+            recursive: settings.bool_setting("scanRecursive"),
         });
+    }
+
+    pub(crate) fn has_pending_scans(&self) -> bool {
+        self.pending_scans > 0
     }
 
     /// Drain the startup paths (they are opened once).
@@ -185,33 +229,19 @@ impl PlaylistController {
         let mut play = Vec::new();
         for result in self.jobs.poll() {
             match result {
-                JobResult::Scanned {
-                    folder,
-                    replace,
-                    result,
-                } => match result {
-                    Ok(items) => {
-                        let items: Vec<PlaylistItem> = items
-                            .into_iter()
-                            .map(|item| PlaylistItem {
-                                path: item.path,
-                                title: item.title,
-                                ..PlaylistItem::default()
-                            })
-                            .collect();
-                        if replace {
+                JobResult::Scanned { label, result } => {
+                    self.pending_scans = self.pending_scans.saturating_sub(1);
+                    match result {
+                        Ok(items) => {
                             if let Some(index) = self.replace_playlist_for_playback(items) {
                                 play.push(index);
                             }
-                        } else if !items.is_empty() {
-                            let row = self.playlist.len();
-                            self.playlist.insert_items(row, items);
+                            notify_info(format!("Scanned {label}"));
                         }
-                        notify_info(format!("Scanned {folder}"));
+                        Err(ScanError::Cancelled) => {}
+                        Err(ScanError::Io(message)) => notify_error(message),
                     }
-                    Err(ScanError::Cancelled) => {}
-                    Err(ScanError::Io(message)) => notify_error(message),
-                },
+                }
                 JobResult::PlaylistLoaded { path, result } => match result {
                     Ok(items) => {
                         let current = self
@@ -220,6 +250,9 @@ impl PlaylistController {
                             .map(|item| item.path.clone())
                             .unwrap_or_default();
                         self.playlist.replace_items(items, &current);
+                        if self.order.shuffle() {
+                            let _ = self.playlist.shuffle_items(self.order.rng());
+                        }
                         notify_info(format!("Loaded playlist {path}"));
                     }
                     Err(message) => notify_error(message),
@@ -242,8 +275,7 @@ impl PlaylistController {
             return None;
         }
         if self.order.shuffle() {
-            self.playlist.shuffle_items(self.order.rng());
-            self.order.set_items_shuffled(true);
+            let _ = self.playlist.shuffle_items(self.order.rng());
         } else {
             let _ = self
                 .playlist
@@ -251,6 +283,29 @@ impl PlaylistController {
         }
         self.playlist.set_current_index(Some(0));
         Some(0)
+    }
+
+    /// Single entry point for changing the Shuffle toggle: turning it ON
+    /// shuffles the playlist rows themselves (keeping the playing item
+    /// current by id) so display order and playback order never diverge.
+    /// Turning it OFF leaves the current row order untouched. Idempotent:
+    /// setting the value it already has does not reshuffle again.
+    pub(crate) fn set_shuffle(&mut self, enabled: bool) {
+        let turning_on = enabled && !self.order.shuffle();
+        self.order.set_shuffle(enabled);
+        if turning_on {
+            let _ = self.playlist.shuffle_items(self.order.rng());
+        }
+    }
+
+    /// Manual Sort (popup or menu action): sort rows by the selected sort
+    /// mode/direction and turn Shuffle OFF so the toggle state always matches
+    /// a deterministic sorted order.
+    pub(crate) fn apply_sort(&mut self) {
+        let mode = self.panel.sort_mode;
+        let ascending = self.panel.sort_ascending;
+        let _ = self.playlist.sort_items(mode, ascending);
+        self.set_shuffle(false);
     }
 
     // ----- persistence -----------------------------------------------------
@@ -355,6 +410,16 @@ impl PlaylistController {
                     PlaylistRequest::Save => actions.push(DockAction::SavePlaylist),
                     PlaylistRequest::Load => actions.push(DockAction::LoadPlaylist),
                     PlaylistRequest::Hide => checkables.playlist = false,
+                    PlaylistRequest::Sort => {
+                        self.apply_sort();
+                        checkables.shuffle = self.order.shuffle();
+                        self.persist_order_settings(settings);
+                    }
+                    PlaylistRequest::Shuffle(shuffle) => {
+                        self.set_shuffle(shuffle);
+                        checkables.shuffle = self.order.shuffle();
+                        self.persist_order_settings(settings);
+                    }
                     PlaylistRequest::Persist => {
                         checkables.repeat = self.order.repeat_mode();
                         checkables.shuffle = self.order.shuffle();
