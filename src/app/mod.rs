@@ -31,6 +31,7 @@ mod storyboard;
 mod subtitle;
 mod video;
 mod visualizer;
+mod eq;
 
 use chrome::DialogPurpose;
 use crate::settings::keys;

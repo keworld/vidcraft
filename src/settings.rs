@@ -23,6 +23,11 @@ pub mod keys {
     pub const CONTROLS_OVERLAY_POS: &str = "controls/overlayPos";
     pub const CONTROLS_PLACEMENT: &str = "controls/placement";
     pub const CONTROLS_SHOW_REMAINING: &str = "controls/showRemaining";
+    pub const EQ_AUTO_PREAMP: &str = "eq/autoPreamp";
+    pub const EQ_BANDS: &str = "eq/bands";
+    pub const EQ_ENABLED: &str = "eq/enabled";
+    pub const EQ_PREAMP_DB: &str = "eq/preampDb";
+    pub const EQ_PRESET: &str = "eq/preset";
     pub const FILE_DIALOG_SHOW_PREVIEWS: &str = "fileDialog/showPreviews";
     pub const PLAYLIST_FILMSTRIP: &str = "playlist/filmstrip";
     pub const PLAYLIST_SMOOTH_SCROLL: &str = "playlist/smoothScroll";
@@ -137,6 +142,12 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         (keys::SUBTITLE_FALLBACK_ENCODING, "windows-1258".to_string()),
         (keys::SUBTITLE_SDH, "false".to_string()),
         (keys::SUBTITLE_OVERRIDE_ASS_STYLE, "false".to_string()),
+        // Audio equalizer (graph around an @eq-labelled mpv audio filter).
+        (keys::EQ_ENABLED, "false".to_string()),
+        (keys::EQ_AUTO_PREAMP, "true".to_string()),
+        (keys::EQ_PREAMP_DB, "0".to_string()),
+        (keys::EQ_BANDS, "10".to_string()),
+        (keys::EQ_PRESET, "Flat".to_string()),
         // Audio visualizer (shown when a file has no real video track).
         (keys::VISUALIZER_ENABLED, "true".to_string()),
         (keys::VISUALIZER_STYLE, "bars".to_string()),
