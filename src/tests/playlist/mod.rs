@@ -163,6 +163,39 @@ fn sort_reorders_and_keeps_current_by_id() {
 }
 
 #[test]
+fn shuffle_items_reorders_in_place_and_keeps_current_by_id() {
+    let mut playlist = Playlist::new();
+    for index in 0..10 {
+        playlist.append_item(&format!("/m/t{index}.mp4"), &format!("t{index}"), None);
+    }
+    playlist.set_current_index(Some(3));
+    let current_id = playlist.current_id;
+    let before: Vec<String> = playlist.items().iter().map(|i| i.title.clone()).collect();
+    let revision = playlist.revision();
+    let mut rng = Rng::new(7);
+    assert!(playlist.shuffle_items(&mut rng));
+    let after: Vec<String> = playlist.items().iter().map(|i| i.title.clone()).collect();
+    assert_ne!(after, before);
+    assert_ne!(playlist.revision(), revision);
+    let mut sorted_after = after.clone();
+    sorted_after.sort();
+    let mut sorted_before = before;
+    sorted_before.sort();
+    assert_eq!(sorted_after, sorted_before, "permutation must keep every item once");
+    assert_eq!(playlist.current_id, current_id);
+    assert_eq!(playlist.current_index(), playlist.index_of_id(current_id));
+
+    // Zero or one item is a no-op.
+    let mut single = Playlist::new();
+    single.append_item("/m/only.mp4", "only", None);
+    let rev = single.revision();
+    assert!(single.shuffle_items(&mut rng));
+    assert_eq!(single.revision(), rev);
+    single.clear();
+    assert!(single.shuffle_items(&mut rng));
+}
+
+#[test]
 fn replace_items_selects_matching_path() {
     let mut playlist = Playlist::new();
     playlist.append_item("/m/old.mp4", "", None);

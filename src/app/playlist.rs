@@ -179,8 +179,8 @@ impl PlaylistController {
         play
     }
 
-    /// Drain background job results; returns the entries to start when a scan
-    /// replaced the playlist.
+    /// Drain background job results; returns the entries to start when an
+    /// Open Folder scan replaced and ordered the playlist.
     pub(crate) fn pump_jobs(&mut self) -> Vec<usize> {
         let mut play = Vec::new();
         for result in self.jobs.poll() {
@@ -200,14 +200,8 @@ impl PlaylistController {
                             })
                             .collect();
                         if replace {
-                            let current = self
-                                .playlist
-                                .current_item()
-                                .map(|item| item.path.clone())
-                                .unwrap_or_default();
-                            self.playlist.replace_items(items, &current);
-                            if !self.playlist.is_empty() {
-                                play.push(self.playlist.current_index().unwrap_or(0));
+                            if let Some(index) = self.replace_playlist_for_playback(items) {
+                                play.push(index);
                             }
                         } else if !items.is_empty() {
                             let row = self.playlist.len();
@@ -237,6 +231,26 @@ impl PlaylistController {
             }
         }
         play
+    }
+
+    /// Open Folder scan completed: replace the playlist, order its items by
+    /// the saved sort (or shuffle the items themselves when shuffle is on)
+    /// BEFORE playback starts, and return the first entry to play.
+    fn replace_playlist_for_playback(&mut self, items: Vec<PlaylistItem>) -> Option<usize> {
+        self.playlist.replace_items(items, "");
+        if self.playlist.is_empty() {
+            return None;
+        }
+        if self.order.shuffle() {
+            self.playlist.shuffle_items(self.order.rng());
+            self.order.set_items_shuffled(true);
+        } else {
+            let _ = self
+                .playlist
+                .sort_items(self.panel.sort_mode, self.panel.sort_ascending);
+        }
+        self.playlist.set_current_index(Some(0));
+        Some(0)
     }
 
     // ----- persistence -----------------------------------------------------

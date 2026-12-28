@@ -1,14 +1,15 @@
 //! Playlist model (port of `PlaylistModel`): stable monotonic item ids,
 //! current item tracking, insert/remove/move/replace/sort operations.
 //!
-//! Playback follows the visible order: sorting reorders the items in place
-//! and the current item is tracked by its stable id.
+//! Playback follows the visible order: sorting or shuffling reorders the
+//! items in place and the current item is tracked by its stable id.
 
 pub mod io;
 pub mod order;
 
 use std::path::Path;
 
+use self::order::Rng;
 use crate::library::folder_scan::natural_cmp;
 
 /// One playlist entry.
@@ -344,6 +345,21 @@ impl Playlist {
                 let index = self.index_of_id(self.current_id);
                 self.set_current_index_internal(index);
             }
+        }
+        true
+    }
+
+    /// Shuffle items in place (Fisher-Yates) so display order and playback
+    /// order match; the current item stays current by id.
+    pub fn shuffle_items(&mut self, rng: &mut Rng) -> bool {
+        if self.items.len() < 2 {
+            return true;
+        }
+        rng.shuffle(&mut self.items);
+        self.bump_revision();
+        if self.current_id != 0 {
+            let index = self.index_of_id(self.current_id);
+            self.set_current_index_internal(index);
         }
         true
     }

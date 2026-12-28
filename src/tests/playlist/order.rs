@@ -50,6 +50,50 @@ fn shuffle_visits_every_other_item_once() {
 }
 
 #[test]
+fn shuffled_items_play_in_playlist_order_and_respect_repeat() {
+    let mut order = order();
+    order.set_shuffle(true);
+    order.set_items_shuffled(true);
+    assert!(order.shuffle(), "shuffle toggle itself stays enabled");
+
+    // Manual skips advance sequentially through rows; Repeat Off stops at EOF.
+    assert_eq!(order.next(0, 3, PlaybackEndReason::Manual), Some(1));
+    assert_eq!(order.next(2, 3, PlaybackEndReason::Manual), None);
+    assert_eq!(order.next(0, 3, PlaybackEndReason::EndOfFile), None);
+    assert_eq!(order.previous(2, 3, 0.0), Some(1));
+    assert_eq!(order.previous(2, 3, 5.0), Some(2));
+
+    // With Repeat All, EOF advances row by row without popping a random bag.
+    order.set_repeat_mode(RepeatMode::All);
+    assert_eq!(order.next(0, 3, PlaybackEndReason::EndOfFile), Some(1));
+    assert_eq!(order.next(0, 3, PlaybackEndReason::EndOfFile), Some(1));
+
+    // Repeat modes behave exactly like sequential playback.
+    order.set_repeat_mode(RepeatMode::All);
+    assert_eq!(order.next(2, 3, PlaybackEndReason::EndOfFile), Some(0));
+    assert_eq!(order.previous(0, 3, 0.0), Some(2));
+    order.set_repeat_mode(RepeatMode::One);
+    assert_eq!(order.next(1, 3, PlaybackEndReason::EndOfFile), Some(1));
+    order.set_repeat_mode(RepeatMode::Off);
+    order.set_stop_after_current(true);
+    assert_eq!(order.next(1, 3, PlaybackEndReason::EndOfFile), None);
+
+    // Toggling shuffle off and on returns to the shuffle bag.
+    order.set_shuffle(false);
+    order.set_shuffle(true);
+    order.set_stop_after_current(false);
+    order.set_repeat_mode(RepeatMode::All);
+    let mut visited = vec![0];
+    let mut current = 0;
+    for _ in 0..2 {
+        current = order.next(current, 3, PlaybackEndReason::EndOfFile).unwrap();
+        visited.push(current);
+    }
+    visited.sort_unstable();
+    assert_eq!(visited, [0, 1, 2]);
+}
+
+#[test]
 fn repeat_off_stops_at_end_of_file_but_manual_skip_advances() {
     let mut order = order();
     assert_eq!(order.next(0, 3, PlaybackEndReason::EndOfFile), None);

@@ -39,10 +39,10 @@ pub enum PlaybackEndReason {
 /// Small deterministic RNG (xorshift64*) so shuffle order is reproducible
 /// from a seed in tests, like `std::mt19937` in the source.
 #[derive(Debug, Clone)]
-struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u32) -> Self {
+    pub fn new(seed: u32) -> Self {
         Self(u64::from(seed) | 1)
     }
 
@@ -59,6 +59,14 @@ impl Rng {
         }
         self.next_u32() as usize % bound
     }
+
+    /// In-place Fisher-Yates shuffle.
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below(i + 1);
+            items.swap(i, j);
+        }
+    }
 }
 
 /// Decides what plays next/previous across repeat, shuffle and history.
@@ -66,6 +74,9 @@ impl Rng {
 pub struct PlaybackOrder {
     repeat_mode: RepeatMode,
     shuffle: bool,
+    /// Playlist rows themselves were shuffled in place: playback advances
+    /// linearly through them instead of picking random bag indexes.
+    items_shuffled: bool,
     stop_after_current: bool,
     known_item_count: i32,
     shuffle_cycle_started: bool,
@@ -82,6 +93,7 @@ impl PlaybackOrder {
         Self {
             repeat_mode: RepeatMode::Off,
             shuffle: false,
+            items_shuffled: false,
             stop_after_current: false,
             known_item_count: -1,
             shuffle_cycle_started: false,
@@ -111,9 +123,27 @@ impl PlaybackOrder {
             return;
         }
         self.shuffle = enabled;
+        self.items_shuffled = false;
         self.shuffle_bag.clear();
         self.shuffle_cycle_started = false;
         self.shuffle_cycle_exhausted = false;
+    }
+
+    /// RNG shared with playlist permutations (same seeded stream).
+    pub fn rng(&mut self) -> &mut Rng {
+        &mut self.rng
+    }
+
+    /// Mark whether the playlist items themselves are already shuffled in
+    /// their display order. Only meaningful while `shuffle` is enabled.
+    pub fn set_items_shuffled(&mut self, shuffled: bool) {
+        self.items_shuffled = self.shuffle && shuffled;
+        self.shuffle_bag.clear();
+        self.shuffle_cycle_started = false;
+        self.shuffle_cycle_exhausted = false;
+        self.history.clear();
+        self.history_cursor = 0;
+        self.has_history = false;
     }
 
     pub fn stop_after_current(&self) -> bool {
@@ -147,7 +177,7 @@ impl PlaybackOrder {
             return Some(current);
         }
 
-        if self.shuffle {
+        if self.shuffle && !self.items_shuffled {
             if !self.shuffle_cycle_started {
                 self.fill_shuffle_bag(current, item_count);
                 self.shuffle_cycle_started = true;
@@ -189,7 +219,7 @@ impl PlaybackOrder {
         if position.is_finite() && position > 3.0 {
             return Some(current);
         }
-        if self.shuffle {
+        if self.shuffle && !self.items_shuffled {
             if self.has_history && self.history_cursor > 0 {
                 return Some(self.history[self.history_cursor - 1]);
             }
@@ -211,7 +241,7 @@ impl PlaybackOrder {
             return;
         }
         self.synchronize_size(item_count);
-        if self.shuffle {
+        if self.shuffle && !self.items_shuffled {
             if let Some(entry) = self.shuffle_bag.iter().position(|index| *index == current) {
                 self.shuffle_bag.remove(entry);
             }
@@ -265,11 +295,7 @@ impl PlaybackOrder {
                 self.shuffle_bag.push(index);
             }
         }
-        let len = self.shuffle_bag.len();
-        for i in (1..len).rev() {
-            let j = self.rng.below(i + 1);
-            self.shuffle_bag.swap(i, j);
-        }
+        self.rng.shuffle(&mut self.shuffle_bag);
     }
 }
 
