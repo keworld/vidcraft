@@ -2,6 +2,19 @@
 //! spawn point. Argument building is pure so it can be tested.
 
 use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn configure_child_command(cmd: &mut Command) {
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
 
 /// Width of a self-generated preview (the grid cell is smaller).
 pub(super) const PREVIEW_WIDTH: u32 = 256;
@@ -43,12 +56,10 @@ pub(super) fn generate_preview(path: &Path) -> Option<Vec<u8>> {
     let seek = duration_ms.map(|ms| ms as f64 / 2000.0).unwrap_or(10.0);
     let run = |seek_seconds: f64| -> Option<Vec<u8>> {
         let args = preview_args(path, seek_seconds);
-        let output = std::process::Command::new(FFMPEG)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let mut cmd = Command::new(FFMPEG);
+        cmd.args(&args);
+        configure_child_command(&mut cmd);
+        let output = cmd.output().ok()?;
         (!output.stdout.is_empty()).then_some(output.stdout)
     };
     run(seek).or_else(|| run(0.0))

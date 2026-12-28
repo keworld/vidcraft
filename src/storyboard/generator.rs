@@ -14,6 +14,19 @@ use std::thread::{self, JoinHandle};
 use super::map::frame_size_for;
 use super::types::{Frame, Generation};
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Set stdin to null, and hide console windows for helper processes on Windows.
+fn configure_child_command(cmd: &mut Command) {
+    cmd.stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 /// Splits an ffmpeg MJPEG stream into complete JPEG images (SOI..EOI).
 struct JpegReader<R: std::io::BufRead> {
     reader: R,
@@ -276,12 +289,10 @@ fn run_keyframe_scan(
 /// Source frame rate of the first video stream, from ffprobe.
 pub fn probe_source_fps(path: &str) -> Option<f64> {
     let args = super::command::args(super::command::StoryboardCommand::ProbeSourceFps { path });
-    let output = Command::new("ffprobe")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(&args).stderr(Stdio::null());
+    configure_child_command(&mut cmd);
+    let output = cmd.output().ok()?;
     parse_frame_rate(&String::from_utf8_lossy(&output.stdout))
 }
 
@@ -303,12 +314,10 @@ pub fn parse_frame_rate(text: &str) -> Option<f64> {
 /// Media duration in milliseconds, from ffprobe.
 pub fn probe_duration_ms(path: &str) -> Option<u64> {
     let args = super::command::args(super::command::StoryboardCommand::ProbeDuration { path });
-    let output = Command::new("ffprobe")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(&args).stderr(Stdio::null());
+    configure_child_command(&mut cmd);
+    let output = cmd.output().ok()?;
     let seconds: f64 = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
     if !seconds.is_finite() || seconds <= 0.0 {
         return None;
@@ -319,12 +328,10 @@ pub fn probe_duration_ms(path: &str) -> Option<u64> {
 /// Displayed size (SAR applied) of the first video stream, from ffprobe.
 pub fn probe_display_size(path: &str) -> Option<(f64, f64)> {
     let args = super::command::args(super::command::StoryboardCommand::ProbeDisplaySize { path });
-    let output = Command::new("ffprobe")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(&args).stderr(Stdio::null());
+    configure_child_command(&mut cmd);
+    let output = cmd.output().ok()?;
     parse_probe_csv(&String::from_utf8_lossy(&output.stdout))
 }
 
@@ -351,13 +358,12 @@ pub fn parse_probe_csv(text: &str) -> Option<(f64, f64)> {
 /// Spawn the storyboard child. stderr is piped for the showinfo PTS stream
 /// and always drained by a reader thread (no unread-pipe deadlock).
 fn spawn_ffmpeg(args: &[String]) -> Option<Child> {
-    Command::new("ffmpeg")
-        .args(args)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()
+        .stderr(Stdio::piped());
+    configure_child_command(&mut cmd);
+    cmd.spawn().ok()
 }
 
 /// PTS printed by ffmpeg's showinfo filter (`pts_time:12.345`).

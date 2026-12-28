@@ -317,8 +317,10 @@ pub fn load() -> Settings {
     settings
 }
 
-/// Config path: `$XDG_CONFIG_HOME/VidCraft/config`, else
-/// `~/.config/VidCraft/config`.
+/// Config path for VidCraft settings.
+///
+/// - Linux: `$XDG_CONFIG_HOME/VidCraft/config` (fallback `~/.config/VidCraft/config`)
+/// - Windows: `%APPDATA%\VidCraft\config.ini` (fallback `%LOCALAPPDATA%`)
 pub fn config_path() -> PathBuf {
     config_path_in("VidCraft")
 }
@@ -329,15 +331,26 @@ fn legacy_config_path() -> PathBuf {
 }
 
 fn config_path_in(app: &str) -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join(app).join("config");
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join(app).join("config.ini")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir).join(app).join("config");
+            }
         }
+        if let Some(home) = home_dir() {
+            return home.join(".config").join(app).join("config");
+        }
+        PathBuf::from(app).join("config")
     }
-    if let Some(home) = home_dir() {
-        return home.join(".config").join(app).join("config");
-    }
-    PathBuf::from(app).join("config")
 }
 
 /// Move the old `vidcraft` config to the new `VidCraft` location once, so an
@@ -356,6 +369,7 @@ fn migrate_config_if_needed(new_path: &Path, legacy_path: &Path) {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }

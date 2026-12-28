@@ -1,22 +1,25 @@
-//! File-dialog devices: only the user's data/video mounts, shown by
-//! filesystem label, never the system drive.
+//! File-dialog devices.
 //!
-//! egui-file-dialog lists every `sysinfo` disk as `/dev/sdX` (system disk
-//! included). VidCraft plugs in its own [`FileSystem`] that keeps only mounts
-//! under the user mount roots - where data drives and removable media live -
-//! and displays just the filesystem label, e.g. `DATA1`.
+//! On Linux this keeps only the user's data/video mounts (shown by filesystem
+//! label, never the system drive). On other platforms it falls back to the
+//! native disk list so the dialog remains usable.
 
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui_file_dialog::{
-    Disk, Disks, FileSystem, Metadata, NativeFileSystem, UserDirectories,
+    Disks, FileSystem, Metadata, NativeFileSystem, UserDirectories,
 };
+
+#[cfg(target_os = "linux")]
+use egui_file_dialog::Disk;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 
 /// Where user data drives are mounted (FHS/udisks conventions). System
 /// filesystems are at `/`, `/boot`, `/home`, ... and are therefore skipped.
+#[cfg(target_os = "linux")]
 const USER_MOUNT_ROOTS: [&str; 3] = ["/media", "/run/media", "/mnt"];
 
 /// The native file system, except for the device list.
@@ -56,7 +59,7 @@ impl FileSystem for VidCraftFileSystem {
         self.native.read_dir(path)
     }
 
-    /// The only override: labelled user mounts instead of every sysinfo disk.
+    /// The only override: labelled user mounts on Linux, native disks elsewhere.
     fn get_disks(&self, canonicalize_paths: bool) -> Disks {
         video_devices(canonicalize_paths)
     }
@@ -82,6 +85,7 @@ impl FileSystem for VidCraftFileSystem {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// One mount of a real block device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MountEntry {
@@ -89,6 +93,7 @@ struct MountEntry {
     mount_point: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 /// Data-drive mounts from `/proc/self/mounts`: real block devices only, and
 /// never a system filesystem (those are not under a user mount root).
 fn parse_mounts(text: &str) -> Vec<MountEntry> {
@@ -119,6 +124,7 @@ fn parse_mounts(text: &str) -> Vec<MountEntry> {
     entries
 }
 
+#[cfg(target_os = "linux")]
 /// `/proc/mounts` escapes spaces, tabs, newlines and backslashes.
 fn unescape_mount(field: &str) -> String {
     field
@@ -128,6 +134,7 @@ fn unescape_mount(field: &str) -> String {
         .replace("\\134", "\\")
 }
 
+#[cfg(target_os = "linux")]
 fn is_user_mount(mount_point: &Path) -> bool {
     USER_MOUNT_ROOTS.iter().any(|root| {
         let root = Path::new(root);
@@ -135,38 +142,45 @@ fn is_user_mount(mount_point: &Path) -> bool {
     })
 }
 
-/// Mounted data drives, labelled when the filesystem has a label, split into
-/// "Devices" (fixed) and "Removable Devices" (removable disk).
+/// Mounted data drives on Linux; native disk list on other platforms.
 pub fn video_devices(canonicalize_paths: bool) -> Disks {
-    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
-        return Disks::new_empty();
-    };
-    let labels = device_labels();
-    let disks = parse_mounts(&mounts)
-        .into_iter()
-        .filter(|entry| entry.mount_point.is_dir())
-        .map(|entry| {
-            let device =
-                std::fs::canonicalize(&entry.device).unwrap_or_else(|_| entry.device.clone());
-            let label = labels.get(&device).cloned().unwrap_or_else(|| {
-                device
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            // Only the label is shown; the mount point is still what the
-            // entry navigates to.
-            Disk::new(
-                Some(&label),
-                &entry.mount_point,
-                is_removable(&device),
-                canonicalize_paths,
-            )
-        })
-        .collect();
-    Disks::new(disks)
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+            return Disks::new_empty();
+        };
+        let labels = device_labels();
+        let disks = parse_mounts(&mounts)
+            .into_iter()
+            .filter(|entry| entry.mount_point.is_dir())
+            .map(|entry| {
+                let device =
+                    std::fs::canonicalize(&entry.device).unwrap_or_else(|_| entry.device.clone());
+                let label = labels.get(&device).cloned().unwrap_or_else(|| {
+                    device
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+                // Only the label is shown; the mount point is still what the
+                // entry navigates to.
+                Disk::new(
+                    Some(&label),
+                    &entry.mount_point,
+                    is_removable(&device),
+                    canonicalize_paths,
+                )
+            })
+            .collect();
+        Disks::new(disks)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        NativeFileSystem.get_disks(canonicalize_paths)
+    }
 }
 
+#[cfg(target_os = "linux")]
 /// Filesystem labels: `/dev/disk/by-label/<label>` points at the device.
 fn device_labels() -> HashMap<PathBuf, String> {
     let mut labels = HashMap::new();
@@ -182,6 +196,7 @@ fn device_labels() -> HashMap<PathBuf, String> {
     labels
 }
 
+#[cfg(target_os = "linux")]
 /// Whether the disk behind `device` is removable (USB sticks, ...). Follows
 /// device-mapper (LUKS) slaves down to the real disk; unknown means fixed.
 fn is_removable(device: &Path) -> bool {
@@ -217,6 +232,6 @@ fn is_removable(device: &Path) -> bool {
     std::fs::read_to_string(disk.join("removable")).is_ok_and(|value| value.trim() == "1")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/ui/file_devices.rs"]
 mod tests;

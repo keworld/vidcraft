@@ -1,11 +1,14 @@
 //! Disk caches for preview images: Dolphin's KDE thumbnail cache and
 //! VidCraft's own SQLite preview table, plus the image decoders.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// KDE thumbnail cache sizes, largest (best looking) first.
+#[cfg(any(target_os = "linux", test))]
 const THUMBNAIL_DIRS: [&str; 4] = ["large", "normal", "x-large", "xx-large"];
 /// Stored previews cap (each is a few KB; the database is shared with the
 /// storyboards, which have their own 2 GiB budget).
@@ -85,7 +88,8 @@ fn now_ms() -> i64 {
 }
 
 /// Dolphin's cached preview for `path`, if it exists and is fresh (its
-/// `Thumb::MTime` matches the file).
+/// `Thumb::MTime` matches the file). Linux/KDE only.
+#[cfg(target_os = "linux")]
 pub(super) fn dolphin_thumbnail(path: &Path) -> Option<Vec<u8>> {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -113,13 +117,21 @@ pub(super) fn dolphin_thumbnail(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
+/// Dolphin's thumbnail cache only exists on Linux/KDE.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn dolphin_thumbnail(_path: &Path) -> Option<Vec<u8>> {
+    None
+}
+
 /// KDE keys the thumbnail cache by the MD5 of the file URL.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn thumbnail_uri(path: &Path) -> String {
     format!("file://{}", percent_encode(&path.to_string_lossy()))
 }
 
 /// QUrl-compatible enough for cache keys: keep the URL path characters,
 /// percent-encode everything else (spaces, non-ASCII, ...).
+#[cfg(any(target_os = "linux", test))]
 fn percent_encode(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for byte in path.as_bytes() {
@@ -151,11 +163,13 @@ fn percent_encode(path: &str) -> String {
     encoded
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn md5_hex(data: &[u8]) -> String {
     format!("{:x}", md5::compute(data))
 }
 
 /// `Thumb::MTime` from the PNG tEXt chunks (keyword\0value).
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn thumbnail_mtime(data: &[u8]) -> Option<u64> {
     const MARKER: &[u8] = b"Thumb::MTime\x00";
     let start = data

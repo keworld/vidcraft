@@ -1,12 +1,15 @@
 //! MPRIS server: VidCraft as a media player that desktop controls can drive
 //! (Cinnamon/KDE sound applets, media keys, Bluetooth headsets, playerctl).
 //!
-//! `mpris-server` is async, so it runs on its own thread with an async-io
-//! executor. The UI thread only exchanges messages: state goes out through an
-//! async channel, commands come back through a std channel.
+//! Linux-only: on Linux, `mpris-server` is async and runs on its own thread with
+//! an async-io executor. The UI thread only exchanges messages: state goes out
+//! through an async channel, commands come back through a std channel.
+//! On other platforms this module compiles to a no-op stub.
 
+#[cfg(target_os = "linux")]
 use std::sync::mpsc::{self, Receiver, Sender};
 
+#[cfg(target_os = "linux")]
 use mpris_server::{
     zbus, LoopStatus as MprisLoop, Metadata, PlaybackStatus, Player, Time, Volume,
 };
@@ -66,6 +69,7 @@ pub enum Command {
 }
 
 /// UI-side handle of the MPRIS server.
+#[cfg(target_os = "linux")]
 pub struct Mpris {
     updates: async_channel::Sender<Update>,
     commands: Receiver<Command>,
@@ -81,6 +85,7 @@ pub struct Mpris {
     art_serial: u64,
 }
 
+#[cfg(target_os = "linux")]
 enum Update {
     State(NowPlaying, Option<String>),
     Position(f64),
@@ -89,8 +94,10 @@ enum Update {
 
 /// Position updates are throttled: MPRIS clients poll `Position`, it has no
 /// change signal, so a coarse update is enough and D-Bus stays quiet.
+#[cfg(target_os = "linux")]
 const POSITION_STEP: f64 = 0.25;
 
+#[cfg(target_os = "linux")]
 impl Mpris {
     /// Start the MPRIS server thread. `None` only when the thread cannot be
     /// spawned; a missing D-Bus session disables the server with a log line.
@@ -195,6 +202,7 @@ impl Mpris {
 
 // The app drops the Mpris handle when it exits; removing the artwork file
 // here also covers a normal exit (files were only removed on track change).
+#[cfg(target_os = "linux")]
 impl Drop for Mpris {
     fn drop(&mut self) {
         self.drop_art();
@@ -205,6 +213,7 @@ impl Drop for Mpris {
 
 /// Server thread: build the player, wire its callbacks and run its D-Bus
 /// service while applying UI updates.
+#[cfg(target_os = "linux")]
 fn serve(
     updates: async_channel::Receiver<Update>,
     commands: Sender<Command>,
@@ -245,12 +254,14 @@ fn serve(
 
 /// Send a command to the UI and wake it: it may be idle or minimized, and
 /// nothing else would repaint it (the command would sit unread).
+#[cfg(target_os = "linux")]
 fn send(tx: &Sender<Command>, command: Command) {
     let _ = tx.send(command);
     crate::player::event_loop::request_repaint();
 }
 
 /// Route the player's method calls and property setters to the UI thread.
+#[cfg(target_os = "linux")]
 fn connect(player: &Player, commands: &Sender<Command>) {
     macro_rules! connect {
         ($method:ident, $command:expr) => {{
@@ -309,6 +320,7 @@ fn connect(player: &Player, commands: &Sender<Command>) {
 }
 
 /// Push one UI snapshot to the MPRIS properties.
+#[cfg(target_os = "linux")]
 async fn apply(player: &Player, state: &NowPlaying, art_url: Option<&str>) {
     let _ = player.set_playback_status(playback_status(state.playback)).await;
     let _ = player.set_loop_status(loop_status(state.loop_status)).await;
@@ -328,6 +340,7 @@ async fn apply(player: &Player, state: &NowPlaying, art_url: Option<&str>) {
 }
 
 /// Map the UI playback state to the MPRIS enum.
+#[cfg(target_os = "linux")]
 pub fn playback_status(playback: Playback) -> PlaybackStatus {
     match playback {
         Playback::Stopped => PlaybackStatus::Stopped,
@@ -337,6 +350,7 @@ pub fn playback_status(playback: Playback) -> PlaybackStatus {
 }
 
 /// Map the UI loop mode to the MPRIS enum.
+#[cfg(target_os = "linux")]
 pub fn loop_status(loop_status: Loop) -> MprisLoop {
     match loop_status {
         Loop::None => MprisLoop::None,
@@ -346,6 +360,7 @@ pub fn loop_status(loop_status: Loop) -> MprisLoop {
 }
 
 /// Write the artwork PNG to the temp dir and return its `file://` URI.
+#[cfg(target_os = "linux")]
 fn write_art(png: &[u8], serial: u64) -> Option<String> {
     let path = std::env::temp_dir().join(format!(
         "vidcraft-art-{}-{serial}.png",
@@ -358,6 +373,7 @@ fn write_art(png: &[u8], serial: u64) -> Option<String> {
 /// Remove leftover `vidcraft-art-<pid>-<serial>.png` files in `dir` that belong
 /// to dead processes. Files owned by the current process or a still-running
 /// process are left alone.
+#[cfg(target_os = "linux")]
 fn cleanup_stale_art_in(dir: &std::path::Path, current_pid: u32) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -382,6 +398,7 @@ fn cleanup_stale_art_in(dir: &std::path::Path, current_pid: u32) {
 }
 
 /// Center RGB pixels on a square RGBA canvas (opaque black bars).
+#[cfg(target_os = "linux")]
 fn letterbox(width: usize, height: usize, rgb: &[u8]) -> (usize, Vec<u8>) {
     let side = width.max(height);
     let mut canvas = vec![0u8; side * side * 4];
@@ -401,6 +418,7 @@ fn letterbox(width: usize, height: usize, rgb: &[u8]) -> (usize, Vec<u8>) {
 
 /// Letterbox one keyframe JPEG into a square RGBA PNG: the desktop applet
 /// draws the artwork in a square, so a 16:9 frame would be stretched.
+#[cfg(target_os = "linux")]
 fn square_png(jpeg: &[u8]) -> Option<Vec<u8>> {
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
     let rgb = decoder.decode().ok()?;
@@ -422,15 +440,36 @@ fn square_png(jpeg: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Seconds to MPRIS microsecond time, saturating instead of panicking.
+#[cfg(target_os = "linux")]
 fn time(seconds: f64) -> Time {
     let micros = (seconds * 1_000_000.0).clamp(i64::MIN as f64, i64::MAX as f64) as i64;
     Time::from_micros(micros)
 }
 
+#[cfg(target_os = "linux")]
 fn micros_to_secs(time: Time) -> f64 {
     time.as_micros() as f64 / 1_000_000.0
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "tests/mpris.rs"]
 mod tests;
+
+#[cfg(not(target_os = "linux"))]
+pub struct Mpris;
+
+#[cfg(not(target_os = "linux"))]
+impl Mpris {
+    pub fn start() -> Option<Self> {
+        None
+    }
+    pub fn art_needed(&mut self, _state: &NowPlaying) -> bool {
+        false
+    }
+    pub fn publish(&mut self, _state: NowPlaying, _art: Option<Vec<u8>>) {}
+    pub fn position(&mut self, _position: f64) {}
+    pub fn seeked(&self, _position: f64) {}
+    pub fn drain(&mut self) -> Vec<Command> {
+        Vec::new()
+    }
+}

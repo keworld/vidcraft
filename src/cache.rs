@@ -1,13 +1,15 @@
 //! Unified on-disk cache database (SQLite).
 //!
-//! Every VidCraft cache lives in one file,
-//! `$XDG_CACHE_HOME/VidCraft/cache.db` (fallback `~/.cache/VidCraft/cache.db`):
-//! storyboards, their JPEG frames, and the preview thumbnails. Each feature
-//! owns its tables; the schema version is shared.
+//! Every VidCraft cache lives in one SQLite database:
+//! - Linux: `$XDG_CACHE_HOME/VidCraft/cache.db` (fallback `~/.cache/VidCraft/cache.db`)
+//! - Windows: `%LOCALAPPDATA%\VidCraft\cache\cache.db`
 //!
-//! The directory is private (0700) and the database 0600. Older layouts
-//! (`storyboard.db`, the `previews/` folder) are migrated in place when the
-//! default database is first opened.
+//! Storyboards, their JPEG frames, and preview thumbnails live here. Each
+//! feature owns its tables; the schema version is shared.
+//!
+//! The directory is private on Unix (0700) and the database 0600. Older
+//! layouts (`storyboard.db`, the `previews/` folder) are migrated in place
+//! when the default database is first opened.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,12 +22,27 @@ pub const FORMAT_VERSION: i64 = 2;
 /// File name of the unified cache.
 pub const FILE_NAME: &str = "cache.db";
 
-/// `$XDG_CACHE_HOME/VidCraft` (fallback `~/.cache/VidCraft`).
+/// Cache directory for VidCraft.
+///
+/// - Linux: `$XDG_CACHE_HOME/VidCraft` (fallback `~/.cache/VidCraft`)
+/// - Windows: `%LOCALAPPDATA%\\VidCraft\\cache` (fallback `%APPDATA%`)
+/// - others: temp dir
 pub fn default_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    Some(base.join("VidCraft"))
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Some(base.join("VidCraft").join("cache"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+        Some(base.join("VidCraft"))
+    }
 }
 
 /// Path of the unified database.

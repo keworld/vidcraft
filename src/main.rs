@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 //! VidCraft entry point.
 //!
 //! Responsibilities (Phase 0): parse arguments (`--reset-ui`, `--help`,

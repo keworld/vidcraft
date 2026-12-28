@@ -8,6 +8,18 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn configure_child_command(cmd: &mut Command) {
+    cmd.stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 /// Sample rate the analyzer works at.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Analysis window length in samples (~85 ms).
@@ -75,14 +87,14 @@ pub struct FfmpegSource {
 
 impl FfmpegSource {
     pub fn spawn(input: &AudioInput, start: f64) -> io::Result<Self> {
-        let mut child = Command::new(FFMPEG)
-            .args(build_args(input, start))
-            .stdin(Stdio::null())
+        let mut cmd = Command::new(FFMPEG);
+        cmd.args(build_args(input, start))
             .stdout(Stdio::piped())
             // Decode errors are reported by the empty output, never by a
             // wall of FFmpeg noise on the app's stderr.
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        configure_child_command(&mut cmd);
+        let mut child = cmd.spawn()?;
         let stdout = child.stdout.take();
         Ok(Self { child, stdout })
     }

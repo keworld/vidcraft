@@ -111,7 +111,9 @@ pub fn cleanup_paths(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
 /// One-time removal of the legacy on-disk thumbnail cache at startup.
 pub fn cleanup_legacy_cache() {
     let xdg = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from);
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
     let temp = std::env::temp_dir();
     let paths = legacy_cache_paths(xdg.as_deref(), home.as_deref(), &temp);
     let _ = cleanup_paths(&paths);
