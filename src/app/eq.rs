@@ -63,11 +63,28 @@ pub(crate) struct EqController {
     settings_enabled: bool,
     settings_auto_preamp: bool,
     settings_bands: usize,
+    state_dirty_at: Option<Instant>,
 }
 
 impl EqController {
     pub(crate) fn new(settings: &Settings, player: &Player) -> Self {
-        let state = state_from_settings(settings);
+        let mut state = state_from_settings(settings);
+        // Full session state (including per-band gains) lives in eq-state.json.
+        if !cfg!(test) {
+            let file = crate::eq::store::load_state();
+            if file.format == crate::eq::store::FORMAT && crate::eq::store::state_path().exists() {
+                let mut candidate = state.clone();
+                candidate.replace_from_bands(file.bands.clone());
+                candidate.auto_preamp = file.auto_preamp;
+                candidate.preamp_db = clamp_preamp(file.preamp_db);
+                if let Some(enabled) = file.enabled {
+                    candidate.enabled = enabled;
+                }
+                if candidate.validate().is_ok() {
+                    state = candidate;
+                }
+            }
+        }
         let worker = (!player.raw_handle().is_null()).then(|| Worker::spawn(player.raw_handle()));
         if let Some(worker) = &worker {
             worker.send(EqMsg::Commit(state.clone()));
@@ -84,6 +101,7 @@ impl EqController {
             last_sync: None,
             error: None,
             passthrough: false,
+            state_dirty_at: None,
         }
     }
 
@@ -146,6 +164,11 @@ impl EqController {
                 self.send(EqMsg::Sync);
             }
         }
+        if let Some(at) = self.state_dirty_at {
+            if now.saturating_duration_since(at) >= Duration::from_millis(500) {
+                self.flush_state();
+            }
+        }
     }
 
     fn is_network_item(playlist: &Playlist) -> bool {
@@ -197,6 +220,19 @@ impl EqController {
 
     pub(crate) fn commit(&mut self) {
         self.send(EqMsg::Commit(self.state.clone()));
+        self.mark_state_dirty();
+    }
+
+    fn mark_state_dirty(&mut self) {
+        self.state_dirty_at = Some(Instant::now());
+    }
+
+    fn flush_state(&mut self) {
+        if !cfg!(test) {
+            let file = crate::eq::store::EqFile::from_state("Session", &self.state);
+            let _ = crate::eq::store::save_state(&file);
+        }
+        self.state_dirty_at = None;
     }
 
     /// Slider drag: preview live, update the source curve and mark Custom.
@@ -204,6 +240,7 @@ impl EqController {
         if let Some(gain) = self.state.set_band_gain(index, gain_db) {
             settings.set(keys::EQ_PRESET, "Custom");
             persist_state(&self.state, settings);
+            self.mark_state_dirty();
             self.send(EqMsg::Preview { band: index, gain_db: gain });
         }
     }
@@ -297,6 +334,7 @@ impl EqController {
     }
 
     pub(crate) fn shutdown(&mut self) {
+        self.flush_state();
         self.send(EqMsg::Shutdown);
         if let Some(worker) = &mut self.worker {
             worker.shutdown();

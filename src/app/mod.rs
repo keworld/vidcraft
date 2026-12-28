@@ -31,7 +31,7 @@ mod storyboard;
 mod subtitle;
 mod video;
 mod visualizer;
-mod eq;
+pub(crate) mod eq;
 
 use chrome::DialogPurpose;
 use crate::settings::keys;
@@ -74,6 +74,7 @@ pub struct VidCraftApp {
     mpris: Option<crate::mpris::Mpris>,
     subtitle: subtitle::SubtitleController,
     visualizer: visualizer::VisualizerController,
+    eq_panel_open: bool,
 }
 
 /// Zoom factor per step (source `DisplayController::kZoomStep`).
@@ -105,6 +106,7 @@ impl VidCraftApp {
         let _ = player.set_speed(ui_state.double(ui_state::SPEED));
         let mut checkables = CheckableState::new();
         checkables.mute = ui_state.bool(ui_state::MUTE);
+        checkables.eq_enabled = settings.bool_setting(keys::EQ_ENABLED);
         checkables.toolbars = ui_state.bool(ui_state::TOOLBARS_VISIBLE);
         checkables.playlist = ui_state.bool(ui_state::PLAYLIST_VISIBLE);
         checkables.menu_bar = ui_state.bool(ui_state::MENU_BAR_VISIBLE);
@@ -150,6 +152,7 @@ impl VidCraftApp {
             mpris: crate::mpris::Mpris::start(),
             subtitle,
             visualizer,
+            eq_panel_open: false,
         }
     }
 
@@ -336,6 +339,31 @@ impl VidCraftApp {
                     items: self.playlist.playlist.items().to_vec(),
                 });
             }
+            Some(FileAction::LoadEqPreset(path)) => {
+                match crate::eq::store::load(&path) {
+                    Ok(file) => {
+                        let name = if file.name.trim().is_empty() { "Custom" } else { file.name.as_str() };
+                        if let Err(err) = self.eq.apply_loaded(file.enabled, file.auto_preamp, file.preamp_db, file.bands, Some(name), &mut self.settings) {
+                            notify_error(err);
+                        } else {
+                            self.checkables.eq_enabled = self.eq.state().enabled;
+                            notify_info(format!("Đã nạp EQ preset: {name}"));
+                        }
+                    }
+                    Err(err) => notify_error(err),
+                }
+            }
+            Some(FileAction::SaveEqPreset(path)) => {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("EQ preset");
+                let file = crate::eq::store::EqFile::from_state(name, self.eq.state());
+                match crate::eq::store::save(&path, &file) {
+                    Ok(()) => notify_info(format!("Đã lưu EQ preset: {}", path.display())),
+                    Err(err) => notify_error(err),
+                }
+            }
             None => {}
         }
     }
@@ -378,6 +406,7 @@ impl VidCraftApp {
                 "playback.abLoop" => self.seek.cycle_ab(&mut self.player),
                 "audio.volumeUp" => self.step_volume(1),
                 "audio.volumeDown" => self.step_volume(-1),
+                "audio.equalizer" => self.eq_panel_open = !self.eq_panel_open,
                 "subtitle.next" => {
                     let _ = self.player.cycle_subtitle(true);
                     let sid = self.player.subtitle_id();
@@ -552,6 +581,10 @@ impl VidCraftApp {
         }
         self.checkables.shuffle = self.playlist.order.shuffle();
         self.playlist.persist_order_settings(&mut self.settings);
+        if self.checkables.eq_enabled != self.eq.state().enabled {
+            self.eq
+                .set_enabled(self.checkables.eq_enabled, &mut self.settings);
+        }
     }
 
     /// Push the live app state into the UI-state registry.

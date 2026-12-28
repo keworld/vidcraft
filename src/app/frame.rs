@@ -744,10 +744,68 @@ fn draw_menus(
         if let Some(url) = outcome.open_url {
             app.open_paths(vec![PathBuf::from(url)], true);
         }
+        draw_eq_panel(app, ui);
     }
 
     // Remember the window geometry for the next launch (saved on exit).
     app.chrome.track_window(ui);
+}
+
+fn draw_eq_panel(app: &mut VidCraftApp, ui: &mut egui::Ui) {
+    if !app.eq_panel_open {
+        return;
+    }
+    let mut open = app.eq_panel_open;
+    let action = crate::ui::eq_panel::show(
+        ui.ctx(),
+        &mut open,
+        &app.eq,
+        &app.playlist.playlist,
+        &app.player,
+    );
+    app.eq_panel_open = open;
+    match action {
+        crate::ui::eq_panel::EqPanelAction::None => {}
+        crate::ui::eq_panel::EqPanelAction::SetEnabled(v) => {
+            app.checkables.eq_enabled = v;
+            app.eq.set_enabled(v, &mut app.settings);
+        }
+        crate::ui::eq_panel::EqPanelAction::SetBandCount(n) => {
+            app.eq.set_band_count(n, &mut app.settings);
+        }
+        crate::ui::eq_panel::EqPanelAction::PreviewBand { index, gain_db } => {
+            app.eq.preview_band(index, gain_db, &mut app.settings);
+        }
+        crate::ui::eq_panel::EqPanelAction::CommitBand { index, gain_db } => {
+            app.eq.commit_band(index, gain_db, &mut app.settings);
+            app.checkables.eq_enabled = app.eq.state().enabled;
+        }
+        crate::ui::eq_panel::EqPanelAction::ResetBand(index) => {
+            app.eq.reset_band(index, &mut app.settings);
+        }
+        crate::ui::eq_panel::EqPanelAction::SetAutoPreamp(v) => {
+            app.eq.set_auto_preamp(v, &mut app.settings);
+        }
+        crate::ui::eq_panel::EqPanelAction::SetPreamp(v) => {
+            app.eq.set_preamp_db(v, &mut app.settings);
+        }
+        crate::ui::eq_panel::EqPanelAction::Preset(name) => {
+            let _ = app.eq.apply_preset(&name, &mut app.settings);
+            app.checkables.eq_enabled = app.eq.state().enabled;
+        }
+        crate::ui::eq_panel::EqPanelAction::Reset => {
+            app.eq.reset(&mut app.settings);
+            app.checkables.eq_enabled = app.eq.state().enabled;
+        }
+        crate::ui::eq_panel::EqPanelAction::Load => {
+            app.open_dialog(crate::app::chrome::DialogPurpose::LoadEqPreset, ui.ctx());
+        }
+        crate::ui::eq_panel::EqPanelAction::Save => {
+            app.open_dialog(crate::app::chrome::DialogPurpose::SaveEqPreset, ui.ctx());
+        }
+    }
+    // Keep checkable synced (preset/load may enable/disable).
+    app.checkables.eq_enabled = app.eq.state().enabled;
 }
 
 #[cfg(test)]

@@ -77,6 +77,8 @@ pub const ACTIONS: &[Action] = &[
     Action { id: "audio.volumeUp", label: "Volume Up", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 0, toolbar: None },
     Action { id: "audio.volumeDown", label: "Volume Down", shortcut: None, checkable: false, menu_path: "Audio", group: 0, order: 1, toolbar: None },
     Action { id: "audio.mute", label: "Mute", shortcut: None, checkable: true, menu_path: "Audio", group: 0, order: 2, toolbar: Some("Playback") },
+    Action { id: "audio.equalizer", label: "Equalizer...", shortcut: Some("E"), checkable: false, menu_path: "Audio", group: 1, order: 0, toolbar: None },
+    Action { id: "audio.toggleEq", label: "Enable Equalizer", shortcut: Some("Ctrl+E"), checkable: true, menu_path: "Audio", group: 1, order: 1, toolbar: None },
     // Subtitle
     Action { id: "subtitle.toggle", label: "Toggle Subtitles", shortcut: Some("V"), checkable: true, menu_path: "Subtitle", group: 0, order: 0, toolbar: None },
     Action { id: "subtitle.next", label: "Next Subtitle Track", shortcut: Some("J"), checkable: false, menu_path: "Subtitle", group: 0, order: 1, toolbar: None },
@@ -176,6 +178,7 @@ pub struct CheckableState {
     pub minimal_mode: bool,
     pub always_on_top: bool,
     pub mute: bool,
+    pub eq_enabled: bool,
     /// Subtitle visibility and the tracks/labels of the loaded file.
     pub subtitle_visible: bool,
     pub subtitle_tracks: Vec<(i64, String)>,
@@ -199,6 +202,7 @@ impl CheckableState {
             minimal_mode: false,
             always_on_top: false,
             mute: false,
+            eq_enabled: false,
             subtitle_visible: true,
             subtitle_tracks: Vec::new(),
             subtitle_sid: None,
@@ -233,6 +237,7 @@ impl CheckableState {
             "view.minimalMode" => Some(self.minimal_mode),
             "view.alwaysOnTop" => Some(self.always_on_top),
             "audio.mute" => Some(self.mute),
+            "audio.toggleEq" => Some(self.eq_enabled),
             "subtitle.toggle" => Some(self.subtitle_visible),
             _ => None,
         }
@@ -252,6 +257,7 @@ impl CheckableState {
             "view.minimalMode" => self.minimal_mode = value,
             "view.alwaysOnTop" => self.always_on_top = value,
             "audio.mute" => self.mute = value,
+            "audio.toggleEq" => self.eq_enabled = value,
             "subtitle.toggle" => self.subtitle_visible = value,
             _ => {}
         }

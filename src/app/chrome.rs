@@ -24,6 +24,8 @@ pub(crate) enum DialogPurpose {
     SavePlaylist,
     LoadPlaylist,
     OpenSubtitle,
+    LoadEqPreset,
+    SaveEqPreset,
 }
 
 /// A file picked by the dialog, dispatched by the app (it touches the
@@ -36,6 +38,8 @@ pub(crate) enum FileAction {
     OpenSubtitle(PathBuf),
     LoadPlaylist(PathBuf),
     SavePlaylist(PathBuf),
+    LoadEqPreset(PathBuf),
+    SaveEqPreset(PathBuf),
 }
 
 /// Cursor auto-hide in fullscreen: the pointer disappears after 3 s without
@@ -134,7 +138,9 @@ impl WindowChrome {
         .default_file_filter("Media")
         .add_file_filter_extensions("Playlist", vec!["m3u", "m3u8"])
         .add_file_filter_extensions("Subtitle", crate::subtitle::EXTENSIONS.to_vec())
+        .add_file_filter_extensions("EQ preset", vec!["json"])
         .add_save_extension("Playlist", "m3u8")
+        .add_save_extension("EQ preset", "json")
         .default_save_extension("Playlist");
         Self {
             title_bar_state: TitleBarState::default(),
@@ -311,10 +317,11 @@ impl WindowChrome {
         match purpose {
             DialogPurpose::OpenMedia
             | DialogPurpose::LoadPlaylist
-            | DialogPurpose::OpenSubtitle => self.file_dialog.pick_file(),
+            | DialogPurpose::OpenSubtitle
+            | DialogPurpose::LoadEqPreset => self.file_dialog.pick_file(),
             DialogPurpose::OpenFolder => self.file_dialog.pick_directory(),
             DialogPurpose::AddFiles => self.file_dialog.pick_multiple(),
-            DialogPurpose::SavePlaylist => self.file_dialog.save_file(),
+            DialogPurpose::SavePlaylist | DialogPurpose::SaveEqPreset => self.file_dialog.save_file(),
         }
     }
 
@@ -383,6 +390,17 @@ impl WindowChrome {
                     path.set_extension("m3u8");
                 }
                 FileAction::SavePlaylist(path)
+            }),
+            DialogPurpose::LoadEqPreset => single.map(|path| {
+                self.dialog_purpose = None;
+                FileAction::LoadEqPreset(path)
+            }),
+            DialogPurpose::SaveEqPreset => single.map(|mut path| {
+                self.dialog_purpose = None;
+                if path.extension().is_none() {
+                    path.set_extension("json");
+                }
+                FileAction::SaveEqPreset(path)
             }),
         }
     }
