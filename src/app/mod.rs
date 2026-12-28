@@ -40,6 +40,8 @@ use crate::settings::keys;
 /// the render context is freed before the mpv handle (render.h requirement).
 pub struct VidCraftApp {
     renderer: Option<Renderer>,
+    /// EQ worker must be dropped before `player` destroys the mpv handle.
+    eq: eq::EqController,
     player: Player,
     settings: Settings,
     checkables: CheckableState,
@@ -120,8 +122,10 @@ impl VidCraftApp {
         let playlist = playlist::PlaylistController::new(&settings, &ui_state);
         let chrome = chrome::WindowChrome::new(&checkables);
         let visualizer = visualizer::VisualizerController::new(&settings);
+        let eq = eq::EqController::new(&settings, &player);
         Self {
             renderer: None,
+            eq,
             player,
             settings,
             checkables,
@@ -976,6 +980,7 @@ impl eframe::App for VidCraftApp {
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
         // Kill any FFmpeg child of the visualizer before the process ends.
         self.visualizer.shutdown();
+        self.eq.shutdown();
         if let Some(perf) = &mut self.perf {
             perf.finish();
         }

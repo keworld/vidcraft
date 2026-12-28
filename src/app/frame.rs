@@ -294,6 +294,8 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
         app.visualizer
             .update(ui.ctx(), &app.player, &app.playlist.playlist, &app.settings, now);
     }
+    app.eq
+        .update(ui.ctx(), &app.player, &app.playlist.playlist, &mut app.settings, now);
     app.handle_shortcuts(ui.ctx());
     // Repaints are driven by mpv events and render updates (they call
     // request_repaint from their threads); autohide schedules its own

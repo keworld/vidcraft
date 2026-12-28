@@ -7,6 +7,7 @@
 pub mod dsp;
 pub mod graph;
 pub mod model;
+pub mod worker;
 
 pub use dsp::{auto_preamp, response_curve, response_db};
 pub use graph::{filter_spec, preview_band_args, preview_preamp_args};
