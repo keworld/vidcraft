@@ -1,11 +1,11 @@
 ; VidCraft Windows installer (Inno Setup 6)
 ; Build:
 ;   1. cargo build --release
-;   2. copy libmpv-2.dll next to target\release\vidcraft.exe
+;   2. copy mpv-2.dll next to target\release\vidcraft.exe
 ;   3. ISCC.exe scripts\vidcraft-setup.iss
 
 #define AppName "VidCraft"
-#define AppVersion "0.10.0"
+#define AppVersion "0.11.1"
 #define AppPublisher "VidCraft"
 #define AppExeName "vidcraft.exe"
 
@@ -38,7 +38,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\target\release\vidcraft.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\mpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\icons\vidcraft.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

@@ -221,9 +221,9 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
     // before anything reads the player.
     let events_start = Instant::now();
     let player_started = Instant::now();
-    if app.player.process_events() {
-        ui.ctx().request_repaint();
-    }
+    // Drain mpv events; wakeup_callback already requested repaint when it
+    // set WAKEUP_PENDING, so no extra request here (avoids redundant passes on Windows).
+    let _ = app.player.process_events();
     let player_us = player_started.elapsed().as_micros();
     // Thumbnail decoder results arrive asynchronously.
     // Storyboard frames arrive from ffmpeg; upload a bounded number.
@@ -305,8 +305,9 @@ fn update_subsystems(app: &mut VidCraftApp, ui: &mut egui::Ui, now: Instant) -> 
         // While a held first frame waits, leave the update signal for the
         // autoplay release above (it runs first next frame): consuming it here
         // would strand a paused video with no further frame callback.
-        if app.pending_autoplay.is_none() && renderer.take_update() {
-            ui.ctx().request_repaint();
+        // The render update callback already requested repaint when it set the flag.
+        if app.pending_autoplay.is_none() {
+            let _ = renderer.take_update();
         }
     }
     events_time
