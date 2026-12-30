@@ -160,6 +160,8 @@ pub struct Visualizer {
     reported_failure: bool,
     /// The pipeline failed for this media: wait for a media/settings change.
     gave_up: bool,
+    /// Avoid spawning ffmpeg repeatedly (process spawn can block on Windows).
+    last_spawn_attempt: Option<Instant>,
     /// FPS cap accounting for the repaints requested while running.
     budget: RepaintBudget,
 }
@@ -180,6 +182,7 @@ impl Visualizer {
             seek_activity: None,
             reported_failure: false,
             gave_up: false,
+            last_spawn_attempt: None,
             budget: RepaintBudget::default(),
         }
     }
@@ -268,6 +271,15 @@ impl Visualizer {
         }
 
         if self.worker.is_none() && !self.gave_up {
+            let can_spawn = self
+                .last_spawn_attempt
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(2));
+            if !can_spawn {
+                self.state = State::Buffering;
+                self.bars.update(&[], now, &self.config);
+                return Some(POLL_INTERVAL);
+            }
+            self.last_spawn_attempt = Some(now);
             match Worker::spawn(&media.audio_input(), time, self.config.bands) {
                 Ok(worker) => {
                     self.worker = Some(worker);
@@ -373,9 +385,13 @@ impl Visualizer {
         self.seek_activity = Some(now);
         self.gave_up = false;
         self.reported_failure = false;
+        self.last_spawn_attempt = None;
     }
 
     fn disable(&mut self) -> Option<Duration> {
+        if matches!(self.state, State::Disabled) && self.worker.is_none() {
+            return None;
+        }
         self.stop_worker();
         self.timeline.clear();
         self.bars.reset();

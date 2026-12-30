@@ -64,14 +64,14 @@ impl Worker {
         self.finished
     }
 
-    /// Kill FFmpeg, release the channel and join the thread. Safe repeatedly.
+    /// Kill FFmpeg and release the channel. Safe repeatedly.
+    /// The thread is detached (not joined) so the UI never blocks on a stuck pipe.
     pub fn stop(&mut self) {
         self.source.kill();
         // Dropping the receiver unblocks a thread waiting in send.
         drop(self.rx.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Detach: thread exits once pipe closes / send fails after kill+drop.
+        self.thread.take();
         self.finished = true;
     }
 }
