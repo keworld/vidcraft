@@ -1,0 +1,15 @@
+FFmpeg 9.1-essentials_build-www.gyan.dev
+Copyright (c) 2000-2026 the FFmpeg developers
+
+This installer bundles ffmpeg.exe and ffprobe.exe for Windows. The build is a
+GPL build configured with --enable-gpl --enable-version3 and is licensed under
+the GNU General Public License version 3; the full license text is in
+LICENSE.txt.
+
+FFmpeg is free software: you can redistribute it and/or modify it under the
+terms of the GPL. It is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE.
+
+Bundled by VidCraft. Sources: https://ffmpeg.org/ and
+https://www.gyan.dev/ffmpeg/builds/

@@ -1,6 +1,7 @@
 //! How a self-generated preview is produced: the ffmpeg argv and its one
 //! spawn point. Argument building is pure so it can be tested.
 
+use crate::tool_paths;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -18,8 +19,6 @@ fn configure_child_command(cmd: &mut Command) {
 
 /// Width of a self-generated preview (the grid cell is smaller).
 pub(super) const PREVIEW_WIDTH: u32 = 256;
-/// The external tool is named once, here.
-const FFMPEG: &str = "ffmpeg";
 
 /// ffmpeg arguments: one frame `seek_seconds` in, bounded to the preview
 /// width.
@@ -56,7 +55,7 @@ pub(super) fn generate_preview(path: &Path) -> Option<Vec<u8>> {
     let seek = duration_ms.map(|ms| ms as f64 / 2000.0).unwrap_or(10.0);
     let run = |seek_seconds: f64| -> Option<Vec<u8>> {
         let args = preview_args(path, seek_seconds);
-        let mut cmd = Command::new(FFMPEG);
+        let mut cmd = tool_paths::command_for("ffmpeg");
         cmd.args(&args);
         configure_child_command(&mut cmd);
         let output = cmd.output().ok()?;

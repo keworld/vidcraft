@@ -17,7 +17,7 @@ VidCraft là trình phát video/audio desktop viết bằng Rust, dùng `egui/ef
 - Linux desktop (dự án đang phát triển/chạy chính trên Linux).
 - Rust toolchain (stable).
 - `libmpv` (thư viện và runtime).
-- `ffmpeg` / `ffprobe` trong `PATH` (dùng cho các tính năng xử lý media/storyboard/visualizer).
+- FFmpeg/ffprobe: bản Windows đóng gói trong `<install>\ffmpeg\` và được ưu tiên trước `PATH`; trên Linux/macOS cài `ffmpeg`/`ffprobe` (hoặc đặt chúng trong thư mục `ffmpeg\` cạnh executable).
 
 Ví dụ cài trên Arch Linux:
 
@@ -42,6 +42,19 @@ Chạy bản debug:
 ```bash
 cargo run
 ```
+
+## Windows installer (bundled FFmpeg)
+
+`scripts\vidcraft-setup.iss` gói `vidcraft.exe`, `libmpv-2.dll`, FFmpeg và license/notice của nó vào `vidcraft-setup.exe`:
+
+1. `cargo build --release`
+2. Copy `libmpv-2.dll` cạnh `target\release\vidcraft.exe` (đây là DLL mà exe import; không dùng `mpv-2.dll`).
+3. Copy `ffmpeg.exe`, `ffprobe.exe`, `LICENSE.txt` and `NOTICE.txt` vào `vendor\ffmpeg\` (ví dụ bản "essentials" Windows của FFmpeg; bản GPL phải kèm license/notice).
+4. Dùng Inno Setup 6: `ISCC.exe /O"dist" /F"vidcraft-setup" scripts\vidcraft-setup.iss`.
+
+Installer đặt FFmpeg vào `<install>\ffmpeg\`. VidCraft tìm công cụ theo thứ tự: `<app>\ffmpeg\<tool>` -> `<app>\<tool>` -> `PATH`, nên bản cài bình thường không cần cài FFmpeg vào PATH. Muốn dùng FFmpeg khác: thay file trong `<install>\ffmpeg\` hoặc đặt `ffmpeg.exe`/`ffprobe.exe` cạnh `vidcraft.exe`.
+
+FFmpeg có giấy phép LGPL/GPL tùy build; bản GPL phải được phân phối kèm license/notice.
 
 ## Phím tắt hữu ích
 

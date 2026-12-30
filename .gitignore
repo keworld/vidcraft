@@ -14,3 +14,7 @@
 
 # Local runtime config
 /config
+
+# FFmpeg binaries are placed manually for the installer build (see README)
+/vendor/ffmpeg/ffmpeg.exe
+/vendor/ffmpeg/ffprobe.exe

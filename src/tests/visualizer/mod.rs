@@ -188,7 +188,7 @@ fn an_audio_only_file_feeds_the_bars() {
         "vidcraft-visualizer-probe-{}.wav",
         std::process::id()
     ));
-    let status = std::process::Command::new(decoder::FFMPEG)
+    let status = crate::tool_paths::command_for("ffmpeg")
         .args([
             "-y",
             "-v",

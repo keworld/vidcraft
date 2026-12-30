@@ -27,9 +27,6 @@ pub const FFT_SIZE: usize = 4096;
 /// Samples advanced between two windows (60 frames per second).
 pub const HOP_SIZE: usize = 800;
 
-/// The FFmpeg program: one constant, no scattered literals.
-pub const FFMPEG: &str = "ffmpeg";
-
 /// Audio the visualizer decodes: the file, the selected stream and an
 /// optional external audio file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +84,7 @@ pub struct FfmpegSource {
 
 impl FfmpegSource {
     pub fn spawn(input: &AudioInput, start: f64) -> io::Result<Self> {
-        let mut cmd = Command::new(FFMPEG);
+        let mut cmd = crate::tool_paths::command_for("ffmpeg");
         cmd.args(build_args(input, start))
             .stdout(Stdio::piped())
             // Decode errors are reported by the empty output, never by a

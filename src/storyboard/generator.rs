@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use super::map::frame_size_for;
 use super::types::{Frame, Generation};
+use crate::tool_paths;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -289,7 +290,7 @@ fn run_keyframe_scan(
 /// Source frame rate of the first video stream, from ffprobe.
 pub fn probe_source_fps(path: &str) -> Option<f64> {
     let args = super::command::args(super::command::StoryboardCommand::ProbeSourceFps { path });
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = tool_paths::command_for("ffprobe");
     cmd.args(&args).stderr(Stdio::null());
     configure_child_command(&mut cmd);
     let output = cmd.output().ok()?;
@@ -314,7 +315,7 @@ pub fn parse_frame_rate(text: &str) -> Option<f64> {
 /// Media duration in milliseconds, from ffprobe.
 pub fn probe_duration_ms(path: &str) -> Option<u64> {
     let args = super::command::args(super::command::StoryboardCommand::ProbeDuration { path });
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = tool_paths::command_for("ffprobe");
     cmd.args(&args).stderr(Stdio::null());
     configure_child_command(&mut cmd);
     let output = cmd.output().ok()?;
@@ -328,7 +329,7 @@ pub fn probe_duration_ms(path: &str) -> Option<u64> {
 /// Displayed size (SAR applied) of the first video stream, from ffprobe.
 pub fn probe_display_size(path: &str) -> Option<(f64, f64)> {
     let args = super::command::args(super::command::StoryboardCommand::ProbeDisplaySize { path });
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = tool_paths::command_for("ffprobe");
     cmd.args(&args).stderr(Stdio::null());
     configure_child_command(&mut cmd);
     let output = cmd.output().ok()?;
@@ -358,10 +359,8 @@ pub fn parse_probe_csv(text: &str) -> Option<(f64, f64)> {
 /// Spawn the storyboard child. stderr is piped for the showinfo PTS stream
 /// and always drained by a reader thread (no unread-pipe deadlock).
 fn spawn_ffmpeg(args: &[String]) -> Option<Child> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = tool_paths::command_for("ffmpeg");
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_child_command(&mut cmd);
     cmd.spawn().ok()
 }

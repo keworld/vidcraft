@@ -29,6 +29,7 @@ mod ui_state;
 mod ui;
 mod settings;
 mod subtitle;
+mod tool_paths;
 mod resume;
 mod file_id;
 mod storyboard;
