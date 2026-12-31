@@ -216,8 +216,9 @@ pub struct VideoRect {
     pub height: i32,
 }
 
-/// Set while a panel edge is dragged: mpv keeps its render size and the
-/// frame is scaled into the new area. `margins` is mpv's picture rect
+/// Set while the video surface is being resized (window, playlist separator,
+/// native/viewport): mpv keeps its render size and the frame is scaled into
+/// the new area. `margins` is mpv's picture rect
 /// (top, bottom, left, right) inside the FBO, when known.
 #[derive(Debug, Clone, Copy)]
 pub struct Resize {
@@ -236,11 +237,13 @@ impl RenderHandle {
     /// Render the current mpv frame into the window framebuffer viewport
     /// (x, y, w, h), with a bottom-left origin.
     ///
-    /// `resizing` is set while the user drags a panel edge. mpv reconfigures
-    /// its video output on every size change (measured 64-140 ms stalls), so
-    /// during a drag it keeps rendering at its current size and the result is
-    /// blitted with a uniform scale into the new viewport (aspect preserved,
-    /// slightly soft). The exact size is restored once the drag ends.
+    /// `resizing` is set while the video surface is being resized (window,
+    /// playlist separator, native/viewport; see `app::video::ResizeTracker`).
+    /// mpv reconfigures its video output on every size change (measured
+    /// 64-140 ms stalls), so while resizing it keeps rendering at its current
+    /// size and the result is blitted with a uniform scale into the new
+    /// viewport (aspect preserved, slightly soft). The exact size is restored
+    /// once the tracker reports the size has settled.
     pub fn render(
         &self,
         gl: &glow::Context,

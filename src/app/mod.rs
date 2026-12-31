@@ -51,9 +51,9 @@ pub struct VidCraftApp {
     seek: seek::SeekController,
     /// Video surface rect of the last frame (tooltip miniature sizing).
     last_video_rect: Option<egui::Rect>,
-    /// Width of the video area last frame: a change while the pointer is down
-    /// means the user is dragging a panel edge.
-    last_video_width: Option<f32>,
+    /// Tracks interactive video resizes (full rect + viewport) so mpv keeps its
+    /// render size stable during the drag and reconfigures once after it settles.
+    video_resize: crate::app::video::ResizeTracker,
     /// Animated play indicator shown while paused.
     pause_indicator: crate::ui::video_surface::PauseIndicator,
     /// Deadline of the held first frame after a media switch: playback is
@@ -136,7 +136,7 @@ impl VidCraftApp {
             gesture: ClickGestureRecognizer::new(),
             seek: seek::SeekController::new(),
             last_video_rect: None,
-            last_video_width: None,
+            video_resize: crate::app::video::ResizeTracker::new(Duration::from_millis(150)),
             pause_indicator: Default::default(),
             pending_autoplay: None,
             storyboard,

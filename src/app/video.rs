@@ -2,7 +2,7 @@
 //! pause indicator) and the pointer-event filter that feeds the gesture
 //! recognizer.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::player::renderer::Renderer;
 use crate::player::VideoPicture;
@@ -20,6 +20,79 @@ pub(crate) struct VideoInput {
     response: egui::Response,
 }
 
+/// Keeps mpv's render size stable while the video surface is being resized so
+/// mpv does not reconfigure its output on every frame (64-140 ms stalls), then
+/// reconfigures once after the size settles. The video keeps playing at the
+/// stable size; only the display is scaled. A resize counts when the video size
+/// changes with the pointer down (playlist separator/panel drag) or when the
+/// viewport/window size changes (native window resize, including height-only
+/// and pointer-up cases), or while a resize is already active. A one-off layout
+/// change with neither the pointer down nor a viewport change is not held.
+#[derive(Debug, Clone)]
+pub struct ResizeTracker {
+    last_video_size: Option<egui::Vec2>,
+    last_window_size: Option<egui::Vec2>,
+    last_change: Option<Instant>,
+    resizing: bool,
+    debounce: Duration,
+    epsilon: f32,
+}
+
+impl ResizeTracker {
+    pub fn new(debounce: Duration) -> Self {
+        Self {
+            last_video_size: None,
+            last_window_size: None,
+            last_change: None,
+            resizing: false,
+            debounce,
+            epsilon: 0.5,
+        }
+    }
+
+    /// Update with the current video surface size, viewport size, pointer state
+    /// and frame time. Returns true while the renderer should keep the last mpv
+    /// render size and scale the blit (video keeps playing); false lets the
+    /// renderer reconfigure to the exact size (once the size has settled).
+    pub fn update(
+        &mut self,
+        video_size: egui::Vec2,
+        window_size: Option<egui::Vec2>,
+        pointer_down: bool,
+        now: Instant,
+    ) -> bool {
+        let differs = |a: egui::Vec2, b: egui::Vec2| {
+            (a - b).x.abs() > self.epsilon || (a - b).y.abs() > self.epsilon
+        };
+
+        let video_changed = self
+            .last_video_size
+            .is_some_and(|prev| differs(prev, video_size));
+        let window_changed = match (self.last_window_size, window_size) {
+            (Some(prev), Some(curr)) => differs(prev, curr),
+            _ => false,
+        };
+
+        // Baseline every frame so sub-pixel jitter does not accumulate.
+        self.last_video_size = Some(video_size);
+        self.last_window_size = window_size;
+
+        let size_changed = video_changed || window_changed;
+        if size_changed && (pointer_down || window_changed || self.resizing) {
+            self.resizing = true;
+            self.last_change = Some(now);
+        } else if self.resizing && !size_changed {
+            let settled = self
+                .last_change
+                .is_none_or(|at| now.saturating_duration_since(at) >= self.debounce);
+            if settled {
+                self.resizing = false;
+            }
+        }
+        self.resizing
+    }
+}
+
 /// Everything the video surface paints this frame.
 pub(crate) struct Surface<'a> {
     pub(crate) picture: Option<VideoPicture>,
@@ -30,7 +103,8 @@ pub(crate) struct Surface<'a> {
     pub(crate) visualizer: &'a mut crate::app::visualizer::VisualizerController,
     /// Song title for the visualizer's fallback panel.
     pub(crate) title: &'a str,
-    pub(crate) last_video_width: &'a mut Option<f32>,
+    pub(crate) resize_tracker: &'a mut ResizeTracker,
+    pub(crate) now: Instant,
     pub(crate) canvas: egui::Color32,
     pub(crate) panel_background: egui::Color32,
 }
@@ -45,7 +119,8 @@ pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
         pause_indicator,
         visualizer,
         title,
-        last_video_width,
+        resize_tracker,
+        now,
         canvas,
         panel_background,
     } = surface;
@@ -68,14 +143,17 @@ pub(crate) fn show(ui: &mut egui::Ui, surface: Surface<'_>) -> VideoInput {
                     crate::ui::video_surface::paint_thumbnail(ui, texture, picture)
                 }
                 None => {
-                    // While the user drags a panel edge, mpv keeps its
-                    // render size and the frame is scaled instead: mpv
-                    // reconfigures its output on every size change, which
-                    // was the remaining 64-140 ms stall.
-                    let video_width = ui.max_rect().width();
+                    // While the video surface is being resized (window,
+                    // playlist separator, native/viewport), keep mpv's render
+                    // size stable and scale the blit: mpv reconfigures its
+                    // output on every size change, which was the 64-140 ms
+                    // stall. The video keeps playing; only the display scales.
+                    let video_size = ui.max_rect().size();
+                    let window_size =
+                        ui.input(|input| input.viewport().outer_rect.map(|rect| rect.size()));
                     let pointer_down = ui.input(|input| input.pointer.any_down());
-                    let resizing = is_resizing(pointer_down, *last_video_width, video_width);
-                    *last_video_width = Some(video_width);
+                    let resizing =
+                        resize_tracker.update(video_size, window_size, pointer_down, now);
                     let resize = resizing.then(|| crate::player::renderer::Resize {
                         margins: picture.map(|picture| {
                             (
@@ -203,11 +281,6 @@ pub(crate) fn gestures(
         }
     }
     gestures
-}
-
-/// A panel-edge drag: the video area changed while the pointer is down.
-pub(super) fn is_resizing(pointer_down: bool, last_width: Option<f32>, width: f32) -> bool {
-    pointer_down && last_width.is_some_and(|last| (last - width).abs() > 0.5)
 }
 
 #[cfg(test)]
