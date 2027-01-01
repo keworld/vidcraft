@@ -1,7 +1,15 @@
-[package]
-name = "vidcraft"
+[workspace]
+members = ["crates/vidcraft-update"]
+resolver = "2"
+
+[workspace.package]
 version = "0.11.1"
 edition = "2021"
+
+[package]
+name = "vidcraft"
+version.workspace = true
+edition.workspace = true
 description = "VidCraft: desktop video player (Rust, egui/eframe, libmpv)"
 
 [dependencies]
