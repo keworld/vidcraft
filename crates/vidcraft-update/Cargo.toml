@@ -17,3 +17,6 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 tempfile = "3"
+
+[dev-dependencies]
+tempfile = "3"
