@@ -27,16 +27,20 @@ pub fn show(
     fullscreen: bool,
     progress_hidden: bool,
 ) -> UpdateAction {
-    if !should_show_dialog(state, trigger, fullscreen) || (progress_hidden && is_downloading(state)) {
+    if !should_show_dialog(state, trigger, fullscreen) || (progress_hidden && is_downloading(state))
+    {
         return UpdateAction::None;
     }
     let mut action = UpdateAction::None;
     let mut open = true;
-    let window = centered(egui::Window::new("Cập nhật VidCraft").id(egui::Id::new(WINDOW_ID)), ctx)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(420.0);
+    let window = centered(
+        egui::Window::new("Cập nhật VidCraft").id(egui::Id::new(WINDOW_ID)),
+        ctx,
+    )
+    .open(&mut open)
+    .collapsible(false)
+    .resizable(false)
+    .default_width(420.0);
     window.show(ctx, |ui| match state {
         State::Idle => {}
         State::Checking(_) => {

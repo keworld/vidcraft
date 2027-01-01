@@ -79,12 +79,7 @@ pub fn install(kind: Kind, package: &Path) -> Result<(), String> {
 
 /// Injectable command variant for deterministic tests (fake `pkexec` / helper).
 #[cfg(target_os = "linux")]
-pub fn install_with(
-    kind: Kind,
-    package: &Path,
-    pkexec: &str,
-    helper: &Path,
-) -> Result<(), String> {
+pub fn install_with(kind: Kind, package: &Path, pkexec: &str, helper: &Path) -> Result<(), String> {
     if kind == Kind::Windows {
         return Err("helper Linux chỉ áp dụng cho bản deb/arch".to_string());
     }

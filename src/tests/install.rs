@@ -39,7 +39,10 @@ fn install_invokes_helper_with_package_dir_and_maps_exit_codes() {
     let package = Path::new("/tmp/vidcraft-update/vidcraft.deb");
     assert!(install_with(Kind::Deb, package, pkexec.to_str().unwrap(), helper).is_ok());
     let args = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(args, "/usr/lib/vidcraft/vidcraft-updater\n/tmp/vidcraft-update\n");
+    assert_eq!(
+        args,
+        "/usr/lib/vidcraft/vidcraft-updater\n/tmp/vidcraft-update\n"
+    );
 
     let (_dir, pkexec, _) = fake_pkexec(126);
     assert_eq!(
@@ -48,9 +51,10 @@ fn install_invokes_helper_with_package_dir_and_maps_exit_codes() {
     );
 
     let (_dir, pkexec, _) = fake_pkexec(2);
-    assert!(install_with(Kind::Deb, package, pkexec.to_str().unwrap(), helper)
-        .unwrap_err()
-        .contains("cài tay"));
+    assert!(
+        install_with(Kind::Deb, package, pkexec.to_str().unwrap(), helper)
+            .unwrap_err()
+            .contains("cài tay")
+    );
     assert!(install_with(Kind::Windows, package, pkexec.to_str().unwrap(), helper).is_err());
 }
-

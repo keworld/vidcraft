@@ -50,7 +50,10 @@ pub fn stage_in(
     kind: Kind,
     base: &Path,
 ) -> Result<Staged> {
-    ensure!(!key_b64.is_empty(), "chưa cấu hình khóa công khai phát hành");
+    ensure!(
+        !key_b64.is_empty(),
+        "chưa cấu hình khóa công khai phát hành"
+    );
     ensure!(kind != Kind::Windows, "helper chỉ dành cho Linux");
     let dir = tempfile::Builder::new()
         .prefix("vidcraft-")

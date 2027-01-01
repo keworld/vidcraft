@@ -92,7 +92,10 @@ fn helper_rejects_oversize_and_symlinks() {
 
 #[test]
 fn package_manager_commands_match_spec_and_never_full_upgrade() {
-    assert_eq!(helper::install_command(Kind::Deb).unwrap(), ("/usr/bin/apt-get", &["install", "-y"][..]));
+    assert_eq!(
+        helper::install_command(Kind::Deb).unwrap(),
+        ("/usr/bin/apt-get", &["install", "-y"][..])
+    );
     assert_eq!(
         helper::install_command(Kind::Arch).unwrap(),
         ("/usr/bin/pacman", &["-U", "--noconfirm"][..])

@@ -94,8 +94,7 @@ pub struct Asset {
 impl Asset {
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.sha256.len() == 64
-                && self.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "SHA-256 không hợp lệ trong manifest"
         );
         Ok(())
@@ -204,8 +203,8 @@ pub fn fetch() -> Result<Release> {
         "chưa cấu hình khóa công khai phát hành; từ chối cập nhật"
     );
     let body = get_small("latest.json")?;
-    let signature = String::from_utf8(get_small("latest.json.minisig")?)
-        .context("chữ ký không phải UTF-8")?;
+    let signature =
+        String::from_utf8(get_small("latest.json.minisig")?).context("chữ ký không phải UTF-8")?;
     let manifest = verify(&body, &signature)?;
     Ok(Release {
         manifest,
@@ -348,7 +347,11 @@ mod tests {
             ("", None),
         ] {
             fs::write(&file, content).unwrap();
-            assert_eq!(Kind::detect_kind_file(&file), expected, "content={content:?}");
+            assert_eq!(
+                Kind::detect_kind_file(&file),
+                expected,
+                "content={content:?}"
+            );
         }
         assert_eq!(Kind::detect_kind_file(&dir.join("missing")), None);
         fs::remove_dir_all(&dir).unwrap();
@@ -402,8 +405,7 @@ mod tests {
     fn write_stream_enforces_size_and_reports_monotonic_percent() {
         let asset = Asset {
             size: 4,
-            sha256: "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"
-                .to_string(),
+            sha256: "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2".to_string(),
         };
         struct ByteReader<'a>(&'a [u8]);
         impl Read for ByteReader<'_> {
@@ -427,7 +429,10 @@ mod tests {
         assert!(write_stream(&mut io::Cursor::new(b"TOO LONG"), &mut out, &asset, |_| {}).is_err());
         out.clear();
         assert!(write_stream(&mut io::Cursor::new(b"AB"), &mut out, &asset, |_| {}).is_err());
-        let zero = Asset { size: 0, ..asset.clone() };
+        let zero = Asset {
+            size: 0,
+            ..asset.clone()
+        };
         assert!(write_stream(&mut io::Cursor::new(b""), &mut out, &zero, |_| {}).is_err());
     }
 }

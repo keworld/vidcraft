@@ -17,11 +17,17 @@ fn ver(s: &str) -> Version {
 fn auto_respects_skipped_version_but_manual_ignores_it() {
     let mut updater = Updater::new();
     updater.state = State::Checking(Trigger::Auto);
-    updater.apply(Msg::Checked(Ok(Some(release("0.12.0")))), Some(&ver("0.12.0")));
+    updater.apply(
+        Msg::Checked(Ok(Some(release("0.12.0")))),
+        Some(&ver("0.12.0")),
+    );
     assert!(matches!(updater.state, State::Idle));
 
     updater.state = State::Checking(Trigger::Auto);
-    updater.apply(Msg::Checked(Ok(Some(release("0.12.0")))), Some(&ver("0.11.0")));
+    updater.apply(
+        Msg::Checked(Ok(Some(release("0.12.0")))),
+        Some(&ver("0.11.0")),
+    );
     match &updater.state {
         State::Available(r) => assert_eq!(r.manifest.version, ver("0.12.0")),
         other => panic!("expected Available, got {other:?}"),
@@ -30,7 +36,10 @@ fn auto_respects_skipped_version_but_manual_ignores_it() {
 
     updater.state = State::Checking(Trigger::Manual);
     updater.trigger = Trigger::Manual;
-    updater.apply(Msg::Checked(Ok(Some(release("0.12.0")))), Some(&ver("0.12.0")));
+    updater.apply(
+        Msg::Checked(Ok(Some(release("0.12.0")))),
+        Some(&ver("0.12.0")),
+    );
     assert!(matches!(updater.state, State::Available(_)));
 }
 
@@ -107,11 +116,27 @@ fn dialog_visibility_defers_auto_dialogs_in_fullscreen() {
     assert!(should_show_dialog(&available, Trigger::Auto, false));
     // Manual check leaves fullscreen before showing the dialog (N4/F6).
     assert!(should_show_dialog(&available, Trigger::Manual, false));
-    assert!(!should_show_dialog(&State::Checking(Trigger::Auto), Trigger::Auto, false));
-    assert!(should_show_dialog(&State::Checking(Trigger::Manual), Trigger::Manual, false));
+    assert!(!should_show_dialog(
+        &State::Checking(Trigger::Auto),
+        Trigger::Auto,
+        false
+    ));
+    assert!(should_show_dialog(
+        &State::Checking(Trigger::Manual),
+        Trigger::Manual,
+        false
+    ));
     assert!(!should_show_dialog(&State::UpToDate, Trigger::Auto, false));
     assert!(should_show_dialog(&State::UpToDate, Trigger::Manual, false));
-    assert!(!should_show_dialog(&State::Failed("x".into()), Trigger::Auto, false));
-    assert!(should_show_dialog(&State::Failed("x".into()), Trigger::Manual, false));
+    assert!(!should_show_dialog(
+        &State::Failed("x".into()),
+        Trigger::Auto,
+        false
+    ));
+    assert!(should_show_dialog(
+        &State::Failed("x".into()),
+        Trigger::Manual,
+        false
+    ));
     assert_eq!(current_version(), ver("0.11.1"));
 }
