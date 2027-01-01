@@ -57,13 +57,14 @@ pub fn show(
         }
         State::Available(release) => {
             ui.label(format!("Có bản mới: {}", release.manifest.version));
-            if let Some(kind) = vidcraft_update::Kind::detect() {
-                if let Ok(asset) = release.manifest.asset(kind) {
-                    ui.label(format!(
-                        "Dung lượng: {:.1} MB",
-                        asset.size as f64 / (1024.0 * 1024.0)
-                    ));
-                }
+            let asset = vidcraft_update::Kind::detect()
+                .and_then(|kind| release.manifest.asset(kind).ok())
+                .or_else(|| release.manifest.first_asset());
+            if let Some(asset) = asset {
+                ui.label(format!(
+                    "Dung lượng: {:.1} MB",
+                    asset.size as f64 / (1024.0 * 1024.0)
+                ));
             }
             if !release.manifest.notes.trim().is_empty() {
                 ui.separator();

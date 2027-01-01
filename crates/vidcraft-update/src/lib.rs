@@ -115,6 +115,12 @@ impl Manifest {
             .get(kind.key())
             .context("manifest thiếu gói cho nền tảng này")
     }
+
+    /// Any declared asset, for displaying a size when the installed kind is
+    /// unknown (e.g. `cargo run`, where F8 prevents automatic installation).
+    pub fn first_asset(&self) -> Option<&Asset> {
+        self.assets.values().next()
+    }
 }
 
 #[derive(Clone, Debug)]
