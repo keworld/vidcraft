@@ -11,23 +11,38 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use minisign_verify::{PublicKey, Signature};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use slh_dsa::{Sha2_128s, Signature as SlhSignature, VerifyingKey};
 use ureq::tls::{RootCerts, TlsConfig};
 
 /// Public GitHub Releases endpoint (single source of truth for release identity).
 pub const RELEASES: &str = "https://github.com/keworld/vidcraft/releases";
 
-/// Minisign public key for stable releases (line 2 of `vidcraft-release.pub`).
+/// Minisign 2 SLH-DSA public key for stable releases (line 2 of `vidcraft-release.pub`).
 ///
 /// The matching private key stays outside the repo/offline. Verification fails
-/// closed for signatures made with any other key.
+/// closed for signatures made with any other key or algorithm.
 pub const PUBLIC_KEY: &str = "U0x4r4YrAGQmY24RX2LzX485M6kvHCPVf+/JpYDUzYuDgQlS3rKyvcfY";
+
+/// Default minisign 2 signature file name for `latest.json` (SLH-DSA).
+pub const SIGNATURE_NAME: &str = "latest.json.minisig2";
 
 pub const MAX_META: u64 = 1 << 20;
 pub const MAX_PACKAGE: u64 = 1 << 30;
+
+const KEY_ALG: &[u8; 2] = b"SL";
+const SLH_CONTEXT: &[u8] = b"minisign";
+const KEYNUM_LEN: usize = 8;
+const PUBKEY_LEN: usize = 2 + KEYNUM_LEN + 32;
+const SLH_SIG_LEN: usize = 7856;
+const SIG_STRUCT_LEN: usize = 2 + KEYNUM_LEN + SLH_SIG_LEN;
+const UNTRUSTED_PREFIX: &str = "untrusted comment: ";
+const TRUSTED_PREFIX: &str = "trusted comment: ";
+const MAX_UNTRUSTED_LEN: usize = 1024;
+const MAX_TRUSTED_LEN: usize = 8192 - TRUSTED_PREFIX.len() - 2;
 
 #[cfg(target_os = "linux")]
 pub mod helper;
@@ -150,13 +165,78 @@ impl Release {
     }
 }
 
+/// Verify a minisign 2 SLH-DSA-SHA2-128s signature over `body` and its trusted
+/// comment, using an explicit standard-base64 public key.
+///
+/// Minisign 2 signs `SHA-256(body) || trusted_comment` with context `"minisign"`;
+/// the trusted comment is covered by the signature (no separate global sig).
+fn verify_signature(key_b64: &str, body: &[u8], signature: &str) -> Result<()> {
+    let pubkey = STANDARD
+        .decode(key_b64)
+        .context("khóa công khai không phải base64 hợp lệ")?;
+    ensure!(
+        pubkey.len() == PUBKEY_LEN && &pubkey[..2] == KEY_ALG,
+        "khóa công khai không phải SLH-DSA/minisign 2"
+    );
+    let key = VerifyingKey::<Sha2_128s>::try_from(&pubkey[2 + KEYNUM_LEN..])
+        .context("khóa công khai SLH-DSA không hợp lệ")?;
+
+    let mut lines = signature.split('\n');
+    let untrusted = lines.next().unwrap_or_default().trim_end_matches('\r');
+    ensure!(
+        untrusted.starts_with(UNTRUSTED_PREFIX) && untrusted.len() <= MAX_UNTRUSTED_LEN,
+        "comment chữ ký không hợp lệ"
+    );
+    let sig_line = lines.next().context("thiếu chữ ký")?.trim_end_matches('\r');
+    let sig_struct = STANDARD
+        .decode(sig_line)
+        .context("chữ ký không phải base64 hợp lệ")?;
+    ensure!(
+        sig_struct.len() == SIG_STRUCT_LEN && &sig_struct[..2] == KEY_ALG,
+        "chữ ký không phải SLH-DSA/minisign 2"
+    );
+    ensure!(
+        sig_struct[2..2 + KEYNUM_LEN] == pubkey[2..2 + KEYNUM_LEN],
+        "mã khóa trong chữ ký không khớp khóa công khai"
+    );
+
+    let trusted_line = lines
+        .next()
+        .context("thiếu trusted comment")?
+        .trim_end_matches('\r');
+    ensure!(
+        trusted_line.starts_with(TRUSTED_PREFIX),
+        "trusted comment không hợp lệ"
+    );
+    let trusted = &trusted_line[TRUSTED_PREFIX.len()..];
+    ensure!(
+        trusted.len() <= MAX_TRUSTED_LEN
+            && trusted
+                .bytes()
+                .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)),
+        "trusted comment chứa ký tự không in được hoặc quá dài"
+    );
+    if let Some(extra) = lines.next() {
+        ensure!(
+            extra.is_empty() && lines.next().is_none(),
+            "chữ ký có dòng thừa"
+        );
+    }
+
+    let mut message = Vec::with_capacity(32 + trusted.len());
+    message.extend_from_slice(&Sha256::digest(body));
+    message.extend_from_slice(trusted.as_bytes());
+    let sig = SlhSignature::<Sha2_128s>::try_from(&sig_struct[2 + KEYNUM_LEN..])
+        .context("chữ ký SLH-DSA không hợp lệ")?;
+    key.try_verify_with_context(&message, SLH_CONTEXT, &sig)
+        .context("xác minh chữ ký manifest thất bại")?;
+    Ok(())
+}
+
 /// Verify a signed manifest against an explicit public key (unit-test fixtures).
 pub fn verify_with_key(key_b64: &str, body: &[u8], signature: &str) -> Result<Manifest> {
     ensure!(body.len() as u64 <= MAX_META, "manifest quá lớn");
-    let key = PublicKey::from_base64(key_b64).context("khóa công khai không hợp lệ")?;
-    let sig = Signature::decode(signature).context("chữ ký không hợp lệ")?;
-    key.verify(body, &sig, false)
-        .context("xác minh chữ ký manifest thất bại")?;
+    verify_signature(key_b64, body, signature)?;
     let manifest: Manifest = serde_json::from_slice(body).context("manifest JSON không hợp lệ")?;
     for asset in manifest.assets.values() {
         asset.validate()?;
@@ -210,7 +290,7 @@ pub fn fetch() -> Result<Release> {
     );
     let body = get_small("latest.json")?;
     let signature =
-        String::from_utf8(get_small("latest.json.minisig")?).context("chữ ký không phải UTF-8")?;
+        String::from_utf8(get_small(SIGNATURE_NAME)?).context("chữ ký không phải UTF-8")?;
     let manifest = verify(&body, &signature)?;
     Ok(Release {
         manifest,
@@ -305,18 +385,18 @@ pub fn download(
     let target = dir.join(kind.file_name());
     fs::rename(&part, &target)?;
     fs::write(dir.join("latest.json"), &release.body)?;
-    fs::write(dir.join("latest.json.minisig"), &release.signature)?;
+    fs::write(dir.join(SIGNATURE_NAME), &release.signature)?;
     Ok(target)
 }
 
 #[cfg(test)]
+#[path = "../tests/common/fixtures.rs"]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    // Fixture keypair generated for unit tests only; never used by production builds.
-    const TEST_KEY: &str = "RWRWSURDUkFGVAFpRe/Yg3zlqIjSQV6kjkh5Ai2PWElXM2eXbas4zJNE";
-    const TEST_BODY: &str = "{\n  \"version\": \"0.12.0\",\n  \"notes\": \"- Fixture release\",\n  \"assets\": {\n    \"windows\": {\n      \"size\": 4,\n      \"sha256\": \"94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2\"\n    },\n    \"deb\": {\n      \"size\": 4,\n      \"sha256\": \"94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2\"\n    },\n    \"arch\": {\n      \"size\": 4,\n      \"sha256\": \"94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2\"\n    }\n  }\n}";
-    const TEST_SIG: &str = "untrusted comment: signature from minisign test key\nRURWSURDUkFGVG/EedFJKizpZQZhfx1+wFkBQGFmsd4yRWo5JC2kSoL2pnIYvIOukpfwqvhB2jVtBuKPJuEhTZx2C96pf0WwYQE=\ntrusted comment: timestamp:1700000000\tfile:latest.json\tprehashed\n4DKEO+rcCo+gmiL4HY+BYvQKM/f45s/bVwPGWjC8AMKwX3KEeGxai+qJyTUbWbKgH0wcYHkB3tH/p2LvoHchDQ==\n";
+    use fixtures::{KEY as TEST_KEY, VALID_BODY as TEST_BODY, VALID_SIG as TEST_SIG};
 
     fn fixture_release() -> Release {
         let manifest = verify_with_key(TEST_KEY, TEST_BODY.as_bytes(), TEST_SIG).unwrap();
@@ -366,11 +446,15 @@ mod tests {
     #[test]
     fn release_identity_is_https_and_limits_are_set() {
         assert!(RELEASES.starts_with("https://github.com/keworld/vidcraft/releases"));
+        assert_eq!(SIGNATURE_NAME, "latest.json.minisig2");
         assert_eq!(MAX_META, 1 << 20);
         assert_eq!(MAX_PACKAGE, 1 << 30);
-        // The stable release key is embedded. Fixtures signed with the test key
-        // must not verify under it, and malformed input must fail closed.
-        assert!(!PUBLIC_KEY.is_empty());
+        let pubkey = STANDARD.decode(PUBLIC_KEY).unwrap();
+        assert_eq!(pubkey.len(), PUBKEY_LEN);
+        assert_eq!(&pubkey[..2], KEY_ALG);
+        // The stable minisign 2 SLH-DSA release key is embedded. Fixtures signed
+        // with the test key must not verify under it, and malformed input fails closed.
+        assert_ne!(PUBLIC_KEY, TEST_KEY);
     }
 
     #[test]
@@ -383,14 +467,26 @@ mod tests {
         let tampered = TEST_BODY.replace("0.12.0", "0.99.0");
         assert!(verify_with_key(TEST_KEY, tampered.as_bytes(), TEST_SIG).is_err());
         assert!(verify_with_key(TEST_KEY, TEST_BODY.as_bytes(), "not a signature").is_err());
-        // Wrong key (crate doc vector) must be rejected due to key id mismatch.
-        let other = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-        assert!(verify_with_key(other, TEST_BODY.as_bytes(), TEST_SIG).is_err());
+        assert!(verify_with_key(TEST_KEY, &vec![b'x'; (MAX_META + 1) as usize], TEST_SIG).is_err());
+        // Wrong key (production key) must be rejected due to key id mismatch.
+        assert!(verify_with_key(PUBLIC_KEY, TEST_BODY.as_bytes(), TEST_SIG).is_err());
+        // Legacy Ed25519 key is rejected; only SLH-DSA/minisign 2 is accepted.
+        let ed25519 = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        assert!(verify_with_key(ed25519, TEST_BODY.as_bytes(), TEST_SIG).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_modified_trusted_comment_and_extra_lines() {
+        let modified = TEST_SIG.replace("timestamp:1700000000", "timestamp:1700000001");
+        assert!(verify_with_key(TEST_KEY, TEST_BODY.as_bytes(), &modified).is_err());
+        let extra = format!("{TEST_SIG}extra line\n");
+        assert!(verify_with_key(TEST_KEY, TEST_BODY.as_bytes(), &extra).is_err());
+        let no_trusted = TEST_SIG.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+        assert!(verify_with_key(TEST_KEY, TEST_BODY.as_bytes(), &no_trusted).is_err());
     }
 
     #[test]
     fn production_verify_rejects_fixture_signed_with_other_key() {
-        assert!(!PUBLIC_KEY.is_empty());
         assert!(verify(TEST_BODY.as_bytes(), TEST_SIG).is_err());
         assert!(verify(b"not json", "not a signature").is_err());
     }

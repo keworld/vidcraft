@@ -4,18 +4,14 @@
 use std::fs;
 
 use semver::Version;
-use vidcraft_update::{helper, Kind};
+use vidcraft_update::{helper, Kind, SIGNATURE_NAME};
 
-// Fixture keypair used only by these tests; never used in production builds.
-const KEY: &str = "RWRWSURDUkFGVIz0nLndLHYd2BxpDiRSxxQV/tFOgy9M95ywCX92cVj1";
-const VALID_BODY: &str = r#"{"version": "0.12.0", "notes": "- Fixture release", "assets": {"windows": {"size": 4, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}, "deb": {"size": 4, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}, "arch": {"size": 4, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}}}"#;
-const VALID_SIG: &str = "untrusted comment: signature from minisign test key\nRURWSURDUkFGVEkshgvvNKcDC57Tz6xCWxwLWCQnn/uf2t01369EX0UDQW9zjmVwrNGEQBoI8RayLJCLI9Jx577Grv/kRVCcvAs=\ntrusted comment: timestamp:1700000000\tfile:latest.json\tprehashed\n4vXX9/vyta835GdPyx8JRt00DZAonpdeECOmP6bSVbZafWNBaC9njTvwr4r0AOcxbHZoqrudYMCEeAj2vr77Ag==\n";
-const OLD_BODY: &str = r#"{"version": "0.11.1", "notes": "- Fixture release", "assets": {"windows": {"size": 4, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}, "deb": {"size": 4, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}, "arch": {"size": 4, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}}}"#;
-const OLD_SIG: &str = "untrusted comment: signature from minisign test key\nRURWSURDUkFGVNzPgKVoc4LroPkb3YXkxn16GYuzYmABctqTsd5PMw0yhuPwj6vCeGOyEF5HA/b0V4AcU1U82PM4xSElA0aHLwE=\ntrusted comment: timestamp:1700000000\tfile:latest.json\tprehashed\nrq321uBqya6OosGRhaV2WvEzv55O09ok03fg6KqnNrxngmKtAFjt69+fsvpAbMwr59YWX175KNoCbw7mJaHdDA==\n";
-const BADHASH_BODY: &str = r#"{"version": "0.12.0", "notes": "- Fixture release", "assets": {"windows": {"size": 4, "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}, "deb": {"size": 4, "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}, "arch": {"size": 4, "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}}"#;
-const BADHASH_SIG: &str = "untrusted comment: signature from minisign test key\nRURWSURDUkFGVEcUns62T1xL5ZV5Dzd66KMxvWGwbW8XJFo6p2jXoICngQyCLat0q9MgiNEI4i/DcCPGY12Mf9B+ZUSc+c0rJQI=\ntrusted comment: timestamp:1700000000\tfile:latest.json\tprehashed\n8PtgiVCB6QjdRL63lXxaAd5vrEEd+n3cx1I7IlLV7C3U8CBgvIBdcnIo4/3su6ojnWTjNkNqhpxd1Nq3NRW7BQ==\n";
-const OVERSIZE_BODY: &str = r#"{"version": "0.12.0", "notes": "- Fixture release", "assets": {"windows": {"size": 5, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}, "deb": {"size": 5, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}, "arch": {"size": 5, "sha256": "94ee059335e587e501cc4bf90613e0814f00a7b08bc7c648fd865a2af6a22cc2"}}}"#;
-const OVERSIZE_SIG: &str = "untrusted comment: signature from minisign test key\nRURWSURDUkFGVEkkM9CSAUuCufVuQC4Pkw6WeJ3F4j70P17kED3PHpJVmNl0xzxQfYXfO7u+lCrBu/cifZmj6puS8aC5nWJ1Hgg=\ntrusted comment: timestamp:1700000000\tfile:latest.json\tprehashed\nKVVZTw3NEUPk5CI664BZxDwGGtAGUxdEBksTzpAxtnYTOHU4bNvfTI/LkdxUSqxSM9W+UUY6RLdr7bRaM5g7BQ==\n";
+#[path = "common/fixtures.rs"]
+mod fixtures;
+use fixtures::{
+    BADHASH_BODY, BADHASH_SIG, KEY, OLD_BODY, OLD_SIG, OVERSIZE_BODY, OVERSIZE_SIG, VALID_BODY,
+    VALID_SIG,
+};
 
 fn current() -> Version {
     Version::parse("0.11.1").unwrap()
@@ -23,7 +19,7 @@ fn current() -> Version {
 
 fn source(dir: &std::path::Path, body: &str, sig: &str, pkg: &[u8]) {
     fs::write(dir.join("latest.json"), body).unwrap();
-    fs::write(dir.join("latest.json.minisig"), sig).unwrap();
+    fs::write(dir.join(SIGNATURE_NAME), sig).unwrap();
     fs::write(dir.join("vidcraft.deb"), pkg).unwrap();
 }
 

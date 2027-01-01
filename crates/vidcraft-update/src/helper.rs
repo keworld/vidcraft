@@ -13,7 +13,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
 
-use crate::{check_file, verify_with_key, Kind, Manifest, MAX_META, MAX_PACKAGE};
+use crate::{check_file, verify_with_key, Kind, Manifest, MAX_META, MAX_PACKAGE, SIGNATURE_NAME};
 
 /// Copy a regular file without following symlinks, refusing anything larger
 /// than `limit` bytes. The destination is created with `create_new`, so an
@@ -60,13 +60,13 @@ pub fn stage_in(
         .tempdir_in(base)
         .context("không tạo được thư mục tạm")?;
 
-    for name in ["latest.json", "latest.json.minisig"] {
+    for name in ["latest.json", SIGNATURE_NAME] {
         take_regular(&source.join(name), &dir.path().join(name), MAX_META)?;
     }
     let manifest = verify_with_key(
         key_b64,
         &fs::read(dir.path().join("latest.json"))?,
-        &fs::read_to_string(dir.path().join("latest.json.minisig"))?,
+        &fs::read_to_string(dir.path().join(SIGNATURE_NAME))?,
     )?;
     ensure!(
         manifest.version > *current,

@@ -60,9 +60,9 @@ FFmpeg có giấy phép LGPL/GPL tùy build; bản GPL phải được phân ph�
 
 VidCraft kiểm tra bản phát hành trên GitHub Releases qua HTTPS khi khởi động (mặc định bật; tắt trong **Preferences > Application > Auto check for update**), hoặc chọn **Help > Check for Update...** để kiểm tra thủ công. Khi có bản mới, hộp thoại hiện phiên bản, dung lượng và ghi chú với các nút **Cập nhật** / **Để sau** / **Bỏ qua bản này**. Quá trình tải chạy nền, hiển thị phần trăm và cho phép ẩn; không mở thêm task khi đang kiểm tra/tải/cài. Hộp thoại tự động hoãn khi toàn màn hình (kiểm tra thủ công thoát fullscreen trước khi hiện).
 
-Chỉ chấp nhận gói xác thực: `latest.json` được ký bằng **minisign Ed25519** (khóa công khai nhúng trong `crates/vidcraft-update/src/lib.rs`), gói có kích thước và **SHA-256** khớp manifest, tên gói cố định, giới hạn 1 MiB cho metadata và 1 GiB cho gói, không hạ cấp. **Khóa công khai phát hành đã cấu hình** trong `crates/vidcraft-update/src/lib.rs`
-(dòng 2 của `vidcraft-release.pub`); private key giữ ngoài repo/offline. App chỉ
-nhận manifest ký bằng khóa này; chữ ký/hash sai sẽ fail-closed. Các khóa/fixture
+Chỉ chấp nhận gói xác thực: `latest.json` được ký bằng **minisign 2 (SLH-DSA-SHA2-128s, mặc định)** với tệp chữ ký `latest.json.minisig2` (khóa công khai nhúng trong `crates/vidcraft-update/src/lib.rs`), gói có kích thước và **SHA-256** khớp manifest, tên gói cố định, giới hạn 1 MiB cho metadata và 1 GiB cho gói, không hạ cấp. **Khóa công khai phát hành đã cấu hình** trong `crates/vidcraft-update/src/lib.rs`
+(dòng 2 của `~/.vidcraft-release/vidcraft-release.pub`); private key giữ ngoài repo/offline, không tạo lại cặp khóa. App chỉ
+nhận manifest ký bằng khóa SLH-DSA này (không nhận chữ ký Ed25519/minisign 0.x); chữ ký/hash sai sẽ fail-closed. Các khóa/fixture
 trong unit test chỉ dùng cho test, không dùng cho bản phát hành.
 
 - **Windows:** bộ cài Inno Setup chạy silent (`/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`), cài theo người dùng không UAC và mở lại app. Lưu vị trí phát trước khi nâng cấp; cấu hình người dùng không bị xóa.
@@ -71,13 +71,10 @@ trong unit test chỉ dùng cho test, không dùng cho bản phát hành.
 
 ### Phát hành bản đã ký
 
-1. Nếu chưa có cặp khóa: `minisign -G -p vidcraft-release.pub -s
-   vidcraft-release.key`. Bản hiện tại đã có; private key ở `~/.vidcraft-release/`
-   (ngoài repo, 600), public key đã nhúng `PUBLIC_KEY`. Đồng bộ phiên bản
-   `Cargo.toml` / `scripts/vidcraft-setup.iss` / tag `vX.Y.Z`.
+1. Cặp khóa phát hành **đã tồn tại** tại `~/.vidcraft-release/vidcraft-release.{key,pub}` (minisign 2 SLH-DSA); giữ nguyên, không tạo lại. Chỉ khi khóa bị mất mới tạo cặp mới bằng `minisign -G -p vidcraft-release.pub -s vidcraft-release.key` (mặc định là SLH-DSA; **không** dùng `-E`), rồi cập nhật `PUBLIC_KEY` theo dòng 2 của `.pub`. Private key ở `~/.vidcraft-release/` (ngoài repo, 600), public key đã nhúng `PUBLIC_KEY`. Đồng bộ phiên bản `Cargo.toml` / `scripts/vidcraft-setup.iss` / tag `vX.Y.Z`.
 2. Build 3 gói vào `dist/`: `vidcraft-setup.exe`, `vidcraft.deb`, `vidcraft.pkg.tar.zst` (kèm helper root cho Linux).
-3. `python3 scripts/make_manifest.py X.Y.Z` (đọc `notes.md`, ghi `dist/latest.json` với size/SHA-256), sau đó `minisign -S -s "$HOME/.vidcraft-release/vidcraft-release.key" -m dist/latest.json`.
-4. `gh release create "vX.Y.Z" --title "vX.Y.Z" --notes-file notes.md` kèm 3 gói, `latest.json` và `latest.json.minisig` (bản stable, không pre-release). Người dùng bản cũ trước khi có updater phải cài tay một lần.
+3. `python3 scripts/make_manifest.py X.Y.Z` (đọc `notes.md`, ghi `dist/latest.json` với size/SHA-256), sau đó `minisign -S -s "$HOME/.vidcraft-release/vidcraft-release.key" -m dist/latest.json` (minisign 2 mặc định tạo `dist/latest.json.minisig2`). Kiểm tra lại: `minisign -V -p "$HOME/.vidcraft-release/vidcraft-release.pub" -m dist/latest.json`.
+4. `gh release create "vX.Y.Z" --title "vX.Y.Z" --notes-file notes.md` kèm 3 gói, `latest.json` và `latest.json.minisig2` (bản stable, không pre-release). Người dùng bản cũ trước khi có updater phải cài tay một lần.
 
 ## Phím tắt hữu ích
 
