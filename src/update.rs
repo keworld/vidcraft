@@ -57,8 +57,6 @@ pub struct Updater {
     pub state: State,
     /// Trigger of the current (or most recently completed) check.
     pub trigger: Trigger,
-    /// Signed release kept alongside the downloaded package for installation.
-    pub current_release: Option<Release>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -93,7 +91,6 @@ impl Updater {
         Self {
             state: State::Idle,
             trigger: Trigger::Auto,
-            current_release: None,
             tx,
             rx,
         }
@@ -132,7 +129,6 @@ impl Updater {
         kind: Kind,
         dir: PathBuf,
     ) {
-        self.current_release = Some(release.clone());
         self.state = State::Downloading(0);
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -150,17 +146,11 @@ impl Updater {
     }
 
     /// Spawn the OS-specific install command on a worker thread (F7/F8).
-    pub fn start_install(
-        &mut self,
-        ctx: Option<egui::Context>,
-        dir: PathBuf,
-        kind: Kind,
-        release: Release,
-    ) {
+    pub fn start_install(&mut self, ctx: Option<egui::Context>, kind: Kind, package: PathBuf) {
         self.state = State::Installing;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = crate::install::install(&dir, kind, &release);
+            let result = crate::install::install(kind, &package);
             let _ = tx.send(Msg::Installed(result));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -168,20 +158,24 @@ impl Updater {
         });
     }
 
-    /// Drain worker messages once per frame.
-    pub fn poll(&mut self, skipped: Option<&Version>) {
+    /// Drain worker messages once per frame. Returns `true` when a successful
+    /// install was observed so the caller can relaunch and close the old window.
+    pub fn poll(&mut self, skipped: Option<&Version>) -> bool {
+        let mut succeeded = false;
         while let Ok(msg) = self.rx.try_recv() {
-            self.apply(msg, skipped);
+            succeeded |= self.apply(msg, skipped);
         }
+        succeeded
     }
 
     /// Apply one message; separated from `poll` so state transitions are tested
-    /// deterministically without spawning network threads.
-    pub fn apply(&mut self, msg: Msg, skipped: Option<&Version>) {
+    /// deterministically without spawning network threads. Returns `true` on
+    /// successful installation.
+    pub fn apply(&mut self, msg: Msg, skipped: Option<&Version>) -> bool {
         match msg {
             Msg::Checked(result) => {
                 let State::Checking(trigger) = self.state else {
-                    return;
+                    return false;
                 };
                 let manual = trigger == Trigger::Manual;
                 self.state = match result {
@@ -215,10 +209,11 @@ impl Updater {
                 self.state = State::Failed(error);
             }
             Msg::Installed(Ok(())) => {
-                self.current_release = None;
                 self.state = State::Idle;
+                return true;
             }
         }
+        false
     }
 
     /// Version offered in the Available dialog (used by "Bỏ qua bản này").
@@ -232,7 +227,6 @@ impl Updater {
     /// Reset to Idle (Remind later / dialog close).
     pub fn dismiss(&mut self) {
         self.state = State::Idle;
-        self.current_release = None;
     }
 }
 

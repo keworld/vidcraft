@@ -3,7 +3,7 @@
 //! the playlist dock are built from ActionMetadata / pure policy modules.
 
 use std::ffi::{c_void, CStr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -411,7 +411,6 @@ impl VidCraftApp {
                 let update::State::Ready(path) = &self.updater.state else {
                     return;
                 };
-                let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
                 let Some(kind) = vidcraft_update::Kind::detect() else {
                     notify_error(
                         "Bản chạy này không được cài từ gói; hãy tải và cài tay từ trang Releases.",
@@ -422,13 +421,11 @@ impl VidCraftApp {
                     self.updater.dismiss();
                     return;
                 };
-                let release = self.updater.current_release.clone();
-                let Some(release) = release else {
-                    self.updater.dismiss();
-                    return;
-                };
-                self.updater
-                    .start_install(Some(ctx.clone()), dir, kind, release);
+                // Preserve playback position before the app is replaced;
+                // the installer never touches the user's config directory.
+                self.seek
+                    .save_resume_now(&mut self.settings, &self.player, &self.playlist.playlist);
+                self.updater.start_install(Some(ctx.clone()), kind, path.clone());
             }
             UpdateAction::RemindLater => {
                 self.updater.dismiss();

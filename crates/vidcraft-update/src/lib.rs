@@ -29,6 +29,9 @@ pub const PUBLIC_KEY: &str = "";
 pub const MAX_META: u64 = 1 << 20;
 pub const MAX_PACKAGE: u64 = 1 << 30;
 
+#[cfg(target_os = "linux")]
+pub mod helper;
+
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

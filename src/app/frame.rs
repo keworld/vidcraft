@@ -129,8 +129,20 @@ impl Effects {
             mut events_time,
             panels_time,
         } = self;
-        app.updater
-            .poll(app.settings.update_skipped_version().as_ref());
+        if app
+            .updater
+            .poll(app.settings.update_skipped_version().as_ref())
+        {
+            // Install succeeded: the new binary is on disk. Launch it (Linux)
+            // or let the installer's relaunch run (Windows), then close the
+            // old window. The old config and saved resume position are intact.
+            if let Some(kind) = vidcraft_update::Kind::detect() {
+                if let Err(error) = crate::install::relaunch_after_install(kind) {
+                    notify_error(error);
+                }
+            }
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // Start the held media once its first frame is actually on screen
         // (or the wait is over): the picture is painted by the callback of
         // the previous pass, so sound never runs ahead of the first frame.
