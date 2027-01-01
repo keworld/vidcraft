@@ -83,6 +83,7 @@ fn main() {
         print_usage();
         return;
     }
+    hold_app_mutex();
 
     // Env flags (opt-in, off by default). Contract from the Qt source
     // (src/core/EnvFlags.h).
@@ -144,6 +145,20 @@ fn main() {
         forwarded_paths,
     );
 }
+
+/// Hold the named Windows mutex checked by Inno Setup's `InitializeSetup`
+/// (`CheckForMutexes('VidcraftRunning')`). The handle is intentionally leaked so
+/// the mutex stays held until the process exits. No `AppMutex` is declared in
+/// the installer, avoiding an "app is running" dialog during silent upgrades.
+#[cfg(target_os = "windows")]
+fn hold_app_mutex() {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "VidcraftRunning\0".encode_utf16().collect();
+    unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hold_app_mutex() {}
 
 #[cfg(test)]
 #[path = "tests/main.rs"]

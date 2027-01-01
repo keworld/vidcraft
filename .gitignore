@@ -12,6 +12,10 @@
 /target
 /dist
 
+# Python caches (scripts/make_manifest.py)
+__pycache__/
+*.pyc
+
 # Local runtime config
 /config
 

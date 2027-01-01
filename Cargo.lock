@@ -3933,6 +3933,7 @@ dependencies = [
  "tiny-skia-path 0.12.0",
  "usvg",
  "vidcraft-update",
+ "windows-sys 0.61.2",
  "winresource",
  "zune-jpeg",
 ]

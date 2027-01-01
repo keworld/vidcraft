@@ -4,13 +4,18 @@
 ;   2. copy libmpv-2.dll next to target\release\vidcraft.exe
 ;   3. put ffmpeg.exe, ffprobe.exe, LICENSE.txt and NOTICE.txt in vendor\ffmpeg\
 ;      (from an FFmpeg Windows build; keep its license/notice with the GPL binaries)
-;   4. ISCC.exe /O"dist" /F"vidcraft-setup" scripts\vidcraft-setup.iss
+;   4. ISCC.exe /DAppVersion=X.Y.Z /O"dist" /F"vidcraft-setup" scripts\vidcraft-setup.iss
+;
+; Per-user install (PrivilegesRequired=lowest): no UAC on install or silent
+; upgrade; AppId stays fixed across versions so upgrades reuse the same slot.
 ;
 ; VidCraft resolves ffmpeg/ffprobe from <app>\ffmpeg\ first, then next to the
 ; executable, then PATH, so the bundled copy needs no PATH entry.
 
 #define AppName "VidCraft"
-#define AppVersion "0.11.1"
+#ifndef AppVersion
+  #define AppVersion "0.11.1"
+#endif
 #define AppPublisher "VidCraft"
 #define AppExeName "vidcraft.exe"
 
@@ -19,9 +24,11 @@ AppId={{A7D8B6E2-5F4C-4D1A-9C3B-8E2F1A0D7C55}}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
-DefaultDirName={autopf}\{#AppName}
+DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+CloseApplications=yes
+RestartApplications=no
 ; Output
 OutputDir=..\dist
 OutputBaseFilename=vidcraft-setup
@@ -32,8 +39,8 @@ WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\vidcraft.ico
 SetupIconFile=..\assets\icons\vidcraft.ico
-; Privileges
-PrivilegesRequired=admin
+; Privileges: per-user, no elevation / no UAC prompt
+PrivilegesRequired=lowest
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -60,3 +67,23 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; Silent upgrade relaunched the installer with /RELAUNCH=1: start the new
+; binary once the upgrade completes (no elevation -> no runasoriginaluser).
+Filename: "{app}\{#AppExeName}"; Flags: nowait skipifsilent; Check: IsRelaunch
+
+[Code]
+function IsRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+function InitializeSetup: Boolean;
+var I: Integer;
+begin
+  for I := 1 to 100 do
+  begin
+    if not CheckForMutexes('VidcraftRunning') then Break;
+    Sleep(100);
+  end;
+  Result := True;
+end;
