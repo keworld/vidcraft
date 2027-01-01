@@ -98,8 +98,9 @@ pub const ACTIONS: &[Action] = &[
     // Tools / Help
     Action { id: "tools.customizeToolbar", label: "Customize Toolbar...", shortcut: None, checkable: false, menu_path: "Tools", group: 0, order: 0, toolbar: None },
     Action { id: "tools.preferences", label: "Preferences...", shortcut: None, checkable: false, menu_path: "Tools", group: 0, order: 1, toolbar: None },
-    Action { id: "help.shortcuts", label: "Keyboard Shortcuts...", shortcut: None, checkable: false, menu_path: "Help", group: 0, order: 0, toolbar: None },
-    Action { id: "help.about", label: "About VidCraft...", shortcut: None, checkable: false, menu_path: "Help", group: 0, order: 1, toolbar: None },
+    Action { id: "help.checkForUpdate", label: "Check for Update...", shortcut: None, checkable: false, menu_path: "Help", group: 0, order: 0, toolbar: None },
+    Action { id: "help.shortcuts", label: "Keyboard Shortcuts...", shortcut: None, checkable: false, menu_path: "Help", group: 0, order: 1, toolbar: None },
+    Action { id: "help.about", label: "About VidCraft...", shortcut: None, checkable: false, menu_path: "Help", group: 0, order: 2, toolbar: None },
 ];
 
 /// Look up a stable action id.

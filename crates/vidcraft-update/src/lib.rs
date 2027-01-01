@@ -115,7 +115,7 @@ impl Manifest {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Release {
     pub manifest: Manifest,
     body: Vec<u8>,
@@ -130,6 +130,15 @@ impl Release {
 
     pub fn signature(&self) -> &str {
         &self.signature
+    }
+
+    /// Construct a release from already-verified parts (for tests / helpers).
+    pub fn from_parts(manifest: Manifest, body: Vec<u8>, signature: String) -> Self {
+        Self {
+            manifest,
+            body,
+            signature,
+        }
     }
 }
 

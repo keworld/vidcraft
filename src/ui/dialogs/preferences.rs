@@ -30,6 +30,7 @@ pub(super) struct PreferencesDraft {
     visualizer_peak_hold: bool,
     visualizer_effects: bool,
     playlist_smooth_scroll: bool,
+    auto_check_update: bool,
 }
 
 impl PreferencesDraft {
@@ -61,6 +62,7 @@ impl PreferencesDraft {
             visualizer_peak_hold: settings.bool_setting(keys::VISUALIZER_PEAK_HOLD),
             visualizer_effects: settings.bool_setting(keys::VISUALIZER_EFFECTS),
             playlist_smooth_scroll: settings.bool_setting(keys::PLAYLIST_SMOOTH_SCROLL),
+            auto_check_update: settings.update_auto_check(),
         }
     }
 }
@@ -153,6 +155,10 @@ pub(super) fn show_preferences(
                 );
             }
             ui.label("Applies on the next launch.");
+            ui.checkbox(
+                &mut draft.auto_check_update,
+                "Auto check for update",
+            );
             }
             PreferencesTab::Playback => {
             egui::Grid::new("preferences-playback")
@@ -446,6 +452,7 @@ pub(super) fn show_preferences(
                     settings.set(keys::VISUALIZER_EFFECTS, draft.visualizer_effects);
                     settings.set("autoScanFolder", draft.auto_scan);
                     settings.set("scanRecursive", draft.scan_recursive);
+                    settings.set(keys::UPDATE_AUTO_CHECK, draft.auto_check_update);
                     draft.subtitle.save(settings);
                     let _ = settings.save();
                     state.preferences_open = false;

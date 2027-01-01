@@ -3927,8 +3927,11 @@ dependencies = [
  "png",
  "realfft",
  "rusqlite",
+ "semver",
+ "serde_json",
  "tiny-skia-path 0.12.0",
  "usvg",
+ "vidcraft-update",
  "winresource",
  "zune-jpeg",
 ]

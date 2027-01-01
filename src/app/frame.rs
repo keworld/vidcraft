@@ -129,6 +129,8 @@ impl Effects {
             mut events_time,
             panels_time,
         } = self;
+        app.updater
+            .poll(app.settings.update_skipped_version().as_ref());
         // Start the held media once its first frame is actually on screen
         // (or the wait is over): the picture is painted by the callback of
         // the previous pass, so sound never runs ahead of the first frame.
@@ -746,6 +748,7 @@ fn draw_menus(
         if let Some(url) = outcome.open_url {
             app.open_paths(vec![PathBuf::from(url)], true);
         }
+        app.draw_update_dialog(ui.ctx());
         draw_eq_panel(app, ui);
     }
 

@@ -57,6 +57,8 @@ pub mod keys {
     pub const SUBTITLE_PREFERRED_LANGUAGES: &str = "subtitle/preferredLanguages";
     pub const SUBTITLE_SDH: &str = "subtitle/sdh";
     pub const SUBTITLE_TEXT_COLOR: &str = "subtitle/textColor";
+    pub const UPDATE_AUTO_CHECK: &str = "update/autoCheck";
+    pub const UPDATE_SKIPPED_VERSION: &str = "update/skippedVersion";
     pub const VISUALIZER_BANDS: &str = "visualizer/bands";
     pub const VISUALIZER_EFFECTS: &str = "visualizer/effects";
     pub const VISUALIZER_ENABLED: &str = "visualizer/enabled";
@@ -142,6 +144,9 @@ pub fn default_values() -> Vec<(&'static str, String)> {
         (keys::SUBTITLE_FALLBACK_ENCODING, "windows-1258".to_string()),
         (keys::SUBTITLE_SDH, "false".to_string()),
         (keys::SUBTITLE_OVERRIDE_ASS_STYLE, "false".to_string()),
+        // Auto-update (default on; old configs receive this on load).
+        (keys::UPDATE_AUTO_CHECK, "true".to_string()),
+        (keys::UPDATE_SKIPPED_VERSION, String::new()),
         // Audio equalizer (graph around an @eq-labelled mpv audio filter).
         (keys::EQ_ENABLED, "false".to_string()),
         (keys::EQ_AUTO_PREAMP, "true".to_string()),
@@ -258,6 +263,19 @@ impl Settings {
             Some(value) => value,
             None => registered_default(key).unwrap_or(""),
         }
+    }
+
+    /// Whether automatic update checks are enabled on startup.
+    pub fn update_auto_check(&self) -> bool {
+        self.bool_setting(keys::UPDATE_AUTO_CHECK)
+    }
+
+    /// Version skipped by the user, if stored and parseable.
+    pub fn update_skipped_version(&self) -> Option<semver::Version> {
+        self.str_setting(keys::UPDATE_SKIPPED_VERSION)
+            .trim()
+            .parse()
+            .ok()
     }
 
     /// The persisted schema version, if recorded.

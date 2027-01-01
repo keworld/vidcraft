@@ -25,4 +25,7 @@ fn preferences_draft_reads_settings() {
     assert_eq!(draft.visualizer_bands, 32);
     assert!(!draft.visualizer_effects);
     assert!(!draft.playlist_smooth_scroll);
+    assert!(draft.auto_check_update);
+    settings.set(keys::UPDATE_AUTO_CHECK, false);
+    assert!(!PreferencesDraft::from_settings(&settings).auto_check_update);
 }

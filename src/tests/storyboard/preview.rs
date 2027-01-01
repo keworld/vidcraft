@@ -54,7 +54,9 @@ fn trim_drops_five_percent_at_both_ends_but_never_everything() {
     // Very short lists lose nothing.
     assert_eq!(trimmed(&[1, 2, 3]), &[1, 2, 3]);
     assert_eq!(trimmed(&[1]), &[1]);
-    assert_eq!(trimmed(&[]), &[]);
+    // Explicit element type: linking serde_json via vidcraft-update adds
+    // PartialEq<Value> for u64 and makes an untyped empty slice ambiguous.
+    assert_eq!(trimmed(&[]), &[] as &[u64]);
     // Bounds: kept window, or the whole list when too little would remain.
     assert_eq!(trim_bounds(100, START_FRAMES), (5, 95));
     assert_eq!(trim_bounds(100, 95), (0, 100));

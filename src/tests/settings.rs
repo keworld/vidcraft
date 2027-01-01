@@ -50,6 +50,37 @@ fn default_values_are_unique() {
 }
 
 #[test]
+fn update_settings_default_roundtrip_and_old_config_migration() {
+    let old = Settings::from_lines(vec!["volume=80".to_string(), "mute=false".to_string()]);
+    assert!(old.update_auto_check());
+    assert_eq!(old.update_skipped_version(), None);
+
+    let mut settings = Settings::with_defaults();
+    assert!(settings.update_auto_check());
+    settings.set(keys::UPDATE_AUTO_CHECK, false);
+    settings.set(keys::UPDATE_SKIPPED_VERSION, "0.12.0");
+    assert!(!settings.update_auto_check());
+    assert_eq!(settings.update_skipped_version(), Some(semver::Version::new(0, 12, 0)));
+
+    let reloaded = Settings::from_lines(
+        settings
+            .get(keys::UPDATE_AUTO_CHECK)
+            .map(|v| format!("{}={v}", keys::UPDATE_AUTO_CHECK))
+            .into_iter()
+            .chain(settings.get(keys::UPDATE_SKIPPED_VERSION).map(|v| {
+                format!("{}={v}", keys::UPDATE_SKIPPED_VERSION)
+            })),
+    );
+    assert!(!reloaded.update_auto_check());
+    assert_eq!(reloaded.update_skipped_version(), Some(semver::Version::new(0, 12, 0)));
+
+    // Corrupt skipped version is ignored, never panics.
+    let mut bad = Settings::with_defaults();
+    bad.set(keys::UPDATE_SKIPPED_VERSION, "not-a-version");
+    assert_eq!(bad.update_skipped_version(), None);
+}
+
+#[test]
 fn set_and_get_roundtrip() {
     let mut settings = Settings::with_defaults();
     settings.set("volume", 50);

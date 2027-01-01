@@ -1,5 +1,6 @@
-//! egui dialogs: Preferences (port of `PreferencesDialog`) and the Keyboard
-//! Shortcuts customization with conflict checking (port of `ShortcutMap`).
+//! egui dialogs: Preferences (port of `PreferencesDialog`), the Keyboard
+//! Shortcuts customization with conflict checking (port of `ShortcutMap`),
+//! and auto-update status/consent dialogs.
 
 use crate::settings::Settings;
 
@@ -8,6 +9,7 @@ mod open_url;
 mod preferences;
 mod shortcuts;
 mod toolbar;
+pub mod update;
 
 use about::show_about;
 use open_url::show_open_url;

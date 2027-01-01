@@ -27,6 +27,8 @@ mod keymap;
 mod theme;
 mod ui_state;
 mod ui;
+mod update;
+mod install;
 mod settings;
 mod subtitle;
 mod tool_paths;

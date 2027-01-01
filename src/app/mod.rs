@@ -3,7 +3,7 @@
 //! the playlist dock are built from ActionMetadata / pure policy modules.
 
 use std::ffi::{c_void, CStr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use crate::player::renderer::Renderer;
 use crate::player::types::{EndReason, PlaybackState};
 use crate::player::Player;
 use crate::settings::Settings;
+use crate::update;
 
 use crate::ui::control_panel::{self, ControlPanelState, PlacementMode};
 use crate::ui::dialogs;
@@ -75,6 +76,9 @@ pub struct VidCraftApp {
     subtitle: subtitle::SubtitleController,
     visualizer: visualizer::VisualizerController,
     eq_panel_open: bool,
+    updater: update::Updater,
+    /// The user may hide the download progress window while the download continues.
+    update_progress_hidden: bool,
 }
 
 /// Zoom factor per step (source `DisplayController::kZoomStep`).
@@ -153,6 +157,8 @@ impl VidCraftApp {
             subtitle,
             visualizer,
             eq_panel_open: false,
+            updater: update::Updater::new(),
+            update_progress_hidden: false,
         }
     }
 
@@ -367,6 +373,84 @@ impl VidCraftApp {
             None => {}
         }
     }
+    /// Draw the auto-update dialog and apply its button actions.
+    fn draw_update_dialog(&mut self, ctx: &egui::Context) {
+        use dialogs::update::{show, UpdateAction};
+        let action = show(
+            ctx,
+            &self.updater.state,
+            self.updater.trigger,
+            self.checkables.fullscreen,
+            self.update_progress_hidden,
+        );
+        match action {
+            UpdateAction::None => {}
+            UpdateAction::Update => {
+                // F8: a build that was not installed from a package can only
+                // notify the user and open the Releases page.
+                let Some(kind) = vidcraft_update::Kind::detect() else {
+                    notify_error(
+                        "Bản chạy này không được cài từ gói; hãy tải và cài tay từ trang Releases.",
+                    );
+                    if let Err(error) = crate::install::open_releases() {
+                        notify_error(error);
+                    }
+                    self.updater.dismiss();
+                    return;
+                };
+                let update::State::Available(release) = &self.updater.state else {
+                    return;
+                };
+                let release = release.clone();
+                self.update_progress_hidden = false;
+                let dir = std::env::temp_dir().join("vidcraft-update");
+                self.updater
+                    .start_download(Some(ctx.clone()), release, kind, dir);
+            }
+            UpdateAction::InstallNow => {
+                let update::State::Ready(path) = &self.updater.state else {
+                    return;
+                };
+                let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                let Some(kind) = vidcraft_update::Kind::detect() else {
+                    notify_error(
+                        "Bản chạy này không được cài từ gói; hãy tải và cài tay từ trang Releases.",
+                    );
+                    if let Err(error) = crate::install::open_releases() {
+                        notify_error(error);
+                    }
+                    self.updater.dismiss();
+                    return;
+                };
+                let release = self.updater.current_release.clone();
+                let Some(release) = release else {
+                    self.updater.dismiss();
+                    return;
+                };
+                self.updater
+                    .start_install(Some(ctx.clone()), dir, kind, release);
+            }
+            UpdateAction::RemindLater => {
+                self.updater.dismiss();
+                self.update_progress_hidden = false;
+            }
+            UpdateAction::SkipVersion => {
+                if let Some(version) = self.updater.available_version().cloned() {
+                    self.settings
+                        .set(keys::UPDATE_SKIPPED_VERSION, version.to_string());
+                    let _ = self.settings.save();
+                }
+                self.updater.dismiss();
+            }
+            UpdateAction::Retry => {
+                self.update_progress_hidden = false;
+                self.updater.check(Some(ctx.clone()), update::Trigger::Manual);
+            }
+            UpdateAction::Dismiss => self.updater.dismiss(),
+            UpdateAction::HideProgress => self.update_progress_hidden = true,
+        }
+    }
+
     // ----- action commands ----------------------------------------------------
 
     fn run_commands(&mut self, ctx: &egui::Context) {
@@ -495,6 +579,11 @@ impl VidCraftApp {
                 "tools.preferences" => {
                     self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
                     dialogs::open_preferences(&mut self.chrome.dialogs, &self.settings);
+                }
+                "help.checkForUpdate" => {
+                    self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
+                    self.update_progress_hidden = false;
+                    self.updater.check(Some(ctx.clone()), update::Trigger::Manual);
                 }
                 "help.shortcuts" => {
                     self.chrome.leave_fullscreen_for_dialog(ctx, &mut self.checkables);
@@ -1116,6 +1205,12 @@ pub fn run(
                 app.checkables.fullscreen = true;
             }
             app.attach_gl(cc.gl.clone(), cc.get_proc_address.clone());
+            // F1: automatic check on launch when enabled (N4: fullscreen defers
+            // the dialog, not the check itself).
+            if app.settings.update_auto_check() {
+                app.updater
+                    .check(Some(cc.egui_ctx.clone()), update::Trigger::Auto);
+            }
             Ok(Box::new(app))
         }),
     );
