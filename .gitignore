@@ -22,3 +22,4 @@ __pycache__/
 # FFmpeg binaries are placed manually for the installer build (see README)
 /vendor/ffmpeg/ffmpeg.exe
 /vendor/ffmpeg/ffprobe.exe
+/.vidcraft-release

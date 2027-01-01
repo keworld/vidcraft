@@ -20,11 +20,11 @@ use ureq::tls::{RootCerts, TlsConfig};
 /// Public GitHub Releases endpoint (single source of truth for release identity).
 pub const RELEASES: &str = "https://github.com/keworld/vidcraft/releases";
 
-/// Minisign public key for stable releases (line 2 of `vidcraft.pub`).
+/// Minisign public key for stable releases (line 2 of `vidcraft-release.pub`).
 ///
-/// Empty until the maintainer generates the release keypair. Verification fails
-/// closed while empty: no unsigned or test-key package can ever be installed.
-pub const PUBLIC_KEY: &str = "";
+/// The matching private key stays outside the repo/offline. Verification fails
+/// closed for signatures made with any other key.
+pub const PUBLIC_KEY: &str = "U0x4r4YrAGQmY24RX2LzX485M6kvHCPVf+/JpYDUzYuDgQlS3rKyvcfY";
 
 pub const MAX_META: u64 = 1 << 20;
 pub const MAX_PACKAGE: u64 = 1 << 30;
@@ -368,8 +368,9 @@ mod tests {
         assert!(RELEASES.starts_with("https://github.com/keworld/vidcraft/releases"));
         assert_eq!(MAX_META, 1 << 20);
         assert_eq!(MAX_PACKAGE, 1 << 30);
-        // Fail closed until the stable keypair is configured.
-        assert!(PUBLIC_KEY.is_empty());
+        // The stable release key is embedded. Fixtures signed with the test key
+        // must not verify under it, and malformed input must fail closed.
+        assert!(!PUBLIC_KEY.is_empty());
     }
 
     #[test]
@@ -388,9 +389,10 @@ mod tests {
     }
 
     #[test]
-    fn production_verify_and_fetch_fail_closed_without_public_key() {
+    fn production_verify_rejects_fixture_signed_with_other_key() {
+        assert!(!PUBLIC_KEY.is_empty());
         assert!(verify(TEST_BODY.as_bytes(), TEST_SIG).is_err());
-        assert!(fetch().is_err());
+        assert!(verify(b"not json", "not a signature").is_err());
     }
 
     #[test]

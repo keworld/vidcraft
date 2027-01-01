@@ -138,5 +138,5 @@ fn dialog_visibility_defers_auto_dialogs_in_fullscreen() {
         Trigger::Manual,
         false
     ));
-    assert_eq!(current_version(), ver("0.11.1"));
+    assert_eq!(current_version(), ver("0.12.0"));
 }
