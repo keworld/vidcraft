@@ -49,6 +49,7 @@ pub struct NowPlaying {
 
 /// A command sent by a desktop media control.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum Command {
     Play,
     Pause,

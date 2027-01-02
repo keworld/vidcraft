@@ -32,10 +32,10 @@ fn write_then_read_roundtrips_relative_paths() {
     let text = fs::read_to_string(&file).unwrap();
     assert!(text.starts_with("#EXTM3U\n"));
     assert!(text.contains("#EXTINF:12.500,First\n"));
-    assert!(text.contains("media/a.mp4\n"));
+    assert!(text.contains("media/a.mp4\n") || text.contains("media\\a.mp4\n"));
     assert!(text.contains("https://example.com/stream\n"));
     let read_back = read(&file_path).unwrap();
-    assert_eq!(read_back[0].path, media.join("a.mp4").to_string_lossy());
+    assert_eq!(PathBuf::from(&read_back[0].path), media.join("a.mp4"));
     assert_eq!(read_back[0].title, "First");
     assert_eq!(read_back[0].duration, Some(12.5));
     assert_eq!(read_back[1].path, "https://example.com/stream");
@@ -53,10 +53,13 @@ fn read_skips_comments_and_resolves_relative_paths() {
     .unwrap();
     let items = read(&file.to_string_lossy()).unwrap();
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0].path, dir.join("sub/clip.mp4").to_string_lossy());
+    assert_eq!(PathBuf::from(&items[0].path), dir.join("sub/clip.mp4"));
     assert_eq!(items[0].title, "Title");
     assert_eq!(items[0].duration, Some(3.0));
+    #[cfg(unix)]
     assert_eq!(items[1].path, "/media/abs.mp4");
+    #[cfg(windows)]
+    assert!(PathBuf::from(&items[1].path).is_absolute());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -86,6 +89,7 @@ fn extension_and_content_validation() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn relative_paths_climb_out_of_the_playlist_directory() {
     let base = Path::new("/media/playlists");

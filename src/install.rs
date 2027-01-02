@@ -5,10 +5,9 @@
 //! the directory containing the verified package; the helper re-verifies
 //! everything before calling apt/pacman.
 
-use std::{
-    path::Path,
-    process::{Command, ExitStatus},
-};
+use std::{path::Path, process::Command};
+#[cfg(any(target_os = "linux", test))]
+use std::process::ExitStatus;
 
 use vidcraft_update::Kind;
 
@@ -34,6 +33,7 @@ pub fn open_releases() -> Result<(), String> {
 
 /// Map the `pkexec` exit status to a user-facing message.
 /// `126` is pkexec's authentication cancellation code.
+#[cfg(any(target_os = "linux", test))]
 pub fn map_pkexec_status(status: ExitStatus, package: &Path) -> Result<(), String> {
     match status.code() {
         Some(0) => Ok(()),

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// KDE thumbnail cache sizes, largest (best looking) first.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const THUMBNAIL_DIRS: [&str; 4] = ["large", "normal", "x-large", "xx-large"];
 /// Stored previews cap (each is a few KB; the database is shared with the
 /// storyboards, which have their own 2 GiB budget).

@@ -102,8 +102,8 @@ fn reset_restores_defaults() {
 fn legacy_config_is_migrated_once() {
     let dir = std::env::temp_dir().join(format!("vidcraft-config-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    let legacy = dir.join("vidcraft/config");
-    let new = dir.join("VidCraft/config");
+    let legacy = dir.join("legacy/config");
+    let new = dir.join("current/config");
     fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     fs::write(&legacy, "volume=42\n").unwrap();
     migrate_config_if_needed(&new, &legacy);

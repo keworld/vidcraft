@@ -1,16 +1,24 @@
 //! Tests for `src/install.rs` command construction and exit mapping.
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 use super::*;
 
 #[test]
 fn pkexec_status_maps_success_cancel_and_failure() {
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
     let package = Path::new("/tmp/vidcraft-update/vidcraft.deb");
-    assert!(map_pkexec_status(ExitStatus::from_raw(0), package).is_ok());
-    let cancelled = map_pkexec_status(ExitStatus::from_raw(126 << 8), package).unwrap_err();
+    #[cfg(unix)]
+    let (ok, cancel, fail) = (0, 126 << 8, 1 << 8);
+    #[cfg(windows)]
+    let (ok, cancel, fail) = (0u32, 126u32, 1u32);
+    assert!(map_pkexec_status(ExitStatus::from_raw(ok), package).is_ok());
+    let cancelled = map_pkexec_status(ExitStatus::from_raw(cancel), package).unwrap_err();
     assert_eq!(cancelled, "Bạn đã hủy xác thực");
-    let failed = map_pkexec_status(ExitStatus::from_raw(1 << 8), package).unwrap_err();
+    let failed = map_pkexec_status(ExitStatus::from_raw(fail), package).unwrap_err();
     assert!(failed.contains("/tmp/vidcraft-update/vidcraft.deb"));
 }
 
